@@ -39,7 +39,8 @@ class ConsentManager:
 
     def annotate(self, job):
         result = deepcopy(job)
-        required = job['status'] not in ('completed', 'cancelled') and not self.check(job)
+        requires_model = job['kind'] not in ('media', 'slides') and (job['kind'] != 'paper' or bool(job.get('paper_missing')))
+        required = requires_model and job['status'] in ('queued', 'waiting_agent') and not self.check(job)
         result['authorization_required'] = required
         result['authorization'] = {'required': required, 'course_id': job['course_id'],
             'course_name': self.service.store.read(job['course_id'])['course']['name'],

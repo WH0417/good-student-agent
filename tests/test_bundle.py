@@ -14,8 +14,10 @@ class BundleTest(unittest.TestCase):
             root = Path(temporary)
             folder, archive = build(root / "distribution")
             self.assertTrue(archive.is_file())
+            self.assertTrue((folder / "LICENSE").is_file())
             self.assertTrue((folder / "scripts/good_student/vendor/coach/LICENSE").exists())
             self.assertTrue((folder / "scripts/web/app.js").is_file())
+            self.assertTrue((folder / "scripts/web/i18n.js").is_file())
             self.assertTrue((folder / "scripts/web/vendor/mermaid.min.js").is_file())
             self.assertTrue((folder / "scripts/web/vendor/MERMAID-LICENSE").is_file())
             script = folder / "scripts/student.py"

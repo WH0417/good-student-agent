@@ -34,10 +34,10 @@ def parser():
     create.add_argument('--file', action='append', default=[])
     create.add_argument('--source', action='append')
     create.add_argument('--request', default='')
-    create.add_argument('--kind', default='build', choices=('build', 'question', 'review', 'challenge'))
+    create.add_argument('--kind', default='build', choices=('build', 'paper', 'media', 'slides', 'slide_explain', 'question', 'review', 'challenge'))
     create.add_argument('--settings', type=Path)
     for name in ('claim', 'resume', 'heartbeat', 'release', 'context', 'chapter-context', 'prepare-source', 'checkpoint',
-                 'package-create', 'chapter-save', 'overview-save', 'publish', 'respond', 'challenge-resolve'):
+                 'package-create', 'chapter-save', 'overview-save', 'exam-save', 'paper-save', 'slide-save', 'publish', 'respond', 'challenge-resolve'):
         cmd = commands.add_parser(name)
         cmd.add_argument('--course', required=True)
         cmd.add_argument('--job', required=True)
@@ -45,7 +45,7 @@ def parser():
             cmd.add_argument('--worker', required=True)
         elif name not in ('context', 'chapter-context', 'resume'):
             cmd.add_argument('--lease', required=True)
-        if name in ('package-create', 'chapter-save', 'overview-save', 'respond', 'challenge-resolve'):
+        if name in ('package-create', 'chapter-save', 'overview-save', 'exam-save', 'paper-save', 'slide-save', 'respond', 'challenge-resolve'):
             cmd.add_argument('--file', required=True, type=Path)
         if name in ('chapter-save', 'chapter-context'):
             cmd.add_argument('--chapter', required=True)
@@ -54,9 +54,18 @@ def parser():
         if name == 'context':
             cmd.add_argument('--start', type=int, default=0)
             cmd.add_argument('--limit', type=int, default=40)
+            cmd.add_argument('--compact', action='store_true')
+            cmd.add_argument('--query')
+            cmd.add_argument('--budget', type=int, default=12000)
+            cmd.add_argument('--question-id')
+            cmd.add_argument('--slide-start', type=int)
+            cmd.add_argument('--slide-limit', type=int, default=8)
+        if name == 'prepare-source':
+            cmd.add_argument('--retry', action='store_true', help='重新识别已有部分正文的录音或扫描件')
         if name == 'checkpoint':
             cmd.add_argument('--stage', required=True)
             cmd.add_argument('--progress', type=Path)
+            cmd.add_argument('--chapter', help='正在整理的已计划章节编号')
         if name == 'release':
             cmd.add_argument('--error')
         if name == 'publish':
@@ -85,6 +94,43 @@ def live_step(jobs, cid, jid, token):
 
 def _json(path):
     return json.loads(path.read_text(encoding='utf-8-sig'))
+
+
+def compact_context(service, packages, cid, state, job):
+    from .exam import exam_blueprint, exam_source_ids
+    from .material_context import source_summary
+
+    ids = set(job['source_ids'])
+    sources = [source_summary(state['sources'][sid]) for sid in job['source_ids']]
+    questions = [{'id': q['id'], 'source_id': q.get('source_id'), 'label': q.get('label'),
+                  'preview': q['question'][:150], 'has_answer': bool(q.get('answer')) and
+                  (not q.get('answer_source_id') or q['answer_source_id'] in ids)}
+                 for q in state['questions'].values() if q.get('origin') != 'ai_generated'
+                 and q.get('source_id') in ids]
+    focus = [dict({k: f.get(k) for k in ('id', 'topic_title', 'source_type', 'claim_type', 'topic_id')},
+                  evidence=[e for e in f.get('evidence', []) if e.get('source_id') in ids])
+             for f in packages._current_focus(state, ids)]
+    manifest = packages._manifest(cid, job['package_id']) if job.get('package_id') else {}
+    exams = exam_source_ids(state, job['source_ids'])
+    return {
+        'job': {k: job.get(k) for k in ('id', 'course_id', 'kind', 'request', 'mode',
+                                       'score_max', 'passing_score', 'status', 'stage', 'package_id')},
+        'course_name': state['course']['name'], 'sources': sources, 'focus': focus, 'questions': questions,
+        'exam_source_ids': exams, 'exam_blueprints': {sid: exam_blueprint(state, sid) for sid in exams},
+        'chapters': [{k: ch.get(k) for k in ('id', 'title', 'source_ids', 'question_count', 'status', 'question_ids')}
+                     for ch in manifest.get('chapters', [])],
+        'overview_ready': bool(manifest.get('overview_ready')),
+    }
+
+
+def _record_chapter_progress(job, manifest):
+    chapters = manifest['chapters']
+    completed = sum(chapter['status'] == 'complete' for chapter in chapters)
+    job['progress'] = {'completed': completed, 'total': len(chapters), 'phase': '章节整理', 'unit': '章'}
+    if completed < len(chapters):
+        job['stage'] = '正在整理章节'
+    else:
+        job['stage'] = '准备发布复习包' if manifest.get('overview_ready') else '正在整理总览和知识脉络'
 
 
 def dispatch(args):
@@ -123,6 +169,10 @@ def dispatch(args):
     if args.command == 'resume':
         return jobs.resume(cid, jid)
     job = jobs.read(cid, jid)
+    if job['kind'] == 'paper' and args.command not in ('context', 'heartbeat', 'release', 'checkpoint', 'paper-save'):
+        raise DataError('独立出卷任务只允许读取选中资料和提交补题，不能改动章节或识别结果')
+    if job['kind'] == 'slide_explain' and args.command not in ('context', 'heartbeat', 'release', 'checkpoint', 'slide-save'):
+        raise DataError('课件详解任务不可修改章节或识别结果')
     if args.command == 'chapter-context':
         if not job.get('package_id'):
             raise DataError('任务尚无章节内容')
@@ -132,7 +182,36 @@ def dispatch(args):
             raise DataError('该章尚未完成或不在本任务中')
         return chapter
     if args.command == 'context':
+        if job['kind'] == 'slide_explain':
+            from .slide_guidance import deck_context
+            return deck_context(service, job, args.slide_start, args.slide_limit)
         state = service.store.read(cid)
+        if args.query is not None:
+            from .material_context import retrieve_context
+            if args.source and args.source not in job['source_ids']:
+                raise DataError('资料不在本次任务范围内')
+            ids = [args.source] if args.source else job['source_ids']
+            return retrieve_context(service.store, cid, state, ids, args.query, args.budget)
+        if args.question_id:
+            question = state['questions'].get(args.question_id)
+            if not question or question.get('source_id') not in job['source_ids'] or question.get('origin') == 'ai_generated':
+                raise DataError('原题不在本次任务范围内')
+            if question.get('answer_source_id') and question['answer_source_id'] not in job['source_ids']:
+                question = {k: v for k, v in question.items()
+                            if k not in ('answer', 'answer_source', 'answer_source_id', 'explanation')}
+                question['source_ids'] = [sid for sid in question.get('source_ids', []) if sid in job['source_ids']]
+            return question
+        if job['kind'] == 'paper' and not args.source:
+            from .material_context import source_summary
+            from .paper_workflow import read_draft
+
+            draft = read_draft(service, job)
+            return {'missing': draft['missing'], 'reused': len(draft['questions']),
+                    'mode': job['mode'], 'course_name': state['course']['name'],
+                    'sample_source_id': draft['exam_source_id'],
+                    'sources': [source_summary(state['sources'][sid]) for sid in job['source_ids']]}
+        if args.compact and not args.source and job['kind'] == 'build':
+            return compact_context(service, packages, cid, state, job)
         if args.source:
             if args.source not in job['source_ids']:
                 raise DataError('资料不在本次任务范围内')
@@ -172,13 +251,28 @@ def dispatch(args):
             if args.source not in job['source_ids']:
                 raise DataError('资料不在本次任务范围内')
             source = service.store.read(cid)['sources'][args.source]
+            if source['status'] == 'complete' or (not args.retry and source.get('segments')):
+                return {'source': service._source_metadata(source), 'reused': True}
             def report_media_progress(progress):
                 jobs.update(cid, jid, args.lease, stage='正在识别：' + source['filename'],
                             progress={**progress, 'source_id': args.source, 'filename': source['filename']})
             return service.process_source(cid, args.source, on_progress=report_media_progress)
+    if args.command == 'publish' and job.get('package_id'):
+        jobs.update(cid, jid, args.lease, stage='正在校验并发布复习包')
     with jobs.owned_commit(cid, jid, args.lease) as owned:
         owned['error'] = None
         owned['error_details'] = None
+        if args.command == 'slide-save':
+            from .slide_guidance import save_guided_deck
+            result = save_guided_deck(service, owned, _json(args.file))
+            owned.update(status='completed', stage='PPT 详解已保存', progress={
+                'completed': result['pages'], 'total': result['pages'], 'phase': 'PPT 详解', 'unit': '页',
+            })
+            return result
+        if args.command == 'paper-save':
+            from .paper_workflow import read_draft, save_paper
+            result = save_paper(service, owned, read_draft(service, owned), _json(args.file))
+            return {'paper_id': result['id'], 'metrics': result['metrics']}
         if args.command == 'challenge-resolve':
             from .challenges import AnswerReviewManager
             if owned['kind'] != 'challenge':
@@ -188,6 +282,11 @@ def dispatch(args):
             return record
         if args.command == 'checkpoint':
             owned['stage'] = args.stage
+            if args.chapter:
+                manifest = packages._manifest(cid, owned['package_id']) if owned.get('package_id') else {}
+                if owned['kind'] != 'build' or not any(chapter['id'] == args.chapter for chapter in manifest.get('chapters', [])):
+                    raise DataError('正在整理的章节必须来自该任务的章节计划')
+                owned['active_chapter_id'] = args.chapter
             if args.progress:
                 progress = _json(args.progress)
                 if not isinstance(progress, dict):
@@ -196,24 +295,32 @@ def dispatch(args):
             return {'saved': True, 'stage': args.stage}
         if args.command == 'package-create':
             if owned.get('package_id'):
-                return packages.read(cid, owned['package_id'], preview=True)['manifest']
-            plan = _json(args.file)
-            manifest = packages.create(cid, owned, plan['chapters'] if isinstance(plan, dict) else plan)
-            owned.update(package_id=manifest['id'], stage='正在整理章节')
+                manifest = packages._manifest(cid, owned['package_id'])
+            else:
+                plan = _json(args.file)
+                manifest = packages.create(cid, owned, plan['chapters'] if isinstance(plan, dict) else plan)
+                owned['package_id'] = manifest['id']
+            _record_chapter_progress(owned, manifest)
             return manifest
-        if args.command in ('chapter-save', 'overview-save', 'publish'):
+        if args.command in ('chapter-save', 'overview-save', 'exam-save', 'publish'):
             pid = owned.get('package_id')
             if not pid:
                 raise DataError('请先建立复习包章节计划')
             if args.command == 'chapter-save':
                 result = packages.write_chapter(cid, pid, args.chapter, _json(args.file))
-                manifest = packages.read(cid, pid, preview=True)['manifest']
-                done = sum(c['status'] == 'complete' for c in manifest['chapters'])
-                owned.update(stage='正在整理章节', progress={'completed': done, 'total': len(manifest['chapters'])})
+                if owned.get('active_chapter_id') == args.chapter:
+                    owned['active_chapter_id'] = None
+                _record_chapter_progress(owned, packages._manifest(cid, pid))
                 return {'chapter_id': result['id'], 'title': result['title'], 'saved': True}
             if args.command == 'overview-save':
                 item = _json(args.file)
-                return packages.write_overview(cid, pid, item['overview'], item['mindmap'])
+                result = packages.write_overview(cid, pid, item['overview'], item['mindmap'])
+                _record_chapter_progress(owned, packages._manifest(cid, pid))
+                return result
+            if args.command == 'exam-save':
+                result = packages.write_mock_exam(cid, pid, _json(args.file))
+                owned['stage'] = '全仿真卷已保存'
+                return result
             manifest = packages.publish(cid, pid, partial=args.partial)
             owned.update(status='completed' if manifest['status'] == 'complete' else 'partial',
                          stage='复习资料已完成' if manifest['status'] == 'complete' else '部分完成，请查看资料说明')
@@ -238,7 +345,9 @@ def main(argv=None):
     try:
         with redirect_stdout(sys.stderr):
             result = dispatch(args)
-        print(json.dumps({'ok': True, 'data': result}, ensure_ascii=False, indent=2, allow_nan=False))
+        compact = args.command == 'context' and (args.compact or args.query is not None)
+        print(json.dumps({'ok': True, 'data': result}, ensure_ascii=False, indent=None if compact else 2,
+                         separators=(',', ':') if compact else None, allow_nan=False))
         return 0
     except (DataError, ValueError, OSError, KeyError, TypeError, ImportError) as exc:
         details = {'stage': args.command, 'message': str(exc)}

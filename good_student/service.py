@@ -24,7 +24,8 @@ class StudentService:
     @staticmethod
     def _source_metadata(source):
         return {**{key: deepcopy(value) for key, value in source.items() if key not in ("pages", "segments")},
-                "page_count": len(source.get("pages", [])), "segment_count": len(source.get("segments", []))}
+                "page_count": len(source.get("pages", [])), "segment_count": len(source.get("segments", [])),
+                "readable_page_count": sum(bool(str(page.get("text") or "").strip()) for page in source.get("pages", []))}
 
     def _refresh(self, state):
         from .knowledge import build_knowledge
@@ -163,18 +164,29 @@ class StudentService:
         if task not in ("transcribe", "ocr"):
             raise DataError("该资料不需要录音转写或扫描识别")
         original = self.store.contained(course_id, source["stored_path"])
-        work = self.store.contained(course_id, "processing/" + source_id)
+        work = self.store.contained(course_id, "processing/" + source.get('archive_source_id', source_id))
         work.mkdir(parents=True, exist_ok=True)
+        last_progress = None
+
+        def report(progress):
+            nonlocal last_progress
+            last_progress = progress
+            on_progress(progress)
+
         with file_lock(work / ".processing.lock", timeout=1):
             if task == "transcribe":
                 from .audio import transcribe_audio
                 language = os.environ.get("GOOD_STUDENT_AUDIO_LANGUAGE", "zh")
-                output = transcribe_audio(original, work, language=language)
+                output = (transcribe_audio(original, work, language=language, on_progress=report)
+                          if on_progress else transcribe_audio(original, work, language=language))
             else:
                 from .ocr import process_document
-                output = process_document(original, work, on_progress=on_progress) if on_progress else process_document(original, work)
+                output = process_document(original, work, on_progress=report) if on_progress else process_document(original, work)
         if output.get("status") not in ("complete", "partial", "pending", "failed"):
             raise DataError("媒体处理器返回了无效状态，原资料仍已保存")
+        if on_progress:
+            on_progress({**(last_progress or {"completed": 1, "total": 1, "unit": "份"}),
+                         "phase": "保存识别结果"})
         with self.store.transaction(course_id) as state:
             current = state["sources"][source_id]
             current["media_task"] = task
@@ -214,6 +226,42 @@ class StudentService:
                       "new_focus": added, "new_candidates": len(candidates)}
         return result
 
+    def exam_sources(self, course_id, source_ids):
+        """Create equivalent exam archives and reuse prior media recognition."""
+        if not isinstance(source_ids, list) or any(not isinstance(sid, str) for sid in source_ids):
+            raise DataError('指定试卷应为已选资料的编号列表')
+        if not source_ids:
+            return {}
+        mapping = {}
+        with self.store.transaction(course_id) as state:
+            changed = False
+            for sid in dict.fromkeys(source_ids):
+                source = state['sources'].get(sid)
+                if not source:
+                    raise DataError('指定试卷不属于当前课程')
+                if source['kind'] == 'exam':
+                    mapping[sid] = sid
+                    continue
+                suffix = Path(source['stored_path']).suffix.lower()
+                if (source['kind'] in ('audio', 'transcript', 'summary', 'solution')
+                        or suffix in ingest.AUDIO or suffix in ('.srt', '.vtt')):
+                    raise DataError(f'该资料不能作为试卷：{source["filename"]}')
+                original = self.store.contained(course_id, source['stored_path'])
+                if not original.is_file():
+                    raise DataError(f'试卷原档缺失：{source["filename"]}')
+                exam_id = ingest.stable_id('src_', 'exam', source['sha256'])
+                mapping[sid] = exam_id
+                if exam_id not in state['sources']:
+                    exam = deepcopy(source)
+                    exam.update(id=exam_id, kind='exam', lecture_id=None, declared_speaker='unknown',
+                                archive_source_id=source.get('archive_source_id', sid), imported_at=now())
+                    state['sources'][exam_id] = exam
+                    self._event(state, 'exam_source_saved', source_id=exam_id, archive_source_id=sid)
+                    changed = True
+            if changed:
+                self._refresh(state)
+        return mapping
+
     def add_focus(self, course_id, title, note):
         item = focus_tools.make_user_focus(title, note)
         with self.store.transaction(course_id) as state:
@@ -234,11 +282,18 @@ class StudentService:
             self._event(state, "candidate_confirmed_as_user_focus", candidate_id=candidate_id)
         return item
 
-    def retract_focus(self, course_id, focus_id, reason):
+    def retract_focus(self, course_id, focus_id, reason, *, bundle=None, allow_inferred=False):
+        if not isinstance(focus_id, str):
+            raise DataError("重点编号无效")
         if not reason.strip():
             raise DataError("请记录撤回原因")
         with self.store.transaction(course_id) as state:
             item = state["focus"].get(focus_id)
+            if not item and allow_inferred:
+                from .focus_suggestions import infer_focus
+                item = infer_focus(state, bundle).get(focus_id)
+                if item:
+                    state["focus"][focus_id] = item
             if not item:
                 raise DataError("重点不存在或不属于当前课程")
             item.update(status="retracted", retraction_reason=reason, updated_at=now())
@@ -314,6 +369,19 @@ class StudentService:
             self._event(state, "generated_practice_saved", question_id=item["id"])
         return item
 
+    def _save_generated_questions(self, course_id, questions):
+        """Save a validated chapter's generated questions under one course lock."""
+        with self.store.transaction(course_id) as state:
+            for question in questions:
+                item = state['questions'].setdefault(question['id'], {**deepcopy(question), 'created_at': now()})
+                for key in ('answer_basis', 'answer_source_refs', 'answer_reference_precision', 'answer_note',
+                            'answer_status', 'independent_eligible', 'focus_ids', 'question_source'):
+                    if key in question:
+                        item[key] = deepcopy(question[key])
+                    else:
+                        item.pop(key, None)
+                self._event(state, 'generated_practice_saved', question_id=question['id'])
+
     @staticmethod
     def _reference_question(question, reference):
         if reference is None:
@@ -324,10 +392,11 @@ class StudentService:
         # Only prepared answers/metadata may override the immutable source item.
         result = deepcopy(question)
         for key in ("answer", "explanation", "answer_origin", "original_reference_answer",
-                    "reference_package_id", "reference_version", "answer_visible_in_stem",
+                    "reference_package_id", "reference_paper_id", "reference_version", "answer_visible_in_stem",
                     "independent_eligible", "practice_note", "answer_status", "answer_note",
                     "candidate_answer", "candidate_explanation", "answer_review", "answer_reviews",
-                    "answer_source_refs", "answer_basis", "answer_reference_precision", "answer_provenance"):
+                    "answer_source", "answer_source_id", "answer_source_refs", "answer_basis",
+                    "answer_reference_precision", "answer_provenance", "question_source", "focus_ids"):
             if key in reference:
                 result[key] = deepcopy(reference[key])
         return result
@@ -355,6 +424,9 @@ class StudentService:
             if not question:
                 raise DataError("题目不存在或不属于当前课程")
             result = self._reference_question(question, reference)
+            if reference is None:
+                from .exam import question_evidence
+                result.update(question_evidence(result, state))
             if show_answer:
                 self._remember_answer_view(state, question_id, self._reference_version(result))
             else:
@@ -371,6 +443,14 @@ class StudentService:
             if not question:
                 raise DataError("题目不存在或不属于当前课程")
             question = self._reference_question(question, reference)
+            if reference is None:
+                from .exam import question_evidence
+                from .packages import _flag_visible_answer
+                question = _flag_visible_answer(question)
+                question.update(question_evidence(question, state))
+                if not question.get('answer'):
+                    question.update(answer_status='pending_generation', answer_basis='insufficient_material',
+                                    independent_eligible=False)
             result = grade_answer(question, response, tolerance)
             if question.get("answer_status") in ("needs_review", "needs_support", "pending_generation"):
                 result.update(result="unsure", reason="答案存在疑点或课程资料依据不足，请先复核答案与出处。")
@@ -387,6 +467,8 @@ class StudentService:
                        "answer_viewed": viewed, "independent": independent,
                        "result": result["result"], "feedback": result, "at": now()}
             attempt["reference_package_id"] = question.get("reference_package_id")
+            if question.get('reference_paper_id'):
+                attempt['reference_paper_id'] = question['reference_paper_id']
             attempt["reference_version"] = version
             state["attempts"].append(attempt)
             # The returned feedback reveals the reference; later attempts retain that fact.
@@ -403,7 +485,7 @@ class StudentService:
                     else:
                         state["progress"][topic_id] = {"status": "needs_review", "attempt_id": attempt["id"], "at": now()}
             state["next_task"] = "复习错题和未覆盖知识；当前练习结果不代表真实考试分数"
-        return attempt
+        return {**attempt, 'reference': {**question, 'reference_version': version}}
 
     def mark_progress(self, course_id, topic_id, status):
         if status not in ("read", "explained", "needs_review"):

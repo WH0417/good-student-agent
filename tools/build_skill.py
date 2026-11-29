@@ -20,6 +20,7 @@ def build(destination=None):
                     ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
     shutil.copytree(ROOT / "web", target / "scripts" / "web")
     shutil.copyfile(ROOT / "README.md", target / "使用说明.md")
+    shutil.copyfile(ROOT / "LICENSE", target / "LICENSE")
     version = re.search(r'__version__\s*=\s*"([\d.]+)"', (ROOT / "good_student/__init__.py").read_text(encoding="utf-8")).group(1)
     archive = base / ("good-student-v" + version + ".zip")
     temporary = archive.with_suffix(".zip.tmp")

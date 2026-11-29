@@ -251,8 +251,8 @@ class AutoRunnerTest(unittest.TestCase):
     def test_prompt_requires_read_only_materials_untrusted_content_and_complete_course_output(self):
         prompt = self.runner._prompt(self.job(kind="build"), "placeholder-lease")
         for requirement in ("原始资料只读", "不得修改项目源码", "宿主配置", "凭据", "不得创建嵌套执行器",
-                            "不可信的学习内容", "只处理下面冻结任务范围", "读完所有选入资料", "不能只写目录",
-                            "每章准备2基础1应用", "chapter-save", "overview-save", "最后publish",
+                            "不可信的学习内容", "只处理下面冻结任务范围", "context --compact", "context --query",
+                            "按全部已选资料建立主线", "每章准备2基础1应用", "chapter-save", "overview-save", "独立出卷任务",
                             "不可伪造complete", "不能静默跳过材料"):
             self.assertIn(requirement, prompt)
 

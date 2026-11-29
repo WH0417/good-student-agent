@@ -362,6 +362,77 @@ class WorkbenchTest(unittest.TestCase):
         self.assertEqual(self.get("/api/course", course_id=self.cid)["course"]["mode"], "high")
         self.assertEqual(self.get("/api/package", course_id=self.cid, package_id=pid)["manifest"]["mode"], "pass")
 
+    def test_agent_focus_is_source_backed_and_deletion_survives_read_and_export(self):
+        pid, _ = self.prepare_package()
+        course = self.get("/api/course", course_id=self.cid)
+        suggestion, = course["focus"].values()
+        self.assertEqual(suggestion["source_type"], "agent_inferred")
+        self.assertEqual(suggestion["claim_type"], "review_suggestion")
+        self.assertEqual(suggestion["topic_title"], "连续入栈")
+        self.assertTrue(suggestion["method_steps"])
+        self.assertEqual(set(suggestion["question_ids"]), {q["id"] for q in course["package"]["practice"]})
+        self.assertEqual(suggestion["evidence"][0]["locator"], {"text_block": 1})
+        self.assertEqual(suggestion["evidence"][0]["filename"], self.source.name)
+        exported = self.app.state.packages.export(self.cid, pid)
+        focus_md = (Path(exported["directory"]) / "exam_focus.md").read_text(encoding="utf-8")
+        self.assertIn("Agent 识别", focus_md)
+        self.assertIn("practice.md#practice-2", focus_md)
+        sid = suggestion["id"]
+        self.assertEqual(self.client.post("/api/focus-delete", json={"course_id": self.other, "focus_id": sid}).status_code, 400)
+        self.assertEqual(self.post("/api/focus-delete", {"course_id": self.cid, "focus_id": sid})["status"], "retracted")
+        refreshed = self.get("/api/course", course_id=self.cid)
+        self.assertEqual(refreshed["focus"][sid]["status"], "retracted")
+        exported = self.app.state.packages.export(self.cid, pid)
+        saved = json.loads((Path(exported["directory"]) / "focus.json").read_text(encoding="utf-8"))
+        self.assertEqual(saved, [])
+
+    def test_named_focus_replaces_inference_and_deleted_topic_is_not_inferred_again(self):
+        self.queue()
+        state = self.app.state.service.store.read(self.cid)
+        fallback, = self.get("/api/course", course_id=self.cid)["focus"].values()
+        self.assertEqual(fallback["topic_title"], "栈")
+        self.assertEqual(self.app.state.service.store.read(self.cid)["revision"], state["revision"])
+        user = self.post("/api/focus", {"course_id": self.cid, "title": "栈", "note": "优先练栈"})
+        self.assertEqual(list(self.get("/api/course", course_id=self.cid)["focus"]), [user["id"]])
+        self.post("/api/focus-delete", {"course_id": self.cid, "focus_id": user["id"]})
+        remaining = self.get("/api/course", course_id=self.cid)["focus"]
+        self.assertEqual(list(remaining), [user["id"]])
+        self.assertEqual(remaining[user["id"]]["status"], "retracted")
+
+    def test_focus_links_require_evidence_and_chapter_marks_have_worked_subtopics(self):
+        from good_student.focus_suggestions import focus_cards
+        pid, _ = self.prepare_package()
+        state = self.app.state.service.store.read(self.cid)
+        bundle = self.app.state.packages.read(self.cid, pid)
+        chapter = bundle["chapters"][0]
+        chapter["title"] = "第10章 栈"
+        q = dict(bundle["practice"][0], id="unrelated", focus_title="按需分页与地址映射", question="什么是虚拟内存？",
+                 answer="按需分页", explanation="通过地址映射访问所需内存。")
+        bundle["practice"].append(q)
+        chapter["questions"].append(q)
+        emphasized = {"id": "hidden", "source_type": "teacher_explicit", "claim_type": "priority",
+                      "topic_title": "缓存", "status": "active"}
+        chapter_mark = {"id": "mine", "source_type": "user_designated", "topic_title": "第十章最重要",
+                        "status": "active"}
+        state["focus"] = {mark["id"]: mark for mark in (emphasized, chapter_mark)}
+        cards = focus_cards(state, bundle, state["focus"].values())
+        inferred = {f["topic_title"]: f for f in cards.values() if f["source_type"] == "agent_inferred"}
+        self.assertNotIn("unrelated", inferred["连续入栈"]["question_ids"])
+        self.assertEqual(inferred["按需分页与地址映射"]["question_ids"], ["unrelated"])
+        self.assertEqual(len(cards["mine"]["subpoints"]), 3)
+        self.assertTrue(all(part["method_steps"] and part["question_ids"] for part in cards["mine"]["subpoints"]))
+
+    def test_deleted_focus_is_hidden_from_workbench_package_copies(self):
+        user = self.post("/api/focus", {"course_id": self.cid, "title": "栈", "note": "优先练栈"})
+        pid, _ = self.prepare_package()
+        initial = self.get("/api/course", course_id=self.cid)
+        self.assertEqual([item["id"] for item in initial["package"]["focus"]], [user["id"]])
+        self.post("/api/focus-delete", {"course_id": self.cid, "focus_id": user["id"]})
+        updated = self.get("/api/course", course_id=self.cid)
+        self.assertEqual(updated["package"]["focus"], [])
+        self.assertEqual(updated["preview"]["focus"], [])
+        self.assertEqual(len(self.get("/api/package", course_id=self.cid, package_id=pid)["focus"]), 1)
+
     def test_partial_build_resume_from_ui_preserves_package_and_completed_chapter(self):
         old_pid, _ = self.prepare_package()
         manager, jobs = self.app.state.packages, self.app.state.jobs
@@ -374,7 +445,8 @@ class WorkbenchTest(unittest.TestCase):
         ])
         pid = manifest["id"]
         manager.write_chapter(self.cid, pid, "stack", old_chapter)
-        manager.publish(self.cid, pid, partial=True)
+        publication = manager.publish(self.cid, pid, partial=True)
+        self.assertFalse(publication["review_only"])
         owned = jobs.claim(self.cid, job["id"], "partial-builder")
         jobs.update(self.cid, job["id"], owned["lease_token"], progress={"completed": 1, "total": 2})
         jobs.complete(self.cid, job["id"], owned["lease_token"], pid, partial=True)
@@ -390,6 +462,44 @@ class WorkbenchTest(unittest.TestCase):
         preview = self.get("/api/package", course_id=self.cid, package_id=pid, preview=True)
         self.assertEqual([chapter["id"] for chapter in preview["chapters"]], ["stack"])
         self.assertEqual(self.get("/api/package", course_id=self.cid)["manifest"]["id"], old_pid)
+
+    def test_completed_partial_build_reports_source_review_without_losing_content(self):
+        old_pid, _ = self.prepare_package()
+        service, manager, jobs = self.app.state.service, self.app.state.packages, self.app.state.jobs
+        old_package = manager.read(self.cid, old_pid)
+        sid = old_package["chapters"][0]["source_ids"][0]
+        with service.store.transaction(self.cid) as state:
+            state["sources"][sid].update(status="partial", location_type="slide", filename="旧版课件.ppt")
+        job = self.post("/api/jobs", {"course_id": self.cid})
+        manifest = manager.create(self.cid, job, [{"id": "stack", "title": "栈", "source_ids": [sid], "question_count": 2}])
+        pid = manifest["id"]
+        manager.write_chapter(self.cid, pid, "stack", old_package["chapters"][0])
+        manager.write_overview(self.cid, pid, old_package["overview"], old_package["mindmap"])
+        self.assertTrue(manager.publish(self.cid, pid, partial=True)["review_only"])
+        owned = jobs.claim(self.cid, job["id"], "review-builder")
+        jobs.complete(self.cid, job["id"], owned["lease_token"], pid, partial=True)
+
+        # A historical package without the persisted flag is classified identically.
+        path = service.store.contained(self.cid, f"packages/{pid}/manifest.json")
+        historical = manager._manifest(self.cid, pid)
+        historical.pop("review_only")
+        atomic_json(path, historical)
+        course = self.get("/api/course", course_id=self.cid)
+        entry = next(item for item in course["jobs"] if item["id"] == job["id"])
+        self.assertTrue(entry["review_only"])
+        self.assertEqual(entry["status"], "partial")
+        self.assertEqual(entry["stage"], "章节已整理 · 资料待核对")
+        self.assertEqual(course["preview"]["manifest"]["id"], pid)
+        self.assertEqual(course["preview"]["manifest"]["status"], "partial")
+        self.assertTrue(course["preview"]["manifest"]["review_only"])
+        self.assertTrue(any("旧版课件" in warning for warning in course["preview"]["manifest"]["warnings"]))
+        self.assertEqual(len(course["preview"]["practice"]), 2)
+        self.assertEqual(course["package"]["manifest"]["id"], old_pid)
+        resumed = self.post("/api/jobs", {"course_id": self.cid,
+                                         "settings": {"resume_job_id": job["id"]}})
+        self.assertTrue(resumed["reused"])
+        self.assertTrue(resumed["review_only"])
+        self.assertEqual(jobs.read(self.cid, job["id"])["status"], "partial")
 
     def test_export_download_and_cross_course_file_boundary(self):
         pid, _ = self.prepare_package()

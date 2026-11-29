@@ -86,8 +86,13 @@ class WorkbenchBridgeTest(unittest.TestCase):
         ]})
         package = self.owned("package-create", jid, first_token, "--file", plan)
         pid = package["id"]
+        jobs = JobManager(self.service)
+        self.assertEqual(jobs.read(self.cid, jid)["progress"]["total"], 2)
+        self.owned("checkpoint", jid, first_token, "--stage", "正在整理：栈", "--chapter", "stack")
+        self.assertEqual(jobs.read(self.cid, jid)["active_chapter_id"], "stack")
         first_chapter = self.save_json("栈.json", self.chapter(sid, "栈", "后进先出"))
         self.owned("chapter-save", jid, first_token, "--chapter", "stack", "--file", first_chapter)
+        self.assertIsNone(jobs.read(self.cid, jid)["active_chapter_id"])
         released = self.owned("release", jid, first_token, "--error", "模拟宿主会话结束")
         self.assertEqual(released["status"], "waiting_agent")
         self.assertEqual({k: released["progress"][k] for k in ("completed", "total")}, {"completed": 1, "total": 2})
@@ -110,6 +115,7 @@ class WorkbenchBridgeTest(unittest.TestCase):
                     expect_ok=False)
         self.assertEqual(len(PackageManager(self.service).read(self.cid, pid)["chapters"]), 1)
         self.owned("chapter-save", jid, second_token, "--chapter", "queue", "--file", queue_file)
+        self.assertEqual(jobs.read(self.cid, jid)["stage"], "正在整理总览和知识脉络")
         overview = self.save_json("概览.json", {
             "overview": "本课程比较栈与队列的操作端和元素次序。先掌握各自的操作规则，再完成例题和独立练习。",
             "mindmap": "flowchart TD\n A[线性结构] --> B[栈]\n A --> C[队列]",
@@ -164,8 +170,8 @@ class WorkbenchBridgeTest(unittest.TestCase):
         self.assertEqual(resumed["id"], jid)
         self.assertEqual(resumed["package_id"], pid)
         self.assertEqual({k: resumed["progress"][k] for k in ("completed", "total")}, {"completed": 1, "total": 1})
-        self.assertGreaterEqual(resumed["progress"]["percent"], 0)
-        self.assertLess(resumed["progress"]["percent"], 100)
+        self.assertEqual(resumed["status"], "waiting_agent")
+        self.assertEqual(resumed["progress"]["percent"], 100)
         self.assertIsNone(resumed["progress"]["estimated_completion_at"])
         new_owner = self.run_cli("claim", "--course", self.cid, "--job", jid, "--worker", "second")
         new_token = new_owner["lease_token"]

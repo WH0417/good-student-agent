@@ -134,7 +134,7 @@ def _load_checkpoint(path: Path, identity: dict):
         return None
 
 
-def transcribe_audio(path: Path, work_dir: Path, *, model=None, language="zh", transcriber=None) -> dict:
+def transcribe_audio(path: Path, work_dir: Path, *, model=None, language="zh", transcriber=None, on_progress=None) -> dict:
     """Transcribe an audio file locally, preserving partial output on failure.
 
     ``transcriber`` may be a WhisperModel-like object or a callable with the
@@ -228,6 +228,9 @@ def transcribe_audio(path: Path, work_dir: Path, *, model=None, language="zh", t
                 raise ValueError("转写片段时间顺序异常，保留已完成内容")
             signatures.add(signature)
             segments.append(segment)
+            if on_progress:
+                on_progress({"completed": round(locator['end'], 1), "total": duration,
+                             "unit": "秒", "phase": "录音转写"})
             # Periodic progress also survives process interruption, without
             # rewriting a long lecture's whole cache for every short sentence.
             if len(segments) % 5 == 0:

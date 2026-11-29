@@ -8,6 +8,8 @@
 
 `scripts/student.py` 会自动选择同项目的运行环境，并将语音与 OCR 模型缓存放在该环境下。打包技能不包含 Python、第三方引擎和模型；首次使用由 Agent 准备。网络不可用或宿主完全禁止执行工具时，不能宣称完成自动识别，可以先处理用户已有文本。
 
+工作台短句听写使用本地多语言 Whisper base。由 Agent 在所选运行环境中调用 `faster_whisper.utils.download_model('base', output_dir=模型路径, use_auth_token=False)` 一次性准备公开模型。默认模型路径为运行环境下的 `models/asr/dictation-base`，也可在启动服务时指定 `GOOD_STUDENT_DICTATION_MODEL`。模型下载完成后，麦克风音频只发往本机服务。
+
 ## 录音
 
 以 `kind=audio` 导入常见录音文件，会自动调用本地 faster-whisper，保留真实片段时间。默认中文 CPU 转写；可用 `GOOD_STUDENT_WHISPER_MODEL` 指定模型名或本地模型路径，`GOOD_STUDENT_AUDIO_LANGUAGE` 指定语言或 auto。首次使用下载模型，之后缓存复用。

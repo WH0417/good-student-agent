@@ -309,7 +309,7 @@ class JobManagerTest(unittest.TestCase):
                              progress={"completed": float("inf")})
         self.assertNotIn("completed", self.jobs.read(self.cid, job["id"])["progress"])
 
-    def test_progress_percent_is_real_and_partial_never_looks_complete(self):
+    def test_progress_counts_and_terminal_status_are_independent(self):
         job = self.jobs.create(self.cid)
         self.assertEqual(job["progress"]["percent"], 0)
         self.assertIsNone(job["eta_seconds"])
@@ -323,14 +323,47 @@ class JobManagerTest(unittest.TestCase):
         self.assertEqual(paused["progress"]["percent"], 25)
         self.assertIsNone(paused["estimated_completion_at"])
         new_owner = self.jobs.claim(self.cid, job["id"], "next-worker")
-        self.jobs.update(self.cid, job["id"], new_owner["lease_token"], progress={"completed": 4, "total": 4})
+        finalizing = self.jobs.update(self.cid, job["id"], new_owner["lease_token"],
+                                     progress={"completed": 4, "total": 4})
+        self.assertEqual(finalizing["progress"]["eta_status"], "finalizing")
         partial = self.jobs.complete(self.cid, job["id"], new_owner["lease_token"], "pkg_123456789abc", partial=True)
-        self.assertLess(partial["progress"]["percent"], 100)
+        self.assertEqual(partial["status"], "partial")
+        self.assertEqual(partial["progress"]["percent"], 100)
+        self.assertEqual(partial["progress"]["eta_status"], "finished")
         self.assertIsNone(partial["eta_seconds"])
         self.jobs.resume(self.cid, job["id"])
         final_owner = self.jobs.claim(self.cid, job["id"], "final-worker")
         complete = self.jobs.complete(self.cid, job["id"], final_owner["lease_token"], "pkg_123456789abc")
         self.assertEqual(complete["progress"]["percent"], 100)
+
+    def test_timing_separates_queue_active_attempt_heartbeat_and_checkpoint(self):
+        job = self.jobs.create(self.cid)
+        self.assertIsNone(job["started_at"])
+        self.assertIsNone(job["elapsed_seconds"])
+        self.assertEqual(job["progress"]["eta_status"], "waiting")
+        self.time += 45
+        claimed = self.jobs.claim(self.cid, job["id"], "worker")
+        token = claimed["lease_token"]
+        self.assertEqual(claimed["elapsed_seconds"], 0)
+        self.assertEqual(claimed["started_at"], claimed["attempt_started_at"])
+        self.time += 3
+        checkpoint = self.jobs.update(self.cid, job["id"], token, stage="整理章节")
+        self.time += 4
+        heartbeat = self.jobs.heartbeat(self.cid, job["id"], token)
+        self.assertEqual(heartbeat["elapsed_seconds"], 7)
+        self.assertEqual(heartbeat["last_progress_at"], checkpoint["last_progress_at"])
+        self.assertGreater(heartbeat["heartbeat_at"], heartbeat["last_progress_at"])
+        stopped = self.jobs.complete(self.cid, job["id"], token, "pkg_123456789abc", partial=True)
+        self.assertEqual(stopped["finished_at"], stopped["updated_at"])
+        self.assertIsNone(stopped["heartbeat_at"])
+        self.time += 60
+        self.assertEqual(self.jobs.read(self.cid, job["id"])["elapsed_seconds"], 7)
+        self.jobs.resume(self.cid, job["id"])
+        restarted = self.jobs.claim(self.cid, job["id"], "replacement-worker")
+        self.assertEqual(restarted["started_at"], claimed["started_at"])
+        self.assertGreater(restarted["attempt_started_at"], claimed["attempt_started_at"])
+        self.assertEqual(restarted["elapsed_seconds"], 0)
+        self.assertIsNone(restarted["finished_at"])
 
     def test_eta_requires_real_stable_completed_unit_timings_and_stops_on_pause(self):
         self.jobs = JobManager(self.service, lease_seconds=1000, clock=lambda: self.time)
@@ -356,16 +389,24 @@ class JobManagerTest(unittest.TestCase):
         self.time += 30
         self.assertIsNone(self.jobs.read(self.cid, job["id"])["eta_seconds"])
 
-    def test_eta_discards_unstable_or_different_phase_samples(self):
+    def test_eta_discards_supplied_timings_unstable_rates_and_other_phases(self):
+        self.jobs = JobManager(self.service, lease_seconds=1000, clock=lambda: self.time)
         job = self.jobs.create(self.cid)
         token = self.jobs.claim(self.cid, job["id"], "worker")["lease_token"]
+        injected = self.jobs.update(self.cid, job["id"], token,
+                                    progress={"completed": 0, "total": 5, "phase": "OCR", "samples": [10, 12]})
+        self.assertNotIn("samples", injected["progress"])
+        self.time += 1
+        self.jobs.update(self.cid, job["id"], token, progress={"completed": 1, "total": 5, "phase": "OCR"})
+        self.time += 100
         unstable = self.jobs.update(self.cid, job["id"], token,
-                                    progress={"completed": 2, "total": 5, "phase": "OCR", "samples": [1, 100]})
+                                    progress={"completed": 2, "total": 5, "phase": "OCR"})
         self.assertIsNone(unstable["eta_seconds"])
+        self.assertEqual(unstable["progress"]["eta_status"], "variable")
         changed = self.jobs.update(self.cid, job["id"], token,
-                                  progress={"completed": 1, "total": 5, "phase": "讲解", "samples": [
-                                      {"seconds": 10, "phase": "OCR"}, {"seconds": 12, "phase": "OCR"}]})
+                                  progress={"completed": 1, "total": 5, "phase": "讲解"})
         self.assertIsNone(changed["eta_seconds"])
+        self.assertEqual(changed["progress"]["eta_status"], "measuring")
 
     def test_structured_errors_survive_update_and_commit_without_leaking_credentials(self):
         job = self.jobs.create(self.cid)

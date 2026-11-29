@@ -10,7 +10,9 @@ import re
 import tempfile
 import uuid
 
+from .exam import exam_source_ids, is_original_paper, question_evidence, validate_mock_exam, validate_question_links
 from .practice import grade_answer, validate_generated
+from .review_notes import attach_review_notes
 from .storage import DataError, atomic_json, file_lock, now
 
 
@@ -184,7 +186,7 @@ class PackageManager:
                     "status": "building", "chapters": plans, "source_ids": source_ids,
                     "input_sources": snapshots, "created_at": now(), "updated_at": now(), "warnings": [],
                     "original_question_ids": [qid for qid, q in state["questions"].items()
-                                              if q.get("origin") != "ai_generated" and _sources(q).intersection(source_ids)]}
+                                              if q.get("origin") != "ai_generated" and q.get("source_id") in source_ids]}
         with file_lock(self._root(course_id) / ".packages.lock"):
             directory = self._directory(course_id, package_id)
             directory.mkdir(parents=True, exist_ok=False)
@@ -226,19 +228,21 @@ class PackageManager:
             result.append(dict(deepcopy(ref), filename=source.get("filename", ref["source_id"])))
         return result
 
-    def _prepare_question(self, state, plan, item):
+    def _prepare_question(self, state, manifest, plan, item):
         if not isinstance(item, dict):
             raise DataError("练习必须是对象")
         qid = item.get("question_id") or item.get("id")
         original = state["questions"].get(qid)
         if original and original.get("origin") != "ai_generated":
-            if not _sources(original).intersection(plan["source_ids"]):
+            if original.get('source_id') not in plan['source_ids']:
                 raise DataError("原题不属于本章资料")
             if item.get("question") and item["question"].strip() != original["question"].strip():
                 raise DataError("原题题干变化时应另存为AI变式")
             question = deepcopy(original)
             source_answer = original.get("answer")
-            has_source_answer = source_answer is not None and bool(str(source_answer).strip())
+            answer_sid = original.get('answer_source_id') or original.get('source_id')
+            has_source_answer = (answer_sid in manifest['source_ids'] and source_answer is not None
+                                 and bool(str(source_answer).strip()))
             supplied_answer = item.get("answer")
             if has_source_answer:
                 question["answer"] = deepcopy(source_answer)
@@ -257,9 +261,14 @@ class PackageManager:
                 else:
                     question["explanation"] = _text(item.get("explanation") or original.get("explanation"), "原题解析")
             else:
-                question["answer"] = _text(supplied_answer, "原题缺失答案")
-                question["explanation"] = _text(item.get("explanation"), "原题解析")
-                question["answer_origin"] = "agent_generated"
+                question.update(answer_source=None, answer_source_id=None)
+                question['source_ids'] = [sid for sid in question.get('source_ids', []) if sid in manifest['source_ids']]
+                if supplied_answer is None or isinstance(supplied_answer, str) and not supplied_answer.strip():
+                    question.update(answer=None, explanation="暂未找到可核对的答案。", answer_origin="not_provided")
+                else:
+                    question["answer"] = _text(supplied_answer, "原题缺失答案")
+                    question["explanation"] = _text(item.get("explanation"), "原题解析")
+                    question["answer_origin"] = "agent_generated"
             question["origin"] = original.get("origin", "original")
             question["id"] = qid
             return question, False
@@ -293,9 +302,11 @@ class PackageManager:
                 raw_refs = [r for r in chapter_refs if r['source_id'] == sid]
             question['answer_basis'] = 'source_answer'
         else:
-            question['answer_basis'] = ('insufficient_material' if item.get('answer_basis') == 'insufficient_material'
+            question['answer_basis'] = ('insufficient_material'
+                                        if not question.get('answer') or item.get('answer_basis') == 'insufficient_material'
                                         else 'course_material')
-        refs = self._check_refs(state, manifest, plan, raw_refs or chapter_refs)
+        allowed = {'source_ids': manifest['source_ids']} if source_answer else plan
+        refs = self._check_refs(state, manifest, allowed, raw_refs or chapter_refs)
         question['answer_source_refs'] = refs
         question['answer_reference_precision'] = 'specific' if raw_refs else 'chapter'
         if question['answer_reference_precision'] == 'chapter':
@@ -386,26 +397,24 @@ class PackageManager:
                 raise DataError(f"本章需要至少{plan['question_count']}道含答案和解析的练习")
             prepared = []
             for item in raw_questions:
-                question, generated = self._prepare_question(state, plan, item)
-                prepared.append((self._answer_evidence(state, manifest, plan, question, item,
-                                                       chapter['source_refs']), generated))
+                question, generated = self._prepare_question(state, manifest, plan, item)
+                if isinstance(item.get("focus_title"), str) and 1 < len(item["focus_title"].strip()) <= 48:
+                    question["focus_title"] = item["focus_title"].strip()
+                question = self._answer_evidence(state, manifest, plan, question, item, chapter['source_refs'])
+                question['focus_ids'] = validate_question_links(item, question, state, manifest['source_ids'], plan['source_ids'])
+                question.update(question_evidence(question, state, manifest['source_ids']))
+                prepared.append((_flag_visible_answer(question), generated))
             if len({q["id"] for q, _ in prepared}) != len(prepared):
                 raise DataError("本章存在重复练习")
             # Validate the whole chapter before changing the shared question bank.
-            chapter["questions"] = []
-            for question, generated in prepared:
-                if generated:
-                    enriched = question
-                    question = self.service.add_generated(course_id, question)
-                    for key in ('answer_basis', 'answer_source_refs', 'answer_reference_precision',
-                                'answer_note', 'answer_status', 'independent_eligible'):
-                        if key in enriched:
-                            question[key] = enriched[key]
-                    with self.store.transaction(course_id) as current:
-                        current['questions'][question['id']].update({key: deepcopy(question[key]) for key in
-                            ('answer_basis', 'answer_source_refs', 'answer_reference_precision', 'answer_note',
-                             'answer_status', 'independent_eligible') if key in question})
-                chapter["questions"].append(_flag_visible_answer(question))
+            chapter["questions"] = [question for question, _ in prepared]
+            generated_items = [question for question, generated in prepared if generated]
+            if generated_items:
+                self.service._save_generated_questions(course_id, generated_items)
+            # Editing a chapter can orphan IDs or change the answers in a saved mock.
+            if manifest.get('mock_exam_ready') and set(plan.get('question_ids', [])).intersection(
+                    qid for section in self._read_mock_exam(course_id, manifest)['sections'] for qid in section['question_ids']):
+                manifest.pop('mock_exam_ready')
             atomic_json(self._chapter_path(course_id, package_id, chapter_id), chapter)
             _atomic_text(self._chapter_path(course_id, package_id, chapter_id, "md"), self._chapter_markdown(chapter))
             plan.update(status="complete", question_ids=[q["id"] for q in chapter["questions"]], updated_at=now())
@@ -413,7 +422,7 @@ class PackageManager:
             if manifest["status"] == "partial":
                 manifest["status"] = "building"
             atomic_json(self._directory(course_id, package_id) / "manifest.json", manifest)
-            self._write_indexes(course_id, package_id)
+            self._write_indexes(course_id, package_id, state=state)
             return chapter
 
     def write_overview(self, course_id, package_id, overview, mindmap):
@@ -430,7 +439,35 @@ class PackageManager:
             atomic_json(directory / "manifest.json", manifest)
             return manifest
 
-    def _read_chapters(self, course_id, manifest):
+    def write_mock_exam(self, course_id, package_id, content):
+        with file_lock(self._root(course_id) / '.packages.lock'):
+            manifest = self._manifest(course_id, package_id)
+            if manifest['status'] == 'complete':
+                raise DataError('已发布的完整复习包不可修改，请创建新版本')
+            state = self.store.read(course_id)
+            chapters = self._read_chapters(course_id, manifest, state=state)
+            exam = validate_mock_exam(content, state, manifest, chapters, self._check_refs)
+            directory = self._directory(course_id, package_id)
+            atomic_json(directory / 'mock_exam.json', exam)
+            manifest.update(mock_exam_ready=True, updated_at=now())
+            atomic_json(directory / 'manifest.json', manifest)
+            return exam
+
+    def _read_mock_exam(self, course_id, manifest):
+        if not manifest.get('mock_exam_ready'):
+            return None
+        path = self._directory(course_id, manifest['id']) / 'mock_exam.json'
+        try:
+            return json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise DataError('全仿真卷记录无法读取') from exc
+
+    def _read_chapters(self, course_id, manifest, state=None):
+        from .challenges import AnswerReviewManager
+        state = self.store.read(course_id) if state is None else state
+        canonical_questions = state['questions']
+        live_focus = state['focus']
+        reviews = AnswerReviewManager(self.service)
         chapters = []
         for plan in manifest["chapters"]:
             if plan["status"] != "complete":
@@ -441,19 +478,26 @@ class PackageManager:
                 raise DataError(f"章节内容无法读取：{plan['title']}；{exc}") from exc
             if chapter.get("id") != plan["id"]:
                 raise DataError("章节内容编号异常")
-            canonical_questions = self.store.read(course_id)['questions']
             for question in chapter['questions']:
                 canonical = canonical_questions.get(question['id'], {})
                 original_answer = canonical.get('answer')
+                answer_sid = canonical.get('answer_source_id') or canonical.get('source_id')
+                if (canonical and canonical.get('origin') != 'ai_generated'
+                        and answer_sid not in manifest['source_ids'] and question.get('answer_origin') == 'source'):
+                    question.update(answer=None, explanation='本轮选中的资料中暂无可核对的答案。',
+                                    answer_origin='not_provided', answer_status='needs_support',
+                                    answer_basis='insufficient_material', answer_source=None, answer_source_id=None,
+                                    answer_source_refs=[], original_reference_answer=None)
+                    for key in ('candidate_answer', 'candidate_explanation', 'answer_note'):
+                        question.pop(key, None)
                 if (canonical.get('origin') != 'ai_generated' and original_answer is not None
+                        and answer_sid in manifest['source_ids']
                         and str(original_answer).strip() and question.get('answer') != original_answer):
                     question.update(candidate_answer=question.get('answer'),
                                     candidate_explanation=question.get('explanation'), answer=deepcopy(original_answer),
                                     original_reference_answer=deepcopy(original_answer), answer_origin='source',
                                     answer_status='needs_review', answer_basis='source_answer',
                                     explanation=canonical.get('explanation') or '旧版解析与资料答案存在分歧，保留资料原答案，等待质疑复核。')
-            from .challenges import AnswerReviewManager
-            reviews = AnswerReviewManager(self.service)
             chapter["questions"] = [reviews.overlay(course_id, manifest["id"], q) for q in chapter["questions"]]
             for question in chapter['questions']:
                 if question.get('answer_review'):
@@ -463,11 +507,16 @@ class PackageManager:
                 elif not question.get('answer_source_refs'):
                     question['answer_source_refs'] = deepcopy(chapter.get('source_refs', []))
                     question['answer_reference_precision'] = 'chapter'
-                    question['answer_basis'] = 'source_answer' if question.get('answer_origin') == 'source' else 'course_material'
+                    if question.get('answer_origin') == 'source':
+                        question['answer_basis'] = 'source_answer'
+                    elif not question.get('answer') or question.get('answer_basis') == 'insufficient_material':
+                        question.update(answer_basis='insufficient_material', answer_status='needs_support', independent_eligible=False)
+                    else:
+                        question['answer_basis'] = 'course_material'
                     question['answer_note'] = (question.get('answer_note', '') + ' 旧资料包提供章节级出处，具体知识位置需核对。').strip()
+                question.update(question_evidence(question, state, manifest['source_ids']))
             # A withdrawn marker does not remove useful methods, but it no longer
             # presents them as a current formal priority.
-            live_focus = self.store.read(course_id)["focus"]
             for method in chapter.get("focus_methods", []):
                 if method["focus_ids"] and not any(live_focus.get(fid, {}).get("status", "active") == "active"
                                                     and fid in live_focus for fid in method["focus_ids"]):
@@ -475,9 +524,9 @@ class PackageManager:
             chapters.append(chapter)
         return chapters
 
-    def _write_indexes(self, course_id, package_id):
+    def _write_indexes(self, course_id, package_id, state=None):
         manifest = self._manifest(course_id, package_id)
-        chapters = self._read_chapters(course_id, manifest)
+        chapters = self._read_chapters(course_id, manifest, state=state)
         directory = self._directory(course_id, package_id)
         atomic_json(directory / "outline.json", [{k: c[k] for k in ("id", "title", "status", "source_ids")}
                                                 for c in manifest["chapters"]])
@@ -488,16 +537,23 @@ class PackageManager:
                                                                     *[q["question"] for q in c["questions"]]])}
                                               for c in chapters])
 
-    def _gaps(self, course_id, manifest, chapters):
-        state = self.store.read(course_id)
+    def _publication_gaps(self, course_id, manifest, chapters, state=None):
+        state = self.store.read(course_id) if state is None else state
         gaps = []
+        caveats = []
         covered = {ref["source_id"] for c in chapters for ref in c["source_refs"]}
         for item in manifest["input_sources"]:
             source = state["sources"].get(item["id"])
             if not source or source.get("sha256") != item.get("sha256"):
                 gaps.append(f"资料版本已变化：{item.get('filename') or item['id']}")
             elif source.get("status") != "complete":
-                gaps.append(f"资料未完整处理：{source.get('filename')}（{source.get('status')}）")
+                message = f"资料未完整处理：{source.get('filename')}（{source.get('status')}）"
+                if (source.get("status") == "partial" and source.get("location_type") == "slide"
+                        and source.get("segments")):
+                    # Legacy decks can have readable page text with diagrams left in the original.
+                    caveats.append(message)
+                else:
+                    gaps.append(message)
             if item["id"] not in covered:
                 gaps.append(f"尚无章节覆盖：{item.get('filename') or item['id']}")
         for plan in manifest["chapters"]:
@@ -510,10 +566,21 @@ class PackageManager:
         if not manifest.get("overview_ready"):
             gaps.append("全科概览或总导图未完成")
         for chapter in chapters:
-            gaps.extend(f"{chapter['title']}：{w}" for w in chapter["warnings"])
-            if any(q.get('answer_status') == 'needs_support' for q in chapter['questions']):
+            caveats.extend(f"{chapter['title']}：{w}" for w in chapter["warnings"])
+            if any(q.get('answer_status') in ('needs_support', 'pending_generation') for q in chapter['questions']):
                 gaps.append(f"{chapter['title']}：部分答案缺少课程资料依据，尚未确认")
-        return list(dict.fromkeys(gaps))
+        return list(dict.fromkeys(gaps + caveats)), bool(caveats) and not gaps
+
+    def review_only(self, course_id, manifest, *, chapters=None, state=None):
+        if manifest["status"] != "partial" or not manifest.get("published_at"):
+            return False
+        if "review_only" in manifest:
+            return manifest["review_only"]
+        # Existing partial publications may predate the distinction.
+        if not manifest.get("overview_ready") or any(c["status"] != "complete" for c in manifest["chapters"]):
+            return False
+        chapters = self._read_chapters(course_id, manifest, state=state) if chapters is None else chapters
+        return self._publication_gaps(course_id, manifest, chapters, state=state)[1]
 
     def publish(self, course_id, package_id, partial=False):
         with file_lock(self._root(course_id) / ".packages.lock"):
@@ -523,12 +590,12 @@ class PackageManager:
                     raise DataError("已发布的完整复习包不可改为部分完成")
                 return manifest
             chapters = self._read_chapters(course_id, manifest)
-            gaps = self._gaps(course_id, manifest, chapters)
+            gaps, review_only = self._publication_gaps(course_id, manifest, chapters)
             if not partial and gaps:
                 raise DataError("复习包未完整完成：" + "；".join(gaps[:8]))
             if partial and not chapters:
                 raise DataError("没有可用章节，不能发布空复习包")
-            manifest.update(status="partial" if gaps or partial else "complete", warnings=gaps,
+            manifest.update(status="partial" if gaps or partial else "complete", warnings=gaps, review_only=review_only,
                             updated_at=now(), published_at=now())
             self._write_indexes(course_id, package_id)
             atomic_json(self._directory(course_id, package_id) / "manifest.json", manifest)
@@ -538,7 +605,7 @@ class PackageManager:
             return manifest
 
     def read(self, course_id, package_id=None, preview=False):
-        root = self._root(course_id)
+        root = self.store.contained(course_id, 'packages')
         if package_id is None:
             if preview:
                 latest = root / "latest.json"
@@ -565,7 +632,12 @@ class PackageManager:
                 except (OSError, ValueError, KeyError) as exc:
                     raise DataError("当前复习包指向损坏，已保留文件") from exc
         manifest = self._manifest(course_id, package_id)
-        chapters = self._read_chapters(course_id, manifest)
+        state = self.store.read(course_id)
+        chapters = self._read_chapters(course_id, manifest, state=state)
+        if manifest["status"] == "partial":
+            manifest["review_only"] = self.review_only(course_id, manifest, chapters=chapters, state=state)
+        for chapter in chapters:
+            attach_review_notes(chapter, state["sources"])
         directory = self._directory(course_id, package_id)
         def read_text(name):
             path = directory / name
@@ -573,8 +645,23 @@ class PackageManager:
         focus_path = directory / "focus.json"
         focus = json.loads(focus_path.read_text(encoding="utf-8")) if focus_path.exists() else []
         practice = [dict(q, chapter_id=c["id"], chapter_title=c["title"]) for c in chapters for q in c["questions"]]
+        exam = self._read_mock_exam(course_id, manifest)
+        if exam:
+            paper_ids = {qid for section in exam.get('sections', []) for qid in section['question_ids']}
+            exam_questions = {q['id']: q for q in reversed(practice) if q['id'] in paper_ids}
+            if not is_original_paper({'paper': exam, 'questions': list(exam_questions.values())}):
+                exam = None
+        if exam:
+            exam_status = 'ready'
+        elif exam_source_ids(state, manifest['source_ids']):
+            exam_status = 'available'
+        elif any(state['sources'].get(sid, {}).get('kind') == 'exam' for sid in manifest['source_ids']):
+            exam_status = 'needs_structure'
+        else:
+            exam_status = 'missing'
         return {"manifest": manifest, "chapters": chapters, "overview": read_text("overview.md"),
                 "mindmap": read_text("mindmap.mmd"), "focus": focus, "practice": practice,
+                "mock_exam": exam, "mock_exam_status": exam_status,
                 "focus_methods": [dict(method, chapter_id=c["id"], chapter_title=c["title"])
                                   for c in chapters for method in c.get("focus_methods", [])]}
 
@@ -731,6 +818,8 @@ class PackageManager:
         return "\n".join(lines)
 
     def export(self, course_id, package_id=None):
+        from .focus_suggestions import focus_cards, listed_focus
+
         package = self.read(course_id, package_id)
         if package is None:
             raise DataError("还没有已发布的复习包")
@@ -738,6 +827,8 @@ class PackageManager:
         state = self.store.read(course_id)
         exported_at = now()
         current_focus = self._current_focus(state, set(manifest["source_ids"]))
+        current_focus = [f for f in focus_cards(state, package, current_focus).values()
+                         if listed_focus(f) and f.get("status", "active") == "active"]
         export_id = "package_export_" + uuid.uuid4().hex[:12]
         directory = self.store.contained(course_id, f"exports/{export_id}")
         directory.mkdir(parents=True, exist_ok=False)
@@ -752,9 +843,21 @@ class PackageManager:
         if not current_focus:
             focus_lines += ["本次资料中暂无已确认的正式重点。复习建议不等同于老师会考。", ""]
         for focus in current_focus:
-            label = "用户重点" if focus.get("source_type") == "user_designated" else (
-                "老师明确会考" if focus.get("claim_type") == "exam_assured" else "老师重点")
+            label = {"user_designated": "用户重点", "agent_inferred": "Agent 识别 · 复习建议"}.get(
+                focus.get("source_type"), "老师明确会考" if focus.get("claim_type") == "exam_assured" else "老师重点")
             focus_lines += [f"## {focus.get('topic_title', '')}", "", f"类别：{label}", ""]
+            if focus.get("reason"):
+                focus_lines += [focus["reason"], ""]
+            if focus.get("example_prompt"):
+                focus_lines += [focus["example_prompt"], ""]
+            if focus.get("method_steps"):
+                focus_lines += ["### 做题方法", "", *[f"- {step}" for step in focus["method_steps"]], ""]
+            for part in focus.get("subpoints", []):
+                focus_lines += [f"### {part['topic_title']}", "", *[f"- {step}" for step in part["method_steps"]], ""]
+            related = set(focus.get("question_ids", []))
+            for number, question in enumerate(package["practice"], 1):
+                if question["id"] in related:
+                    focus_lines.append(f"- [练习 {number} · {question['question']}](practice.md#practice-{number})")
             for evidence in focus.get("evidence", []):
                 sid = evidence.get("source_id")
                 source_name = (state["sources"].get(sid, {}).get("filename") or "课程资料") if sid else "用户直接指定"
@@ -766,6 +869,7 @@ class PackageManager:
         filenames = {s["id"]: s.get("filename", s["id"]) for s in manifest["input_sources"]}
         chapter_refs = {chapter["id"]: chapter["source_refs"] for chapter in package["chapters"]}
         for i, q in enumerate(package["practice"], 1):
+            practice_lines += [f'<a id="practice-{i}"></a>', ""]
             label = "AI生成练习" if q.get("origin") == "ai_generated" else "原题"
             source_names = []
             for sid in sorted(_sources(q)):
@@ -803,6 +907,8 @@ class PackageManager:
             practice_lines.append('')
         _atomic_text(directory / "practice.md", "\n".join(practice_lines))
         atomic_json(directory / "practice.json", package["practice"])
+        if package['mock_exam']:
+            atomic_json(directory / 'mock_exam.json', package['mock_exam'])
         learning = self._learning_records(course_id, state, package, exported_at)
         atomic_json(directory / "学习记录.json", learning)
         _atomic_text(directory / "学习记录.md", self._learning_markdown(learning))

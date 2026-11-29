@@ -14,6 +14,7 @@ from urllib.request import urlopen
 import webbrowser
 import zipfile
 
+from .packages import PackageManager
 from .service import StudentService
 from .storage import DataError, atomic_json, file_lock, now
 
@@ -66,15 +67,35 @@ def create_job(service, jobs, payload):
         return _create_job(service, jobs, payload)
 
 
+def _review_only_build(packages, job):
+    if job['kind'] != 'build' or job['status'] != 'partial' or not job.get('package_id'):
+        return False
+    cid = job['course_id']
+    return packages.review_only(cid, packages._manifest(cid, job['package_id']))
+
+
 def _create_job(service, jobs, payload):
     cid = str(payload.get('course_id', ''))
     service.store.read(cid)
     kind = str(payload.get('kind', 'build'))
-    if kind not in ('build', 'question', 'review', 'challenge'):
+    if kind not in ('build', 'paper', 'media', 'slides', 'slide_explain', 'question', 'review', 'challenge'):
         raise DataError('任务类型无效')
     settings = payload.get('settings') or {}
     if not isinstance(settings, dict):
         raise DataError('任务设置无效')
+    if kind == 'paper':
+        from .paper_workflow import queue_paper
+        return queue_paper(service, jobs, cid, payload, settings)
+    if kind in ('slides', 'slide_explain'):
+        from .slide_guidance import queue_slide_analysis, queue_slide_explanation
+        if payload.get('files'):
+            raise DataError('请先将课件归档到本课程')
+        if kind == 'slide_explain':
+            return queue_slide_explanation(service, jobs, cid, payload.get('source_ids'))
+        return queue_slide_analysis(service, jobs, cid) or {
+            'course_id': cid, 'kind': 'slides', 'status': 'completed', 'source_ids': [],
+            'stage': '没有需要分析的课件', 'reused': True,
+        }
     file_kinds = settings.get('file_kinds', {})
     if not isinstance(file_kinds, dict):
         raise DataError('资料类型设置无效')
@@ -82,7 +103,10 @@ def _create_job(service, jobs, payload):
     if any(kind not in valid_kinds for kind in file_kinds.values()):
         raise DataError('资料类型无效')
     if kind == 'build' and settings.get('resume_job_id'):
-        return jobs.resume(cid, settings['resume_job_id'])
+        job = jobs.read(cid, settings['resume_job_id'])
+        if _review_only_build(PackageManager(service), job):
+            return {**job, 'reused': True, 'review_only': True}
+        return jobs.resume(cid, job['id'])
     # Do not import new files into an already frozen active build.
     if kind == 'build':
         existing = next((j for j in jobs.list(cid) if j['kind'] == 'build' and
@@ -99,6 +123,10 @@ def _create_job(service, jobs, payload):
             raise DataError(f'资料不存在或格式暂不支持：{path}')
         resolved = path.resolve()
         requested_kind = file_kinds.get(raw, file_kinds.get(str(resolved), 'auto'))
+        if kind == 'media':
+            from .media_jobs import supports_media
+            if not supports_media({'filename': resolved.name}, settings.get('handwritten_focus') is True):
+                raise DataError('识别模块仅接收相应格式的媒体资料')
         validated.append((resolved, material_kind(resolved) if requested_kind == 'auto' else requested_kind))
     ids = payload.get('source_ids')
     if ids is not None and (not isinstance(ids, list) or any(not isinstance(s, str) for s in ids)):
@@ -109,8 +137,18 @@ def _create_job(service, jobs, payload):
         selected.append(record['source']['id'])
     if not paths and ids is None:
         selected = list(service.store.read(cid)['sources'])
+    exam_ids = settings.get('exam_source_ids', [])
+    if (not isinstance(exam_ids, list) or any(not isinstance(sid, str) for sid in exam_ids)
+            or exam_ids and (kind not in ('build', 'media') or not set(exam_ids).issubset(selected))):
+        raise DataError('只能将本次选中的已归档资料标为往年卷')
+    if exam_ids:
+        replaced = service.exam_sources(cid, exam_ids)
+        selected = [replaced.get(sid, sid) for sid in selected]
     if kind == 'build' and not selected:
         raise DataError('请先选择课程资料')
+    if kind == 'media':
+        from .media_jobs import queue_media
+        return queue_media(service, jobs, cid, list(dict.fromkeys(selected)), settings)
     return jobs.create(cid, list(dict.fromkeys(selected)), request=str(payload.get('request', '')),
                        kind=kind, settings=payload.get('settings') or {})
 
@@ -120,7 +158,8 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     from fastapi.responses import JSONResponse, FileResponse
     from fastapi.staticfiles import StaticFiles
     from .jobs import JobManager
-    from .packages import PackageManager
+    from .exam import exam_source_ids, question_evidence
+    from .paper_workflow import read_paper
     from .runner import AutoRunner
     from .consents import ConsentManager
     from contextlib import asynccontextmanager
@@ -149,6 +188,28 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     def ok(data):
         return {'ok': True, 'data': data}
 
+    def annotated_job(job):
+        response = consents.annotate(job)
+        if job['kind'] in ('media', 'slides'):
+            from .media_jobs import media_steps
+            response['steps'] = media_steps(job)
+        elif job['kind'] == 'build' and job.get('package_id'):
+            manifest = packages._manifest(job['course_id'], job['package_id'])
+            if job['status'] == 'partial' and packages.review_only(job['course_id'], manifest):
+                response.update(review_only=True, stage='章节已整理 · 资料待核对')
+            unfinished_status = {'cancelled': 'cancelled', 'partial': 'not_completed',
+                                 'failed': 'not_completed'}.get(job['status'], 'queued')
+            active_chapter = job.get('active_chapter_id') if job['status'] == 'running' else None
+            response['steps'] = [{'id': c['id'], 'title': c['title'], 'status': 'completed' if c['status'] == 'complete'
+                                  else 'running' if c['id'] == active_chapter else unfinished_status}
+                                 for c in manifest['chapters']]
+        elif job['kind'] == 'paper' and job.get('paper_missing'):
+            response['steps'] = [{'id': f'paper-{i}', 'title': gap['title'],
+                                  'status': 'cancelled' if job['status'] == 'cancelled' else 'queued',
+                                  'message': f"待补{gap['count']}题解析"}
+                                 for i, gap in enumerate(job['paper_missing'])]
+        return response
+
     @app.middleware('http')
     async def local_guard(request: Request, call_next):
         hostname = request.url.hostname
@@ -165,7 +226,8 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
                 size = int(request.headers.get('content-length', '0'))
             except ValueError:
                 size = 2_000_000
-            limit = 200 * 1024 * 1024 if request.url.path == '/api/upload' else 1_000_000
+            limit = {'/api/upload': 200 * 1024 * 1024, '/api/dictation': 4 * 1024 * 1024}.get(
+                request.url.path, 1_000_000)
             if size > limit:
                 return JSONResponse({'ok': False, 'error': '请求内容过大'}, status_code=413)
         response = await call_next(request)
@@ -209,8 +271,31 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
 
     @app.post('/api/mode')
     def set_mode(payload: dict):
-        return ok(service.set_mode(payload['course_id'], payload['mode'],
-                                   payload.get('score_max'), payload.get('passing_score')))
+        cid = payload['course_id']
+        course = service.set_mode(cid, payload['mode'], payload.get('score_max'), payload.get('passing_score'))
+        if course['mode'] == 'high':
+            from .slide_guidance import queue_slide_analysis
+            with file_lock(service.store.contained(cid, 'jobs/.intake.lock'), timeout=15):
+                job = queue_slide_analysis(service, jobs, cid)
+            if job:
+                return ok({**course, 'slide_job': annotated_job(job)})
+        return ok(course)
+
+    @app.get('/api/chapter-insights')
+    def get_chapter_insights(course_id: str, package_id: str | None = None, chapter_id: str | None = None):
+        from .slide_analysis import chapter_insights
+        return ok(chapter_insights(service, course_id, package_id, chapter_id))
+
+    @app.get('/api/slide-image')
+    def slide_image(course_id: str, source_id: str, page: int):
+        from .slide_preview import render_slide
+        return FileResponse(render_slide(service, course_id, source_id, page), media_type='image/jpeg')
+
+    @app.get('/api/slide-original')
+    def slide_original(course_id: str, source_id: str):
+        from .slide_preview import original_deck
+        deck, source = original_deck(service, course_id, source_id)
+        return FileResponse(deck, filename=source['filename'], media_type='application/octet-stream')
 
     @app.get('/api/course')
     def course(course_id: str):
@@ -237,14 +322,37 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             question['answer_origin'] = 'source' if question.get('answer') else 'not_provided'
             if not question.get('answer'):
                 question['answer_status'] = 'pending_generation'
+            question.update(question_evidence(question, state))
             originals.append(_flag_visible_answer(question))
         response['original_questions'] = originals
-        response['jobs'] = [consents.annotate(j) for j in jobs.list(course_id)]
+        course_jobs = jobs.list(course_id)
+        response['jobs'] = [annotated_job(j) for j in course_jobs]
+        from .handwriting import list_handwritten_candidates
+        response['focus_candidates'] = list_handwritten_candidates(state)
+        response['paper'] = read_paper(service, jobs, course_id, snapshot=course_jobs)
+        from .review_notes import attach_question_notes, chapter_issues
+        source_notes = chapter_issues({'source_ids': list(state['sources'])}, state['sources'])
+        attach_question_notes(originals, source_notes)
+        if response['paper']:
+            attach_question_notes(response['paper']['questions'], source_notes)
+        response['exam_sources'] = [
+            {'id': sid, 'filename': state['sources'][sid]['filename']}
+            for sid in exam_source_ids(state, list(state['sources']))
+        ]
         response['consent'] = consents.describe(course_id)
         response['runner'] = runner.snapshot() if runner else {'available': False, 'status': 'manual'}
         response['package'] = packages.read(course_id)
         response['preview'] = packages.read(course_id, preview=True)
+        for bundle in (response['package'], response['preview']):
+            if bundle:
+                bundle['focus'] = [item for item in bundle['focus']
+                                   if state['focus'].get(item['id'], item).get('status', 'active') == 'active']
         visible = response['package'] or response['preview']
+        from .focus_suggestions import focus_cards
+        response['focus'] = focus_cards(state, visible, response['focus'].values())
+        preview = response['preview']
+        if (preview and visible and preview['manifest']['id'] != visible['manifest']['id']):
+            response['preview_focus'] = focus_cards(state, preview, state['focus'].values())
         versions = {q['id']: q.get('reference_version') for q in (visible or {}).get('practice', [])}
         for topic_id, progress in response['progress'].items():
             qid = progress.get('question_id')
@@ -295,16 +403,46 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             raise
         return ok({'path': str(target), 'name': safe_name, 'size': count, 'kind': material_kind(safe_name)})
 
+    @app.post('/api/dictation')
+    async def dictation(request: Request):
+        from starlette.concurrency import run_in_threadpool
+        from .dictation import MAX_BYTES, transcribe_dictation
+
+        audio = bytearray()
+        async for block in request.stream():
+            if len(audio) + len(block) > MAX_BYTES:
+                raise DataError('录音超过4MB，请分段听写。')
+            audio.extend(block)
+        text = await run_in_threadpool(transcribe_dictation, bytes(audio))
+        return ok({'text': text})
+
     @app.post('/api/jobs')
     def queue(payload: dict):
-        return ok(consents.annotate(create_job(service, jobs, payload)))
+        return ok(annotated_job(create_job(service, jobs, payload)))
+
+    @app.post('/api/jobs/cancel')
+    def cancel(payload: dict):
+        return ok(annotated_job(jobs.cancel(payload['course_id'], payload['job_id'])))
+
+    @app.post('/api/isbn')
+    def isbn(payload: dict):
+        from .book_lookup import lookup_isbn
+        cid = payload.get('course_id')
+        if cid:
+            service.store.read(cid)
+        result = lookup_isbn(payload.get('isbn'))
+        if cid:
+            with service.store.transaction(cid) as state:
+                state['course']['isbn'] = result['isbn']
+                state.setdefault('workbench', {})['book_lookup'] = result
+        return ok(result)
 
     @app.post('/api/consent')
     def permission(payload: dict):
         if payload.get('allow') is True:
             granted = consents.grant(payload['course_id'], payload['job_id'])
             job = jobs.read(payload['course_id'], payload['job_id'])
-            if job['status'] in ('partial', 'failed'):
+            if job['status'] in ('partial', 'failed') and not _review_only_build(packages, job):
                 jobs.resume(payload['course_id'], payload['job_id'])
             return ok(granted)
         if payload.get('allow') is False:
@@ -313,7 +451,7 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
 
     @app.get('/api/jobs')
     def get_jobs(course_id: str):
-        return ok([consents.annotate(j) for j in jobs.list(course_id)])
+        return ok([annotated_job(j) for j in jobs.list(course_id)])
 
     @app.get('/api/package')
     def get_package(course_id: str, package_id: str | None = None, preview: bool = False):
@@ -341,9 +479,21 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     def add_focus(payload: dict):
         return ok(service.add_focus(payload['course_id'], payload['title'], payload.get('note') or payload['title']))
 
+    @app.post('/api/focus-delete')
+    def delete_focus(payload: dict):
+        cid = payload['course_id']
+        visible = packages.read(cid, payload.get('package_id')) or packages.read(cid, preview=True)
+        return ok(service.retract_focus(cid, payload.get('focus_id'), '用户从重点清单删除',
+                                       bundle=visible, allow_inferred=True))
+
+    @app.post('/api/focus-confirm')
+    def confirm_handwritten(payload: dict):
+        from .handwriting import confirm_handwritten_focus
+        return ok(confirm_handwritten_focus(service, payload['course_id'], payload['candidate_id'], payload.get('title')))
+
     @app.post('/api/reveal')
     def reveal(payload: dict):
-        reference = package_reference(payload['course_id'], payload['question_id'], payload.get('package_id'))
+        reference = practice_reference(payload)
         return ok(service.show_question(payload['course_id'], payload['question_id'], True, reference=reference))
 
     @app.post('/api/challenge')
@@ -352,8 +502,8 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         return ok(consents.annotate(AnswerReviewManager(service).request(payload['course_id'], payload['package_id'],
                   payload['question_id'], payload.get('reason') or '用户请求重新核对答案与解题过程。')))
 
-    def package_reference(cid, qid, pid=None):
-        bundle = packages.read(cid, pid)
+    def package_reference(cid, qid, pid=None, expected_version=None):
+        bundle = packages.read(cid, pid, preview=bool(pid))
         if not bundle and pid is None:
             bundle = packages.read(cid, preview=True)
         if not bundle:
@@ -363,14 +513,29 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             if pid:
                 raise DataError('题目不属于指定复习包')
             return None
+        if expected_version and question.get('reference_version') != expected_version:
+            raise DataError('这道题的答案刚更新，请刷新后再提交。')
         return {**question, 'reference_package_id': bundle['manifest']['id']}
+
+    def practice_reference(payload):
+        cid, qid = payload['course_id'], payload['question_id']
+        paper_id, version = payload.get('paper_id'), payload.get('reference_version')
+        if not paper_id:
+            return package_reference(cid, qid, payload.get('package_id'), version)
+        paper = read_paper(service, jobs, cid, paper_id)
+        question = next((q for q in paper['questions'] if q['id'] == qid), None)
+        if question is None:
+            raise DataError('题目不属于指定仿真卷')
+        if version and question['reference_version'] != version:
+            raise DataError('仿真卷答案版本不一致，请刷新后提交')
+        return {**question, 'reference_paper_id': paper_id}
 
     @app.post('/api/answer')
     def answer(payload: dict):
         cid, qid = payload['course_id'], payload['question_id']
-        reference = package_reference(cid, qid, payload.get('package_id'))
+        reference = practice_reference(payload)
         attempt = service.answer(cid, qid, payload.get('response', ''), payload.get('used_hint', False), reference=reference)
-        if attempt['result'] == 'unsure':
+        if attempt['result'] == 'unsure' and not attempt.get('reference_paper_id'):
             attempt['review_job'] = jobs.create(cid, request='请评阅这次开放题作答，反馈正确部分、缺漏及改进方向。',
                                                 kind='review', settings={'question_id': qid, 'attempt_id': attempt['id'],
                                                                         'package_id': attempt.get('reference_package_id')})
