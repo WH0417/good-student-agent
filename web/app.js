@@ -147,7 +147,7 @@
     search: '', searchResults: null, exportResult: null, consentJob: null, consentQueue: [], revokeCourseId: '', refreshing: false, needsRender: false, poll: null, generation: 0,
     isbnDraft: null, isbnResult: null, candidateDrafts: new Map(),
     goalDraft: null, chapterModeChange: null, chapterInsights: null, chapterInsightsRequest: null,
-    slideDetails: new Set(), missingSlidesNotices: new Set(),
+    slideDetails: new Set(), openReferenceGroups: new Set(), missingSlidesNotices: new Set(),
   };
   if (!modules.some(x => x[0] === state.page)) state.page = 'overview';
   const launchParams = new URLSearchParams(location.search);
@@ -216,7 +216,7 @@
     state.courseId = id; remember('course', id); state.detail = null; state.chapterId = stored(`chapter_${id}`); state.preview = false;
     restoreSourceSelection(id);
     state.practiceOrigin = null; state.practiceScopes = newPracticeScopes(); state.paperSourceId = ''; state.answers.clear(); state.answerDrafts.clear(); state.revealed.clear(); state.challenges.clear(); state.challengeReasons.clear(); state.answerRevisions.clear(); state.exportResult = null; state.files = []; state.selectedFiles.clear(); state.searchResults = null; state.focusDraft = {}; state.request = ''; state.customQuestion = ''; state.isbnDraft = null; state.isbnResult = null; state.candidateDrafts.clear();
-    state.openAnswers = new Set(); state.answerLoads = new Map();
+    state.openAnswers = new Set(); state.answerLoads = new Map(); state.openReferenceGroups.clear();
     state.goalDraft = null; state.chapterModeChange = null; state.chapterInsights = null; state.chapterInsightsRequest = null; state.slideDetails.clear();
     $('#main').replaceChildren(el('div', { class: 'loading-screen' }, el('div', { class: 'spinner' }), el('p', { text: t('正在打开课程…') })));
     await refreshCourse({ launchChapter });
@@ -266,15 +266,25 @@
   function section(title, subtitle, action) { return el('div', { class: 'section-heading' }, el('div', {}, el('h2', { text: title }), subtitle && el('p', { text: subtitle })), action); }
   function empty(title, subtitle, action, name = 'book') { return el('div', { class: 'empty-state' }, el('div', { class: 'empty-icon' }, icon(name)), el('h3', { text: title }), subtitle && el('p', { text: subtitle }), action); }
   function notice(text, type = '') { return el('div', { class: `notice ${type}`, text }); }
-  function refs(value) {
-    return el('div', { class: 'source-refs' }, ...list(value).map(ref => {
+  function refs(value, groupKey) {
+    const entries = list(value).filter(Boolean);
+    if (!entries.length) return document.createDocumentFragment();
+    const chips = entries.map(ref => {
       const source = sources().find(s => s.id === ref.source_id); const locator = ref.locator || {};
       const name = ref.file || ref.filename || ref.source || source?.filename || ref.source_id || '';
       const page = ref.page || ref.page_number || locator.page || locator.slide; const time = ref.timestamp ?? locator.timestamp ?? locator.start;
       const position = [page && (locator.slide ? msg`幻灯片 ${page}` : msg`第 ${page} 页`), locator.paragraph && msg`第 ${locator.paragraph} 段`, locator.text_block && msg`文本块 ${locator.text_block}`, time != null && time !== false && msg`时间 ${plain(time)}`, ref.question_label && msg`题号 ${ref.question_label}`].filter(Boolean);
       const text = [name, ...position, ref.position_pending && !position.length && t('位置待核对')].filter(Boolean).join(' · ') || ref.text || t('课程资料');
       return el('span', { class: 'source-ref', text, title: text });
-    }));
+    });
+    const label = ui(`资料引用（${chips.length}）`, `Source references (${chips.length})`);
+    return el('details', { class: 'source-ref-group', open: state.openReferenceGroups.has(groupKey),
+      ontoggle: event => {
+        const group = event.currentTarget;
+        if (!group.isConnected) return;
+        if (group.open) state.openReferenceGroups.add(groupKey);
+        else state.openReferenceGroups.delete(groupKey);
+      } }, el('summary', { text: label }), el('div', { class: 'source-refs' }, chips));
   }
   function render() {
     state.needsRender = false;
@@ -662,7 +672,7 @@
         const recognized = item.text || item.quote || item.title || item.topic_title;
         const editor = el('input', { type: 'text', maxlength: 200, 'aria-label': t('校对重点标题'), value: state.candidateDrafts.get(item.id) ?? item.title ?? item.topic_title ?? plain(recognized),
           oninput: event => state.candidateDrafts.set(item.id, event.target.value) });
-        return el('article', {}, el('p', { class: 'small-text focus-candidate-text', text: recognized }), refs([{ ...item, position_pending: true }]),
+        return el('article', {}, el('p', { class: 'small-text focus-candidate-text', text: recognized }), refs([{ ...item, position_pending: true }], `candidate:${item.id}`),
           el('div', { class: 'focus-candidate-actions' }, field(t('重点标题'), editor), button(t('确认重点'), event => busy(event.currentTarget, async () => {
             const courseId = state.courseId; const title = editor.value.trim();
             if (!title) throw new Error(t('请输入核对后的重点标题。'));
@@ -847,8 +857,8 @@
         el('div', { class: 'section-heading' }, el('h3', { text: focusTitle(item) }),
           el('div', { class: 'focus-card-actions' }, badge(t(focusTypes[type].title), type), remove)),
         focusNote(item) && markdown(focusNote(item)),
-        ...evidence.filter(ref => ref.quote).slice(0, 4).map(ref => el('div', {}, el('blockquote', { text: item.candidate_context && ref.quote === '用户核对并确认了图片重点' ? t(ref.quote) : ref.quote }), refs([ref]))),
-        sourceRefs.length > 0 && refs(sourceRefs), focusPractice(item, bank));
+        ...evidence.filter(ref => ref.quote).slice(0, 4).map((ref, index) => el('div', {}, el('blockquote', { text: item.candidate_context && ref.quote === '用户核对并确认了图片重点' ? t(ref.quote) : ref.quote }), refs([ref], `focus:${item.id}:quote:${index}`))),
+        sourceRefs.length > 0 && refs(sourceRefs, `focus:${item.id}`), focusPractice(item, bank));
     }));
     if (!filtered.length) cards.append(el('div', { class: 'card' }, empty(t('暂无该类重点'), '', null, 'focus')));
     const addForm = el('form');
@@ -867,11 +877,11 @@
     if (card) { card.scrollIntoView({ block: 'center' }); card.focus({ preventScroll: true }); }
   }
 
-  function focusPractice(item, bank) {
+  function focusPractice(item, bank, key = item.id) {
     if (item.subpoints?.length) {
       return el('div', { class: 'focus-subpoints' },
         el('h4', { text: ui('本章练习考点', 'Practice topics in this chapter') }),
-        ...item.subpoints.map(part => el('section', {}, el('h4', { text: part.topic_title }), focusPractice(part, bank))));
+        ...item.subpoints.map((part, index) => el('section', {}, el('h4', { text: part.topic_title }), focusPractice(part, bank, `${key}:${index}`))));
     }
     const related = (item.question_ids || []).map(id => bank.get(id)).filter(Boolean);
     const steps = item.method_steps || [];
@@ -881,7 +891,7 @@
       steps.length ? el('ol', { class: 'method-steps' }, ...steps.map(step =>
         el('li', {}, markdown(typeof step === 'string' ? step : step.text || step.description))))
         : el('p', { class: 'muted', text: ui('现有资料不足以总结做题方法。', 'The available materials do not establish a solution method.') }),
-      item.method_source_refs?.length > 0 && refs(item.method_source_refs));
+      item.method_source_refs?.length > 0 && refs(item.method_source_refs, `focus:${key}:method`));
     return el('div', { class: 'focus-practice' }, method, el('h4', { text: ui('关联练习', 'Related practice') }),
       related.length ? el('ul', { class: 'focus-question-links' }, ...related.map(question =>
         el('li', {}, button(plain(question.question).replace(/^(基础|应用|综合)[｜|：:]\s*/, ''), () => jumpToPracticeQuestion(question), 'text'))))
@@ -1102,7 +1112,7 @@
       text: data || error ? t('暂无可展示的重点总结。') : t('正在读取重点总结…') });
     return el('article', { class: 'card chapter-focus-summary' }, section(t('重点总结'), chapter?.title || t('全课程')),
       body,
-      reviewNotes(chapter?.summary_review_notes, chapter?.summary_review_details), list(references).length > 0 && refs(references), chapterReadingActions(chapter, !!summary));
+      reviewNotes(chapter?.summary_review_notes, chapter?.summary_review_details), list(references).length > 0 && refs(references, `chapter:${chapter?.id || 'all'}:summary`), chapterReadingActions(chapter, !!summary));
   }
   const slideImageCache = new Map();
   const slideLoaders = new WeakMap();
@@ -1203,14 +1213,14 @@
       slideOriginal(page, deck),
       points.length > 0 && el('ul', { class: 'slide-points' }, ...points.map(point => el('li', {}, markdown(slidePointText(point))))),
       commands.length > 0 && el('pre', { class: 'slide-commands' }, el('code', { text: commands.map(command => command.command || command.text || plain(command)).join('\n') })),
-      !points.length && !commands.length && el('p', { class: 'small-text muted', text: t('本页未提取到可读文字。') }), refs(slideRef(page.ref, deck, pageNumber)));
+      !points.length && !commands.length && el('p', { class: 'small-text muted', text: t('本页未提取到可读文字。') }), refs(slideRef(page.ref, deck, pageNumber), `slide:${deck.source_id}:${pageNumber}`));
   }
   function slideGuidedCard(lesson, deck) {
     const range = lesson.start === lesson.end ? msg`第 ${lesson.start} 页` : msg`第 ${lesson.start}–${lesson.end} 页`;
     const references = list(lesson.refs);
     return slideDetails(`${deck.source_id}:guided:${lesson.start}:${lesson.end}`, [range, lesson.title && [' · ', lesson.title]],
       markdown(lesson.text), ...list(deck.pages).filter(page => page.number >= lesson.start && page.number <= lesson.end)
-        .map(page => slideOriginal(page, deck)), refs(references.length ? references : slideRef(null, deck, lesson.start)));
+        .map(page => slideOriginal(page, deck)), refs(references.length ? references : slideRef(null, deck, lesson.start), `lesson:${deck.source_id}:${lesson.start}:${lesson.end}`));
   }
   async function queueSlideJob(kind, sourceId) {
     const courseId = state.courseId;
@@ -1302,7 +1312,7 @@
     else card.append(notice(t('章节讲解待整理。'), 'warning'));
     const chapterNotes = reviewNotes(chapter.review_notes, chapter.review_details);
     if (chapterNotes) card.append(chapterNotes);
-    if (chapter.source_refs) card.append(refs(chapter.source_refs));
+    if (chapter.source_refs) card.append(refs(chapter.source_refs, `chapter:${chapter.id}:explanation`));
     card.append(chapterReadingActions(chapter, !!(chapter.explanation || chapter.content)), el('p', { class: 'action-note', text: t('“我已理解”保存为自评；独立练习是否通过会另外记录。') }));
     content.append(menu, card, mark('slides', t('PPT 逐页分析'), el('section', { class: 'chapter-slides' }, chapterInsightsContent(chapter))));
     if (list(chapter.examples).length) content.append(el('section', { class: 'card' }, section(t('例题')), ...list(chapter.examples).map((example, n) => el('div', { class: 'example-card' }, el('h4', { text: example.title || msg`例题 ${n + 1}` }), markdown(example.question || example.description || example.problem), el('details', { class: 'section-spacer' }, el('summary', { text: t('展开解题过程') }), el('div', { class: 'solution' }, markdown(example.solution || example.explanation || example.answer || t('暂无解析。'))))))));
@@ -1521,11 +1531,11 @@
     if (revision) details.append(el('p', { class: 'small-text muted', text: msg`本次会话检测到版本更新：${String(revision.previous).slice(0, 8)} → ${String(revision.current).slice(0, 8)}，${dateLabel(revision.at)}。` }));
     if (oldAttempts.length) details.append(el('p', { class: 'small-text muted', text: msg`保留 ${oldAttempts.length} 次旧版本作答，未直接计作本版本的独立通过。` }));
     if (reviewed.length) details.append(el('p', { class: 'small-text muted', text: msg`已完成 ${reviewed.length} 次答案重审，最近一次：${dateLabel(reviewed[0].updated_at || reviewed[0].completed_at)}。` }));
-    if (question.answer_review) details.append(el('p', { class: 'small-text muted', text: msg`本次重审：${question.answer_review.decision === 'revise' ? t('已修订参考答案与解析') : t('已核对并保留参考答案')} · ${dateLabel(question.answer_review.reviewed_at)}` }), markdown(question.answer_review.reason), refs(question.answer_review.source_refs));
-    if (history.length) details.append(el('ul', { class: 'version-history' }, ...history.map(item => {
+    if (question.answer_review) details.append(el('p', { class: 'small-text muted', text: msg`本次重审：${question.answer_review.decision === 'revise' ? t('已修订参考答案与解析') : t('已核对并保留参考答案')} · ${dateLabel(question.answer_review.reviewed_at)}` }), markdown(question.answer_review.reason), refs(question.answer_review.source_refs, `review:${questionKey(question)}`));
+    if (history.length) details.append(el('ul', { class: 'version-history' }, ...history.map((item, index) => {
       if (typeof item === 'string') return el('li', { text: item });
       const row = el('li', {}, el('span', { text: [item.title || (item.decision === 'revise' ? t('修订参考答案') : item.decision === 'keep' ? t('保留答案并记录核对说明') : item.note || t('历史核对版本')), item.reference_version && String(item.reference_version).slice(0, 12), (item.reviewed_at || item.at) && dateLabel(item.reviewed_at || item.at)].filter(Boolean).join(' · ') }), item.reason && markdown(item.reason));
-      if (item.previous_answer != null || item.answer != null) row.append(el('details', { class: 'section-spacer' }, el('summary', { text: t('查看这次重审前后的参考答案') }), el('div', { class: 'solution' }, el('h4', { text: t('重审前版本') }), markdown(item.previous_answer ?? t('未记录')), el('h4', { class: 'section-spacer', text: t('本次核对版本') }), markdown(item.answer ?? t('未记录')), refs(item.source_refs))));
+      if (item.previous_answer != null || item.answer != null) row.append(el('details', { class: 'section-spacer' }, el('summary', { text: t('查看这次重审前后的参考答案') }), el('div', { class: 'solution' }, el('h4', { text: t('重审前版本') }), markdown(item.previous_answer ?? t('未记录')), el('h4', { class: 'section-spacer', text: t('本次核对版本') }), markdown(item.answer ?? t('未记录')), refs(item.source_refs, `history:${questionKey(question)}:${item.reference_version || index}`))));
       return row;
     })));
     return details;
@@ -1592,7 +1602,7 @@
         event.target.value = '';
       } }, el('option', { value: '', text: t('跳转到试卷分区') }), ...paper.sections.map((item, index) => el('option', { value: index + 1, text: msg`${item.title} · ${item.count} 题${item.points != null ? msg` · ${item.points} 分` : ''}` })));
       const amount = msg`${paper.questions.length} 题${paperSheet.total_points != null ? msg` · ${paperSheet.total_points} 分` : ''}`;
-      page.append(el('section', { class: 'card practice-paper' }, section(paperSheet.title, amount, sectionSelect), refs(paperSheet.source_refs)));
+      page.append(el('section', { class: 'card practice-paper' }, section(paperSheet.title, amount, sectionSelect), refs(paperSheet.source_refs, `paper:${currentPaper?.id || bundle?.manifest?.id}`)));
       for (const [index, part] of paper.sections.entries()) {
         const partQuestions = paper.questions.slice(part.start, part.start + part.count);
         panel.append(el('section', { id: `practice-section-${index + 1}`, class: 'practice-section', 'aria-labelledby': `practice-section-title-${index + 1}` },
@@ -1639,7 +1649,7 @@
     const sourceRefs = list(source.refs).map(ref => ({ ...ref, position_pending: true }));
     const stem = el('div', { class: 'question-stem' }, markdown(safeQuestionText(question)));
     const practiceNote = question.practice_note?.split(/(?<=。)\s+/u).map(systemText).join(' ') || (question.requires_original_page ? t('本题需要参照来源页的图表或共用材料。') : t('题干已含答案，按讲解题记录。'));
-    const card = el('article', { class: 'card question-card', 'data-practice-question': question.id, 'aria-label': msg`第 ${number} 题`, tabindex: -1 }, top, el('div', { class: 'question-source' }, el('strong', { text: msg`题目出处：${source.label}` }), sourceRefs.length ? refs(sourceRefs) : questionOriginKey(question) === 'provided' && el('span', { class: 'subtle', text: t(' · 位置待核对') })), (leaked || question.requires_original_page) && notice(practiceNote, 'warning'), question.answer_status === 'needs_review' && notice(t('资料答案有疑点，待复核。'), 'warning'), state.answerRevisions.has(question.id) && notice(t('答案已更新，请重新查看解析。'), 'warning'), pendingReview && notice(pendingReview.authorization_required ? t('答案重审等待授权。') : t('答案待重审。'), 'warning'), stem);
+    const card = el('article', { class: 'card question-card', 'data-practice-question': question.id, 'aria-label': msg`第 ${number} 题`, tabindex: -1 }, top, el('div', { class: 'question-source' }, el('strong', { text: msg`题目出处：${source.label}` }), sourceRefs.length ? refs(sourceRefs, `question:${key}`) : questionOriginKey(question) === 'provided' && el('span', { class: 'subtle', text: t(' · 位置待核对') })), (leaked || question.requires_original_page) && notice(practiceNote, 'warning'), question.answer_status === 'needs_review' && notice(t('资料答案有疑点，待复核。'), 'warning'), state.answerRevisions.has(question.id) && notice(t('答案已更新，请重新查看解析。'), 'warning'), pendingReview && notice(pendingReview.authorization_required ? t('答案重审等待授权。') : t('答案待重审。'), 'warning'), stem);
     const checks = list(question.review_details);
     const answerMessages = new Set(checks.filter(item => item.scope === 'answer').map(item => item.message));
     const sourceNotes = reviewNotes(list(question.review_notes).filter(note => !answerMessages.has(note)),
@@ -1743,9 +1753,9 @@
         if (provenance.source && window.workbenchStudyLanguage.needsTranslation(plain(reference), window.workbenchI18n.locale)) {
           panel.append(originalAnswerPanel(reference));
         }
-        if (full.answer_source) panel.append(refs([full.answer_source]));
+        if (full.answer_source) panel.append(refs([full.answer_source], `answer:${questionKey(question)}:source`));
       }
-      if (list(full.answer_source_refs).length) panel.append(el('h4', { class: 'section-spacer', text: full.answer_basis === 'source_answer' ? t('资料答案出处') : t('答案依据 · 本课程资料') }), refs(full.answer_source_refs));
+      if (list(full.answer_source_refs).length) panel.append(el('h4', { class: 'section-spacer', text: full.answer_basis === 'source_answer' ? t('资料答案出处') : t('答案依据 · 本课程资料') }), refs(full.answer_source_refs, `answer:${questionKey(question)}:basis`));
       if (full.answer_reference_precision === 'chapter') panel.append(notice(t('当前为章节级资料出处，具体知识位置仍需核对。'), 'info'));
       if (['needs_support', 'pending_generation'].includes(full.answer_status) || full.answer_basis === 'insufficient_material') panel.append(notice(t('参考答案依据不足，尚未确认。'), 'warning'));
       if (full.explanation || feedback.explanation) panel.append(el('div', { class: 'inline-row section-spacer' }, el('h4', { text: t('解题思路') }), badge(full.explanation_origin === 'source' ? t('资料提供') : t('Agent 整理'), full.explanation_origin === 'source' ? 'teal' : 'outlined')), markdown(full.explanation || feedback.explanation));

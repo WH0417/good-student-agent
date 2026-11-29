@@ -157,6 +157,67 @@ class StudyLanguageWebTest(unittest.TestCase):
         self.assertEqual(lookups, ["access policy", "访问规则"])
         self.assertEqual(p.locator("#global-search").input_value(), "access policy")
 
+    def test_source_reference_lists_collapse_independently_in_both_languages(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        course = {"id": "test-course", "name": "Linux", "mode": "pass"}
+        filename = "第5章字符操作环境.ppt"
+        pages = [3, 4, 7, 8, 10, 11, 14, 18, 21, 22, 23, 24, 27, 28, 29, 30, 32, 33, 37, 38, 41, 43, 44]
+        refs = [{"filename": filename, "locator": {"slide": n}} for n in pages]
+        questions = [{"id": f"q{i}", "question": f"Question {i}", "origin": "provided",
+                      "question_source": {"label": "练习原题", "refs": group}}
+                     for i, group in enumerate([refs, refs[:2], []], start=1)]
+        chapter = {"id": "ch5", "title": "Shell", "source_refs": refs}
+        detail = {"course": course, "package": {"manifest": {"id": "pkg"}, "practice": questions, "chapters": [chapter]}}
+        chapter_summary = "Initial summary"
+
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if not path.startswith("/api/"):
+                source = web / (path.lstrip("/") or "index.html")
+                mime = {".js": "application/javascript", ".css": "text/css", ".html": "text/html"}
+                return route.fulfill(path=str(source), content_type=mime[source.suffix])
+            data = {"/api/courses": [course], "/api/defaults": {}, "/api/course": detail}.get(path)
+            if path == "/api/study-translation":
+                data = {"translations": route.request.post_data_json["texts"]}
+            if path == "/api/chapter-insights":
+                data = {"focus": {"text": chapter_summary, "refs": refs}, "slides": {"status": "hidden"}}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route("http://127.0.0.1:9179/**", respond)
+        p.goto("http://127.0.0.1:9179/?page=practice&practice=provided&study_locale=zh-CN&course=test-course#token=test")
+        groups = p.locator(".question-source")
+        first, second = groups.nth(0), groups.nth(1)
+        summary = first.locator("summary")
+        summary.scroll_into_view_if_needed()
+        self.assertEqual(summary.text_content(), "资料引用（23）")
+        self.assertEqual(groups.nth(2).locator("summary").count(), 0)
+        self.assertEqual(groups.locator(".source-ref:visible").count(), 0)
+        summary.press("Enter")
+        self.assertEqual(first.locator(".source-ref:visible").all_inner_texts(),
+                         [f"{filename} · 幻灯片 {page}" for page in pages])
+        self.assertEqual(second.locator(".source-ref:visible").count(), 0)
+        second.locator("summary").click()
+        summary.press("Space")
+        self.assertEqual(first.locator(".source-ref:visible").count(), 0)
+        self.assertEqual(second.locator(".source-ref:visible").count(), 2)
+
+        p.get_by_role("button", name="Switch to English").click()
+        self.assertEqual(summary.text_content(), "Source references (23)")
+        summary.click()
+        self.assertIn(filename, first.locator(".source-ref:visible").last.inner_text())
+        self.assertRegex(first.locator(".source-ref:visible").last.inner_text(), r"(?i)slide 44$")
+
+        p.goto("http://127.0.0.1:9179/?page=chapters&course=test-course#token=test")
+        card = p.locator(".chapter-focus-summary")
+        card.get_by_text(chapter_summary, exact=True).wait_for()
+        self.assertEqual(card.locator(".source-ref:visible").count(), 0)
+        card.get_by_text("Source references (23)", exact=True).click()
+        chapter_summary = "Updated chapter summary"
+        p.locator("#refresh-button").click()
+        card.get_by_text(chapter_summary, exact=True).wait_for()
+        self.assertEqual(card.locator(".source-ref:visible").count(), 23)
+
     def test_source_passages_and_lazy_page_and_region_previews(self):
         web = Path(__file__).resolve().parents[1] / "web"
         course = {"id": "test-course", "name": "Linux", "mode": "pass"}

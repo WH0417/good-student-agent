@@ -35,7 +35,11 @@
 .map-navigation{margin-left:8px}
 .practice-tabs{flex-wrap:wrap}
 .practice-paper{margin-bottom:16px}
-.practice-paper .source-refs,.question-source .source-refs{margin-top:6px}
+.source-ref-group { margin-top: 12px; }
+.source-ref-group > summary { width: fit-content; padding: 4px 0; color: var(--teal-dark); font-size: 14px; font-weight: 600; }
+.source-ref-group > summary:hover { text-decoration: underline; }
+.source-ref-group > summary:focus-visible { outline: 2px solid var(--teal); outline-offset: 2px; border-radius: 3px; }
+.source-ref-group > .source-refs, .practice-paper .source-ref-group, .question-source .source-ref-group { margin-top: 6px; }
 .paper-run-actions{align-items:flex-end;flex-wrap:wrap}
 .paper-run-actions .field-label{margin:0;min-width:0}
 .paper-run-actions select{max-width:100%}
@@ -112,7 +116,7 @@
 .isbn-results,.focus-candidate-list { list-style: none; padding: 0; }
 .isbn-results li,.focus-candidate-list article { border-top: 1px solid var(--line); padding: 12px 0; }
 .isbn-results a { color: var(--teal); }
-.isbn-results .inline-row,.focus-candidate-list .source-refs { margin-top: 6px; }
+.isbn-results .inline-row,.focus-candidate-list .source-ref-group { margin-top: 6px; }
 .focus-candidate-text { white-space: pre-wrap; overflow-wrap: anywhere; }
 .chapter-modes { display: inline-flex; gap: 3px; padding: 4px; border: 1px solid var(--line); border-radius: 10px; background: #f2f7f7; }
 .chapter-mode { border: 1px solid transparent; border-radius: 7px; background: none; color: var(--muted); padding: 6px 11px; white-space: nowrap; font-size: 12px; }
