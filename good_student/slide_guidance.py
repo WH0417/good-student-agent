@@ -18,7 +18,7 @@ def queue_slide_analysis(service, jobs, cid):
     return jobs.create(cid, ids, kind='slides')
 
 
-def queue_slide_explanation(service, jobs, cid, ids):
+def queue_slide_explanation(service, jobs, cid, ids, study_locale=None):
     from .slide_analysis import read_guided_deck, slide_sources
 
     state = service.store.read(cid)
@@ -34,7 +34,7 @@ def queue_slide_explanation(service, jobs, cid, ids):
         if (job['kind'] == 'slide_explain' and job['source_ids'] == ids
                 and job['status'] in ('queued', 'waiting_agent', 'running')):
             return {**job, 'reused': True}
-    return jobs.create(cid, ids, kind='slide_explain')
+    return jobs.create(cid, ids, kind='slide_explain', settings={'study_locale': study_locale} if study_locale else {})
 
 
 def deck_context(service, job, start=None, limit=8):

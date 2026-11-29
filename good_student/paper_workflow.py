@@ -85,7 +85,8 @@ def queue_paper(service, jobs, cid, payload, settings):
     # Block background pickup until the local plan is available. Writing both
     # plan and progress under the lease makes a retry reuse the same gaps.
     job = jobs.create(cid, ids, kind='paper', request=str(payload.get('request', '')),
-                      settings={'exam_source_id': sid}, initial_worker='local-paper-plan')
+                      settings={k: settings[k] for k in ('exam_source_id', 'study_locale') if k in settings},
+                      initial_worker='local-paper-plan')
     jid, token = job['id'], job['lease_token']
     try:
         started = time.perf_counter()

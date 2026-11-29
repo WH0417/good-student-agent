@@ -22,6 +22,7 @@ def parser():
     open_ui.add_argument('--materials')
     open_ui.add_argument('--recording', action='append', default=[])
     open_ui.add_argument('--no-browser', action='store_true')
+    open_ui.add_argument('--study-locale', choices=('en', 'zh-CN'))
     serving = commands.add_parser('serve')
     serving.add_argument('--port', type=int, default=0)
     for name in ('jobs', 'wait'):
@@ -138,7 +139,7 @@ def dispatch(args):
     if args.command == 'open':
         return launch(args.data_dir, defaults={'course_id': args.course,
                       'material_directory': args.materials, 'recording_paths': args.recording},
-                      browser=not args.no_browser)
+                      browser=not args.no_browser, study_locale=args.study_locale)
     if args.command == 'serve':
         token = _json(args.data_dir.resolve() / '.workbench/launch.json')['token']
         serve(args.data_dir, token, args.port)

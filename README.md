@@ -4,7 +4,7 @@
 
 ## 怎么开始
 
-下载[好学生技能包 v0.8.1](https://github.com/WH0417/good-student-agent/raw/refs/tags/v0.8.1/releases/good-student-v0.8.1.zip)，解压后放入所用 Agent 的技能目录，或者让 Agent 直接读取 `good-student` 文件夹中的 `SKILL.md`。
+下载[好学生技能包 v0.9.0](https://github.com/WH0417/good-student-agent/raw/refs/tags/v0.9.0/releases/good-student-v0.9.0.zip)，解压后放入所用 Agent 的技能目录，或者让 Agent 直接读取 `good-student` 文件夹中的 `SKILL.md`。
 
 然后直接说：
 
@@ -35,7 +35,9 @@
 
 Agent 会打开本地工作台。选择资料和复习模式，即可整理讲解、可展开的导图、重点与练习。文字输入旁的「语音」按钮支持本地听写，识别结果可修改。
 
-右上角可切换中文或 English。课程原文、题目和答案保留资料所用语言。
+右上角可以选择学习语言。选 English 后，中文资料的章节、大纲、题目、答案解析和任务说明也用英文显示。选中文可以阅读英文资料。点击「查看原文」可对照原题和资料答案。首次使用时按提示准备翻译模型，之后在本机翻译并缓存。
+
+从工作台导出的复习包用选定语言排版，`original/` 中附有可核对的原版讲解和题目。
 
 之后可以自由跳章节、搜索和展开解析，不必反复说“继续”，也不需要翻聊天记录。答案默认折叠，学习记录和错题持续保存，可导出复习包。
 

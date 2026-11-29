@@ -18,6 +18,8 @@ class BundleTest(unittest.TestCase):
             self.assertTrue((folder / "scripts/good_student/vendor/coach/LICENSE").exists())
             self.assertTrue((folder / "scripts/web/app.js").is_file())
             self.assertTrue((folder / "scripts/web/i18n.js").is_file())
+            self.assertTrue((folder / "scripts/web/study-language.js").is_file())
+            self.assertTrue((folder / "scripts/setup_translation.py").is_file())
             self.assertTrue((folder / "scripts/web/vendor/mermaid.min.js").is_file())
             self.assertTrue((folder / "scripts/web/vendor/MERMAID-LICENSE").is_file())
             script = folder / "scripts/student.py"

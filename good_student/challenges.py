@@ -69,7 +69,7 @@ class AnswerReviewManager:
             result.pop("practice_note", None)
         return _flag_visible_answer(result)
 
-    def request(self, course_id, package_id, question_id, reason):
+    def request(self, course_id, package_id, question_id, reason, *, study_locale=None):
         if not isinstance(reason, str) or not reason.strip():
             raise DataError("请说明你质疑答案的原因")
         package = self.packages.read(course_id, package_id)
@@ -78,6 +78,8 @@ class AnswerReviewManager:
             raise DataError("题目不属于指定课程复习包")
         settings = {"package_id": package_id, "question_id": question_id, "qid": question_id,
                     "reason": reason.strip(), "reference_version": question["reference_version"]}
+        if study_locale:
+            settings["study_locale"] = study_locale
         jobs = JobManager(self.service)
         for job in jobs.list(course_id):
             if (job["kind"] == "challenge" and job["status"] in ("queued", "running", "waiting_agent")

@@ -5,6 +5,7 @@
 ## 启动与接单
 
 1. 恢复课程及模式。缺少界面依赖时执行 `scripts/setup_workbench.py --workspace 项目绝对路径`，只在项目内准备环境，不改宿主配置。录音/OCR环境按 media.md。
+   用户指定学习语言时，`open` 带 `--study-locale en` 或 `--study-locale zh-CN`，新建生成任务的 settings 带 `study_locale`。没有指定则沿用工作台中个人的选择。翻译在本机进行，首次可在工作台点击「准备本地翻译」，或由 Agent 运行 `scripts/setup_translation.py --workspace 项目绝对路径`。已有复习包直接切换阅读语言即可。
 2. 执行 `python WB --data-dir DATA open --course COURSE --materials 资料文件夹`；路径可选，已提供的录音用重复的 `--recording 文件` 带入。脚本复用已有服务并打开浏览器；无法打开时返回的 URL 是可用入口。
 3. 用户已明确要求整理给定资料时直接建立任务；尚在界面选择时执行 `wait` 等待提交，每次最多50秒，保持活跃直至收到设置或用户取消，不把启动网页当作整理完成。
 4. 已登录且获本课程资料授权的Codex执行器会自动接单。先看任务状态，不抢占运行中的任务；不可用时，当前宿主可通过`jobs`/`wait`领取并执行。外部授权由工作台确认，新增资料不沿用其他课的许可。额度不足、未登录等错误明确保留来源和检查点，避免自动循环重试。

@@ -2,6 +2,7 @@ __pycache__/
 *.py[cod]
 .venv/
 .runtime/
+.good-student-runtime/
 .media-models/
 data/
 audit/runs/

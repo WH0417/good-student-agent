@@ -17,6 +17,30 @@ from good_student.workbench import create_app
 
 
 class WorkbenchTest(unittest.TestCase):
+    def test_study_translation_is_course_scoped_and_reports_partial_cached_results(self):
+        from good_student.study_translation import save_reviewed_translations, TranslationUnavailable
+        course = self.app.state.service.store.course_dir(self.cid)
+        save_reviewed_translations(course, {'章节标题': 'Chapter title'}, 'en')
+        payload = {'course_id': self.cid, 'locale': 'en', 'texts': ['章节标题']}
+        path = '/api/study-translation'
+        self.assertEqual(self.post(path, payload)['translations'], ['Chapter title'])
+        with patch('good_student.study_translation._model', side_effect=TranslationUnavailable('missing')):
+            mixed = self.client.post(path, json={**payload, 'texts': ['章节标题', '未翻译内容']})
+            self.assertEqual(mixed.status_code, 503)
+            self.assertEqual(mixed.json()['data']['translations'], ['Chapter title', None])
+            other = self.client.post(path, json={**payload, 'course_id': self.other})
+            self.assertEqual(other.json()['data']['translations'], [None])
+        for args in ({'texts': ['a'] * 65}, {'texts': ['a' * 16001]}, {'locale': 'unsupported'},
+                     {'course_id': '../elsewhere'}):
+            self.assertEqual(self.client.post(path, json={**payload, **args}).status_code, 400)
+
+    def test_new_jobs_freeze_display_language_without_changing_course_name(self):
+        job = self.post('/api/jobs', {'course_id': self.cid, 'kind':'question', 'request':'Explain the stack',
+                                      'study_locale': 'en'})
+        self.assertEqual(job['settings']['study_locale'], 'en')
+        self.assertEqual(self.app.state.service.store.read(self.cid)['course']['name'], '数据库')
+        self.assertEqual(self.client.post('/api/jobs', json={'course_id': self.cid, 'study_locale':'unknown'}).status_code, 400)
+
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
         self.root = Path(self.temp.name)

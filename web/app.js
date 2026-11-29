@@ -121,7 +121,7 @@
         out.append(el('blockquote', {}, markdown(quote.join('\n')))); continue;
       }
       if (/^\s*(?:[-*+]\s+|\d+[.)]\s+)/.test(line)) {
-        const ordered = /^\s*\d/.test(line); const ul = el(ordered ? 'ol' : 'ul');
+        const ordered = /^\s*\d/.test(line); const ul = ordered ? el('ol', { start: Number(line.trim().match(/^\d+/)[0]) }) : el('ul');
         while (i < lines.length && /^\s*(?:[-*+]\s+|\d+[.)]\s+)/.test(lines[i])) ul.append(inline(el('li'), lines[i++].replace(/^\s*(?:[-*+]\s+|\d+[.)]\s+)/, '')));
         out.append(ul); continue;
       }
@@ -155,10 +155,18 @@
   try { state.token = hash.get('token') || sessionStorage.getItem('goodstudent_session_token') || ''; if (state.token) sessionStorage.setItem('goodstudent_session_token', state.token); } catch { state.token = hash.get('token') || ''; }
   if (hash.has('token')) history.replaceState(null, '', location.pathname + location.search);
 
-  async function api(path, payload) {
-    const response = await fetch(path, { method: payload === undefined ? 'GET' : 'POST', credentials: 'same-origin', headers: { 'X-Session-Token': state.token, ...(payload !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}) });
+  async function api(path, payload, signal) {
+    if (payload && ['/api/jobs', '/api/mode', '/api/answer', '/api/challenge', '/api/export'].includes(path)) {
+      payload = { ...payload, study_locale: window.workbenchI18n.locale };
+    }
+    const response = await fetch(path, { method: payload === undefined ? 'GET' : 'POST', credentials: 'same-origin', signal, headers: { 'X-Session-Token': state.token, ...(payload !== undefined ? { 'Content-Type': 'application/json' } : {}) }, ...(payload !== undefined ? { body: JSON.stringify(payload) } : {}) });
     let body; try { body = await response.json(); } catch { throw new Error(msg`本地服务返回异常（${response.status}），请重新打开工作台。`); }
-    if (!response.ok || body.ok === false) throw new Error(t(plain(body.error && typeof body.error === 'object' ? body.error.message || body.error : body.error)) || msg`请求未完成（${response.status}）`);
+    if (!response.ok || body.ok === false) {
+      const error = new Error(t(plain(body.error && typeof body.error === 'object' ? body.error.message || body.error : body.error)) || msg`请求未完成（${response.status}）`);
+      error.code = body.code;
+      error.data = body.data;
+      throw error;
+    }
     return Object.hasOwn(body, 'data') ? body.data : body;
   }
   const url = (path, params = {}) => { const query = new URLSearchParams({ course_id: state.courseId, ...Object.fromEntries(Object.entries(params).filter(([, value]) => value != null && value !== '')) }); return `${path}?${query}`; };
@@ -194,6 +202,7 @@
   const progressLabels = { read: '已读', self_assessed: '自评已理解', explained: '已讲解', needs_review: '待复习', practice_passed: '独立练习通过' };
 
   function navigate(page, chapterId) {
+    searchSequence++;
     window.workbenchDictation?.cancel();
     $('#missing-slides-dialog').close();
     state.page = page; state.searchResults = null; state.search = ''; $('#global-search').value = '';
@@ -915,7 +924,7 @@
     else {
       const source = selected ? selected.mindmap_nodes || selected.mindmap : bundle.mindmap_nodes || bundle.mindmap;
       const diagram = selected && !source ? notice(t('这一章的导图尚未生成。')) : mindmap(source, selected?.title || currentCourse().name, selected ? [] : all);
-      page.append(el('div', { class: 'card' }, section(selected?.title || currentCourse().name || t('课程知识脉络'), null, select), diagram));
+      page.append(el('div', { class: 'card course-map-card' }, section(selected?.title || currentCourse().name || t('课程知识脉络'), null, select), diagram));
       if (selected) page.append(button(t('去学习这一章'), () => navigate('chapters', selected.id), 'primary spacious', 'arrow'));
     }
     return page;
@@ -923,7 +932,7 @@
 
   function chapterMenu() {
     const active = activeChapter();
-    return el('aside', { class: 'card chapter-menu', 'aria-label': t('章节列表') }, ...chapters().map((chapter, n) => el('button', { class: `chapter-tab${active?.id === chapter.id ? ' active' : ''}`, type: 'button', onclick: () => { state.chapterId = chapter.id; remember(`chapter_${state.courseId}`, chapter.id); render(); window.scrollTo({ top: 0, behavior: 'instant' }); } }, el('span', { text: `${String(n + 1).padStart(2, '0')}  ${chapter.title}` }), el('br'), badge(t(progressLabels[progressFor(chapter.id).status]) || (chapter.status === 'pending' ? t('正在整理') : t('未开始')), hasRead(chapter.id) ? 'teal' : ''))));
+    return el('aside', { class: 'card chapter-menu', 'aria-label': t('章节列表') }, ...chapters().map((chapter, n) => el('button', { class: `chapter-tab${active?.id === chapter.id ? ' active' : ''}`, type: 'button', onclick: () => { state.chapterId = chapter.id; remember(`chapter_${state.courseId}`, chapter.id); render(); window.scrollTo({ top: 0, behavior: 'instant' }); } }, el('span', {}, String(n + 1).padStart(2, '0') + '  ', el('span', { text: chapter.title })), el('br'), badge(t(progressLabels[progressFor(chapter.id).status]) || (chapter.status === 'pending' ? t('正在整理') : t('未开始')), hasRead(chapter.id) ? 'teal' : ''))));
   }
   const chapterMode = () => state.chapterModeChange?.mode || currentCourse().mode || 'pass';
   const chapterInsightsKey = () => JSON.stringify([state.courseId, currentBundle()?.manifest?.id, activeChapter()?.id, chapterMode()]);
@@ -1068,7 +1077,7 @@
           if (figure.closest('details') === details) slideLoaders.get(figure)?.();
         }
       } else state.slideDetails.delete(key);
-    } }, el('summary', { text: title }), el('div', { class: 'slide-details-body' }, ...content));
+    } }, el('summary', {}, title), el('div', { class: 'slide-details-body' }, ...content));
   }
   const slideRef = (reference, deck, number) => {
     if (Array.isArray(reference)) return reference;
@@ -1085,7 +1094,8 @@
     const pageNumber = page.number;
     const commands = list(page.commands);
     const points = list(page.points);
-    return slideDetails(`${deck.source_id}:base:${pageNumber}`, msg`第 ${pageNumber} 页${page.title && page.title !== `第 ${pageNumber} 页` ? ` · ${page.title}` : ''}`,
+    const title = [msg`第 ${pageNumber} 页`, page.title && page.title !== `第 ${pageNumber} 页` && [' · ', page.title]];
+    return slideDetails(`${deck.source_id}:base:${pageNumber}`, title,
       slideOriginal(page, deck),
       points.length > 0 && el('ul', { class: 'slide-points' }, ...points.map(point => el('li', {}, markdown(slidePointText(point))))),
       commands.length > 0 && el('pre', { class: 'slide-commands' }, el('code', { text: commands.map(command => command.command || command.text || plain(command)).join('\n') })),
@@ -1094,7 +1104,7 @@
   function slideGuidedCard(lesson, deck) {
     const range = lesson.start === lesson.end ? msg`第 ${lesson.start} 页` : msg`第 ${lesson.start}–${lesson.end} 页`;
     const references = list(lesson.refs);
-    return slideDetails(`${deck.source_id}:guided:${lesson.start}:${lesson.end}`, `${range}${lesson.title ? ` · ${lesson.title}` : ''}`,
+    return slideDetails(`${deck.source_id}:guided:${lesson.start}:${lesson.end}`, [range, lesson.title && [' · ', lesson.title]],
       markdown(lesson.text), ...list(deck.pages).filter(page => page.number >= lesson.start && page.number <= lesson.end)
         .map(page => slideOriginal(page, deck)), refs(references.length ? references : slideRef(null, deck, lesson.start)));
   }
@@ -1211,7 +1221,7 @@
       const job = await api('/api/jobs', { course_id: state.courseId, kind: 'question', request: `${chapter ? '当前章节：' + chapter.title + '\n' : ''}${area.value.trim()}`, settings: { chapter_id: chapter?.id, package_id: currentBundle()?.manifest?.id } }); state.customQuestion = ''; toast(job.authorization_required ? t('问题已保存，等待资料处理授权。') : t('问题已保存，等待 Agent 回答。')); await refreshCourse(); maybeOpenConsent(job);
     }), 'secondary small');
     const responses = list(state.detail.responses).filter(r => !chapter || !r.chapter_id || r.chapter_id === chapter.id);
-    return el('section', { class: 'card' }, section(t('课程答疑'), ''), area, el('div', { class: 'section-spacer' }, send),
+    return el('section', { class: 'card chapter-responses' }, section(t('课程答疑'), ''), area, el('div', { class: 'section-spacer' }, send),
       ...responses.slice(-4).reverse().map(response => el('details', { class: 'section-spacer' }, el('summary', { text: response.request || t('已完成的答疑') }), el('div', { class: 'solution' }, markdown(response.text || response.answer || response.response), el('span', { class: 'subtle', text: dateLabel(response.at) })))));
   }
 
@@ -1536,7 +1546,8 @@
       opts.forEach((option, index) => {
         const text = typeof option === 'string' ? option : option.text || option.label || option.value || plain(option); const letter = /^[A-H][.、．:：)）\s]/.test(text) ? text.charAt(0) : String.fromCharCode(65 + index);
         const radio = el('input', { type: 'radio', name: 'response', value: letter, checked: draft.response === letter, required: true, onchange: () => saveDraft({ response: letter }) });
-        optionBox.append(el('label', { class: 'question-option' }, radio, el('span', {}, inline(el('span'), text.startsWith(letter) ? text : `${letter}. ${text}`))));
+        const prefix = text.match(/^[A-H][.、．:：)）\s]+/);
+        optionBox.append(el('label', { class: 'question-option' }, radio, el('span', {}, el('span', { translate: 'no', text: prefix?.[0] || `${letter}. ` }), inline(el('span'), prefix ? text.slice(prefix[0].length) : text))));
       }); form.append(optionBox); getResponse = () => form.querySelector('input[name=response]:checked')?.value || '';
     } else if (question.type === 'true_false') {
       const select = el('select', { 'aria-label': t('选择判断结果'), required: true, onchange: event => saveDraft({ response: event.target.value }) }, el('option', { value: '', text: t('请选择判断结果') }), el('option', { value: '正确', text: t('正确') }), el('option', { value: '错误', text: t('错误') })); select.value = draft.response || '';
@@ -1599,6 +1610,10 @@
     card.append(form, disclosure);
     return card;
   }
+  function originalAnswerPanel(answer) {
+    return el('details', { class: 'source-answer-original' }, el('summary', { text: ui('核对资料原文', 'Check the original answer') }),
+      el('div', { translate: 'no' }, markdown(answer)));
+  }
   function answerExplanationPanel(question, leaked) {
       const latest = latestAttempt(question);
       const full = { ...question, ...(state.revealed.get(questionKey(question)) || {}), ...(latest?.reference || {}) }; const feedback = latest?.feedback || {}; const result = latest?.result || latest?.status;
@@ -1612,9 +1627,15 @@
       if (full.original_reference_answer != null && plain(full.original_reference_answer) && plain(full.original_reference_answer) !== plain(reference)) {
         const originalFromSource = full.original_reference_origin === 'source' || full.original_answer_origin === 'source' || !!(full.answer_source || full.answer_source_id);
         panel.append(el('div', { class: 'inline-row section-spacer' }, el('h4', { text: originalFromSource ? t('资料提供的原始答案') : t('原先的参考答案') }), badge(originalFromSource ? t('资料提供 · 原样留存') : t('历史版本 · 原样留存'), originalFromSource ? 'teal' : 'outlined')), markdown(full.original_reference_answer));
+        if (window.workbenchStudyLanguage.needsTranslation(plain(full.original_reference_answer), window.workbenchI18n.locale)) {
+          panel.append(originalAnswerPanel(full.original_reference_answer));
+        }
       }
       if (reference != null && plain(reference)) {
         panel.append(el('div', { class: 'inline-row section-spacer' }, el('h4', { text: full.original_reference_answer && !provenance.source ? t('本次核对参考答案') : t('参考答案') }), badge(provenance.label, provenance.color)), markdown(reference));
+        if (provenance.source && window.workbenchStudyLanguage.needsTranslation(plain(reference), window.workbenchI18n.locale)) {
+          panel.append(originalAnswerPanel(reference));
+        }
         if (full.answer_source) panel.append(refs([full.answer_source]));
       }
       if (list(full.answer_source_refs).length) panel.append(el('h4', { class: 'section-spacer', text: full.answer_basis === 'source_answer' ? t('资料答案出处') : t('答案依据 · 本课程资料') }), refs(full.answer_source_refs));
@@ -1653,10 +1674,31 @@
     const response = await fetch(parsed.href, { headers: { 'X-Session-Token': state.token }, credentials: 'same-origin' }); if (!response.ok) throw new Error(t('压缩包下载未完成，请重新导出后再试。'));
     const link = document.createElement('a'); const blob = URL.createObjectURL(await response.blob()); link.href = blob; link.download = msg`${currentCourse().name || t('课程')}_复习资料.zip`; document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(blob), 10000);
   }
-  async function searchCourse(query) {
-    if (!query.trim() || !state.courseId) return;
-    const expectedId = state.courseId; const result = await api(url('/api/search', { q: query.trim(), package_id: currentBundle()?.manifest?.id }));
-    if (state.courseId !== expectedId) return; state.search = query.trim(); state.searchResults = list(result.results || result); render();
+  let searchSequence = 0;
+  async function searchCourse(input) {
+    const query = input.trim();
+    if (!query || !state.courseId) return;
+    const request = ++searchSequence, courseId = state.courseId, packageId = currentBundle()?.manifest?.id;
+    const current = () => state.courseId === courseId && searchSequence === request && $('#global-search').value.trim() === query;
+    const lookup = async q => {
+      const result = await api(url('/api/search', { q, package_id: packageId }));
+      return list(result.results || result);
+    };
+    let results = await lookup(query);
+    if (!current()) return;
+    if (!results.length) {
+      const other = /[\u3400-\u9fff\uf900-\ufaff]/u.test(query) ? 'en' : 'zh-CN';
+      try {
+        let equivalent = studyReader.sourceFor(query);
+        if (!equivalent && window.workbenchStudyLanguage.needsTranslation(query, other)) {
+          const translated = await api('/api/study-translation', { course_id: courseId, locale: other, texts: [query] });
+          equivalent = translated.translations?.[0]?.trim();
+        }
+        if (current() && equivalent && equivalent.toLowerCase() !== query.toLowerCase()) results = await lookup(equivalent);
+      } catch { /* A missing translator does not prevent searching the course in its source language. */ }
+    }
+    if (!current()) return;
+    state.search = query; state.searchResults = results; render();
   }
   function searchPage() {
     const results = state.searchResults || [];
@@ -1759,5 +1801,6 @@
     }
   }
   if (state.token) window.workbenchDictation?.setup(() => state.token, toast);
+  const studyReader = window.workbenchStudyLanguage.start(api, () => state.detail?.course?.id === state.courseId ? state.courseId : '');
   initialize();
 })();

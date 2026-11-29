@@ -1,0 +1,157 @@
+"""Browser regression coverage for locally translated study content."""
+from pathlib import Path
+import unittest
+from urllib.parse import parse_qs, urlsplit
+
+try:
+    from playwright.sync_api import Error, sync_playwright
+except ImportError:
+    sync_playwright = None
+
+
+@unittest.skipUnless(sync_playwright, "Playwright is needed for the study-language browser tests")
+class StudyLanguageWebTest(unittest.TestCase):
+    def setUp(self):
+        pw = sync_playwright().start()
+        self.addCleanup(pw.stop)
+        try:
+            browser = pw.chromium.launch(channel="chrome")
+        except Error:
+            try:
+                browser = pw.chromium.launch()
+            except Error:
+                self.skipTest("Chrome or Playwright Chromium is needed")
+        self.addCleanup(browser.close)
+        self.page = browser.new_page()
+        self.page.set_default_timeout(5000)
+        self.page.set_content("""
+          <span id="breadcrumb-course">Linux</span><select id="course-select"></select>
+          <div id="study-language-bar" hidden><span id="study-language-state"></span>
+            <button id="study-language-original"></button><button id="study-language-action"></button></div>
+          <main id="main"><div class="hero-copy"><h2>系统简介</h2><p>使用命令</p></div>
+            <div class="markdown"><strong>权限</strong><code>echo 权限</code></div>
+            <details><summary>Example</summary><div class="markdown">参考解析</div></details>
+            <label class="question-option"><input type="radio" value="B">
+              <span><span translate="no">B. </span>启动系统</span></label>
+            <textarea>我的草稿</textarea><div class="source-refs">我的课件.ppt</div></main>
+        """)
+        self.page.add_script_tag(path=str(Path(__file__).resolve().parents[1] / "web/study-language.js"))
+        self.page.evaluate("""() => {
+          window.language = 'en';
+          window.workbenchI18n = {get locale() {return language}, ui: (zh,en) => language === 'en' ? en : zh};
+          window.en = {'系统简介':'System overview','使用命令':'Using commands','权限':'Permissions',
+            '参考解析':'Reference explanation','启动系统':'Start the system'};
+          window.zh = {'Study plan':'学习计划'};
+          window.calls = [];
+        }""")
+
+    def test_cached_reading_then_setup_and_reversible_dynamic_content(self):
+        p = self.page
+        p.evaluate("""() => {
+          let ready = false;
+          workbenchStudyLanguage.start(async (path, body) => {
+            if (path.endsWith('/prepare')) { ready = true; return {}; }
+            if (path.endsWith('/status')) return {status:'ready'};
+            calls.push(...body.texts);
+            const translations = body.texts.map(s => (body.locale === 'en' ? en : zh)[s] || s);
+            if (!ready) throw Object.assign(Error('model missing'), {code:'translation_setup_required',
+              data:{translations:body.texts.map(s => s === '系统简介' ? en[s] : null)}});
+            return {translations};
+          }, () => 'course-test');
+        }""")
+        p.get_by_text("System overview", exact=True).wait_for()
+        p.get_by_role("button", name="Set up local translation").click()
+        p.get_by_text("Using commands", exact=True).wait_for()
+        self.assertNotIn("参考解析", p.evaluate("calls"))
+        p.locator("summary").click()
+        p.get_by_text("Reference explanation", exact=True).wait_for()
+        self.assertEqual(p.locator("code").inner_text(), "echo 权限")
+        self.assertEqual(p.locator(".source-refs").inner_text(), "我的课件.ppt")
+        self.assertEqual(p.locator("textarea").input_value(), "我的草稿")
+        self.assertEqual(p.locator(".question-option > span").inner_text(), "B. Start the system")
+        self.assertEqual(p.locator("input").input_value(), "B")
+        p.get_by_role("button", name="Show originals").click()
+        p.get_by_text("系统简介", exact=True).wait_for()
+        p.get_by_role("button", name="Show translation").click()
+        p.get_by_text("System overview", exact=True).wait_for()
+        p.evaluate("""() => {window.language = 'zh-CN'; const p=document.createElement('p');
+          p.className='markdown'; p.textContent='Study plan'; document.querySelector('main').append(p);}""")
+        p.get_by_text("学习计划", exact=True).wait_for()
+        p.get_by_text("系统简介", exact=True).wait_for()
+
+    def test_uppercase_english_headings_and_technical_identifiers(self):
+        p = self.page
+        p.evaluate("""() => {
+          language='zh-CN';
+          const words = {'NETWORK CONFIGURATION': '网络配置','LEARNING OBJECTIVES': '学习目标','PERMISSIONS': '权限设置'};
+          document.querySelector('main').innerHTML = Object.keys(words).concat(['TCP/IP','CPU / GPU','MAX_SIZE'])
+            .map(s => '<h2 data-study-text>'+s+'</h2>').join('');
+          workbenchStudyLanguage.start(async (path, body) => {
+            calls.push(...body.texts);
+            return {translations:body.texts.map(s => words[s])};
+          }, () => 'course-test');
+        }""")
+        for title in ("网络配置", "学习目标", "权限设置", "TCP/IP", "CPU / GPU", "MAX_SIZE"):
+            p.get_by_text(title, exact=True).wait_for()
+        self.assertCountEqual(p.evaluate("calls"), ["NETWORK CONFIGURATION", "LEARNING OBJECTIVES", "PERMISSIONS"])
+
+    def test_previous_course_response_cannot_replace_current_page(self):
+        p = self.page
+        p.evaluate("""() => {
+          window.course = 'first';
+          workbenchStudyLanguage.start((path, body) => {
+            if (body.course_id === 'first') return new Promise(resolve => {
+              window.oldResponse = () => resolve({translations:body.texts.map(() => 'Stale translation')});
+            });
+            return Promise.resolve({translations:body.texts.map(() => 'New course')});
+          }, () => course);
+        }""")
+        p.wait_for_function("typeof window.oldResponse === 'function'")
+        p.evaluate("""() => {course='second'; document.querySelector('main').innerHTML='<div class="markdown">第二门课</div>'}""")
+        p.get_by_text("New course", exact=True).wait_for()
+        p.evaluate("oldResponse()")
+        self.assertEqual(p.locator("main").inner_text(), "New course")
+
+    def test_search_fallback_and_verbatim_answer_in_the_workbench(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        course = {"id": "test-course", "name": "Linux", "mode": "pass"}
+        question = {"id": "q1", "question": "什么是访问权限？", "origin": "provided", "answer_origin": "source",
+                    "answer": "允许读取文件。", "explanation": "权限控制文件访问。"}
+        detail = {"course": course, "package": {"manifest": {"id": "test-package"}, "practice": [question]}}
+        lookups = []
+        phrases = {"什么是访问权限？": "What are access permissions?", "允许读取文件。": "Reading the file is permitted.",
+                   "权限控制文件访问。": "Permissions govern file access.", "access policy": "访问规则", "访问规则": "Access policy"}
+
+        def respond(route):
+            parsed = urlsplit(route.request.url)
+            if not parsed.path.startswith("/api/"):
+                source = web / (parsed.path.lstrip("/") or "index.html")
+                mime = {".js": "application/javascript", ".css": "text/css", ".html": "text/html"}
+                return route.fulfill(path=str(source), content_type=mime[source.suffix])
+            data = {"/api/courses": [course], "/api/defaults": {}, "/api/course": detail, "/api/reveal": question}.get(parsed.path)
+            if parsed.path == "/api/study-translation":
+                texts = route.request.post_data_json["texts"]
+                data = {"translations": [phrases.get(text, text) for text in texts]}
+            if parsed.path == "/api/search":
+                query = parse_qs(parsed.query)["q"][0]
+                lookups.append(query)
+                data = [{"title": "访问规则", "text": "权限控制文件访问。"}] if query == "访问规则" else []
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.add_init_script("localStorage.setItem('goodstudent_language','en')")
+        p.route("http://127.0.0.1:9179/**", respond)
+        p.goto("http://127.0.0.1:9179/?page=practice&practice=provided&course=test-course#token=test")
+        p.get_by_text("What are access permissions?", exact=True).wait_for()
+        p.locator(".answer-dropdown summary").click()
+        p.get_by_text("Reading the file is permitted.", exact=True).wait_for()
+        p.get_by_text("Check the original answer", exact=True).click()
+        self.assertEqual(p.locator(".source-answer-original .markdown").inner_text(), "允许读取文件。")
+        p.get_by_role("button", name="Show originals").click()
+        self.assertEqual(p.locator(".answer-panel > .markdown").first.inner_text(), "允许读取文件。")
+        p.get_by_role("button", name="Show translation").click()
+        p.locator("#global-search").fill("access policy")
+        p.locator("#global-search").press("Enter")
+        p.locator(".search-result").wait_for()
+        self.assertEqual(lookups, ["access policy", "访问规则"])
+        self.assertEqual(p.locator("#global-search").input_value(), "access policy")

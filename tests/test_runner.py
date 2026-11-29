@@ -256,6 +256,14 @@ class AutoRunnerTest(unittest.TestCase):
                             "不可伪造complete", "不能静默跳过材料"):
             self.assertIn(requirement, prompt)
 
+    def test_selected_study_language_applies_to_generation_and_existing_answer_rules(self):
+        for kind in ('build', 'paper', 'slide_explain', 'question', 'review'):
+            job = self.job(kind=kind)
+            job['settings'] = {'study_locale': 'en'}
+            prompt = self.runner._prompt(job, 'placeholder-lease')
+            self.assertIn('English', prompt)
+            self.assertIn('原答案', prompt)
+
 
 if __name__ == "__main__":
     unittest.main()

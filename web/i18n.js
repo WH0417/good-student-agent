@@ -737,4 +737,13 @@
       try { localStorage.setItem('goodstudent_language', locale); } catch { /* In-memory preference still works. */ }
     },
   };
+  if (typeof location !== 'undefined') {
+    const launch = new URL(location.href);
+    const requested = launch.searchParams.get('study_locale');
+    if (requested === 'en' || requested === 'zh-CN') {
+      window.workbenchI18n.setLanguage(requested);
+      launch.searchParams.delete('study_locale');
+      history.replaceState(null, '', launch.pathname + launch.search + launch.hash);
+    }
+  }
 })();

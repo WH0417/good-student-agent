@@ -12,7 +12,6 @@ import time
 import uuid
 from urllib.request import urlopen
 import webbrowser
-import zipfile
 
 from .packages import PackageManager
 from .service import StudentService
@@ -67,6 +66,12 @@ def create_job(service, jobs, payload):
         return _create_job(service, jobs, payload)
 
 
+def _study_locale(value):
+    if value is not None and value not in ('en', 'zh-CN'):
+        raise DataError('请选择 English 或简体中文')
+    return value
+
+
 def _review_only_build(packages, job):
     if job['kind'] != 'build' or job['status'] != 'partial' or not job.get('package_id'):
         return False
@@ -83,6 +88,9 @@ def _create_job(service, jobs, payload):
     settings = payload.get('settings') or {}
     if not isinstance(settings, dict):
         raise DataError('任务设置无效')
+    locale = _study_locale(payload.get('study_locale', settings.get('study_locale')))
+    if locale:
+        settings = {**settings, 'study_locale': locale}
     if kind == 'paper':
         from .paper_workflow import queue_paper
         return queue_paper(service, jobs, cid, payload, settings)
@@ -91,7 +99,7 @@ def _create_job(service, jobs, payload):
         if payload.get('files'):
             raise DataError('请先将课件归档到本课程')
         if kind == 'slide_explain':
-            return queue_slide_explanation(service, jobs, cid, payload.get('source_ids'))
+            return queue_slide_explanation(service, jobs, cid, payload.get('source_ids'), locale)
         return queue_slide_analysis(service, jobs, cid) or {
             'course_id': cid, 'kind': 'slides', 'status': 'completed', 'source_ids': [],
             'stage': '没有需要分析的课件', 'reused': True,
@@ -150,7 +158,7 @@ def _create_job(service, jobs, payload):
         from .media_jobs import queue_media
         return queue_media(service, jobs, cid, list(dict.fromkeys(selected)), settings)
     return jobs.create(cid, list(dict.fromkeys(selected)), request=str(payload.get('request', '')),
-                       kind=kind, settings=payload.get('settings') or {})
+                       kind=kind, settings=settings)
 
 
 def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False):
@@ -170,6 +178,8 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     consents = ConsentManager(service)
     web = Path(web_dir or Path(__file__).resolve().parents[1] / 'web').resolve()
     runner = AutoRunner(service) if not test_mode else None
+    from .translation_setup import LocalTranslationSetup
+    translation_setup = LocalTranslationSetup(root.parent)
     @asynccontextmanager
     async def lifespan(app):
         if runner:
@@ -272,6 +282,7 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     @app.post('/api/mode')
     def set_mode(payload: dict):
         cid = payload['course_id']
+        _study_locale(payload.get('study_locale'))
         course = service.set_mode(cid, payload['mode'], payload.get('score_max'), payload.get('passing_score'))
         if course['mode'] == 'high':
             from .slide_guidance import queue_slide_analysis
@@ -280,6 +291,37 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             if job:
                 return ok({**course, 'slide_job': annotated_job(job)})
         return ok(course)
+
+    @app.get('/api/study-translation/status')
+    def study_translation_status():
+        return ok(translation_setup.status())
+
+    @app.post('/api/study-translation/prepare')
+    def prepare_study_translation(payload: dict):
+        course = service.store.course_dir(payload.get('course_id'))
+        if not (course / 'state.json').is_file():
+            raise DataError('课程不存在')
+        return ok(translation_setup.prepare())
+
+    @app.post('/api/study-translation')
+    def translate_study_text(payload: dict):
+        from .study_translation import TranslationUnavailable
+        course = service.store.course_dir(payload.get('course_id'))
+        if not (course / 'state.json').is_file():
+            raise DataError('课程不存在')
+        target = _study_locale(payload.get('locale'))
+        texts = payload.get('texts')
+        if (target is None or not isinstance(texts, list) or len(texts) > 64
+                or any(not isinstance(t, str) or len(t) > 16000 for t in texts)
+                or sum(map(len, texts)) > 48000):
+            raise DataError('翻译内容或目标语言无效')
+        try:
+            return ok({'translations': translation_setup.translate(course, texts, target)})
+        except TranslationUnavailable:
+            from .study_translation import cached_translations
+            return JSONResponse({'ok': False, 'code': 'translation_setup_required',
+                                 'data': {'translations': cached_translations(course, texts, target)},
+                                 'error': '请先准备本地翻译模型。'}, status_code=503)
 
     @app.get('/api/chapter-insights')
     def get_chapter_insights(course_id: str, package_id: str | None = None, chapter_id: str | None = None):
@@ -500,7 +542,8 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     def challenge(payload: dict):
         from .challenges import AnswerReviewManager
         return ok(consents.annotate(AnswerReviewManager(service).request(payload['course_id'], payload['package_id'],
-                  payload['question_id'], payload.get('reason') or '用户请求重新核对答案与解题过程。')))
+                  payload['question_id'], payload.get('reason') or '用户请求重新核对答案与解题过程。',
+                  study_locale=_study_locale(payload.get('study_locale')))))
 
     def package_reference(cid, qid, pid=None, expected_version=None):
         bundle = packages.read(cid, pid, preview=bool(pid))
@@ -533,25 +576,28 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     @app.post('/api/answer')
     def answer(payload: dict):
         cid, qid = payload['course_id'], payload['question_id']
+        locale = _study_locale(payload.get('study_locale'))
         reference = practice_reference(payload)
         attempt = service.answer(cid, qid, payload.get('response', ''), payload.get('used_hint', False), reference=reference)
         if attempt['result'] == 'unsure' and not attempt.get('reference_paper_id'):
             attempt['review_job'] = jobs.create(cid, request='请评阅这次开放题作答，反馈正确部分、缺漏及改进方向。',
                                                 kind='review', settings={'question_id': qid, 'attempt_id': attempt['id'],
-                                                                        'package_id': attempt.get('reference_package_id')})
+                                                                        'package_id': attempt.get('reference_package_id'),
+                                                                        **({'study_locale': locale} if locale else {})})
             attempt['review_job'] = consents.annotate(attempt['review_job'])
         return ok(attempt)
 
     @app.post('/api/export')
     def export(payload: dict):
+        from .localized_export import write_study_archive
         cid = payload['course_id']
+        locale = _study_locale(payload.get('study_locale'))
         result = packages.export(cid, payload.get('package_id'))
         directory = Path(result['directory'])
-        archive = directory / '复习资料.zip'
-        with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as zipped:
-            for path in directory.rglob('*'):
-                if path.is_file() and path != archive:
-                    zipped.write(path, path.relative_to(directory).as_posix())
+        course = service.store.course_dir(cid)
+        filenames = [s.get('filename') for s in service.store.read(cid)['sources'].values()] if locale else []
+        archive = write_study_archive(directory, locale,
+                                      lambda texts, target: translation_setup.translate(course, texts, target), filenames)
         relative = archive.relative_to(service.store.course_dir(cid)).as_posix()
         result['download_url'] = f'/api/download?course_id={cid}&path={relative}'
         return ok(result)
@@ -588,7 +634,8 @@ def serve(data_dir, token, port=0, web_dir=None):
             statefile.unlink()
 
 
-def launch(data_dir, *, defaults=None, browser=True):
+def launch(data_dir, *, defaults=None, browser=True, study_locale=None):
+    _study_locale(study_locale)
     root = Path(data_dir).resolve()
     folder = root / '.workbench'
     folder.mkdir(parents=True, exist_ok=True)
@@ -634,7 +681,7 @@ def launch(data_dir, *, defaults=None, browser=True):
                 time.sleep(0.1)
             if record is None:
                 raise DataError('本地工作台启动超时，已保留日志')
-    url = record['url'] + '#token=' + record['token']
+    url = record['url'] + (('/?study_locale=' + study_locale) if study_locale else '') + '#token=' + record['token']
     opened = webbrowser.open(url, new=2) if browser else False
     return {'url': url, 'browser_opened': bool(opened), 'pid': record['pid'],
             'data_dir': str(root), 'message': '工作台已启动；生成任务由活跃 Agent 接管。'}

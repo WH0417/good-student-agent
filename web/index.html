@@ -9,6 +9,7 @@
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40'%3E%3Crect width='40' height='40' rx='12' fill='%230f8c89'/%3E%3Cpath d='M10 11h8l3 4 3-4h6v19h-8l-3-3-3 3h-6z' fill='white'/%3E%3C/svg%3E">
   <link rel="stylesheet" href="/styles.css">
   <script src="/i18n.js" defer></script>
+  <script src="/study-language.js" defer></script>
   <script src="/dictation.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
@@ -33,6 +34,11 @@
         <button id="language-toggle" class="button secondary small" type="button" lang="en" aria-label="Switch to English">English</button>
         <button id="refresh-button" class="icon-button refresh-button" title="刷新课程" aria-label="刷新课程">↻</button>
       </header>
+      <div id="study-language-bar" hidden>
+        <span id="study-language-state" role="status" aria-live="polite"></span>
+        <button id="study-language-action" type="button" class="button secondary small" hidden></button>
+        <button id="study-language-original" type="button" class="button text small"></button>
+      </div>
       <main id="main" tabindex="-1">
         <div class="loading-screen"><div class="spinner"></div><p>正在打开学习空间…</p></div>
       </main>

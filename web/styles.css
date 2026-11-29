@@ -211,6 +211,10 @@ h4 { font-size: 16px; }
 .focus-question-links .button:hover { text-decoration: underline; }
 .focus-subpoints > section { padding: 12px 0; border-top: 1px solid var(--line); }
 #language-toggle { flex: 0 0 auto; white-space: nowrap; }
+#study-language-bar:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 5px clamp(16px, 3vw, 42px); border-bottom: 1px solid var(--line); background: var(--surface); font-size: 13px; }
+#study-language-state { color: var(--muted); overflow-wrap: anywhere; }
+#study-language-original { margin-left: auto; }
+#study-language-bar [hidden] { display: none; }
 .topbar .global-search { min-width: 0; }
 .grid-two > .stack { min-width: 0; }
 .job-timing { display: flex; flex-wrap: wrap; gap: 4px 14px; margin-top: 5px; }
