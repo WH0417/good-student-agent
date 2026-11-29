@@ -435,11 +435,96 @@
       !reviewOnly && button(ui('查看资料与任务', 'View materials and tasks'), () => navigate('materials'), 'secondary small'),
       state.detail.package && button(t('返回已完成版本'), () => { state.preview = false; render(); }, 'secondary small'));
   }
-  function reviewNotes(items) {
-    const notes = [...new Set(list(items).filter(note => typeof note === 'string' && note.trim()))];
-    if (!notes.length) return null;
+  function reviewPageRanges(detail) {
+    const ranges = list(detail.ranges).filter(r => Array.isArray(r) && Number.isSafeInteger(r[0]) &&
+      Number.isSafeInteger(r[1]) && r[0] > 0 && r[1] >= r[0]);
+    if (ranges.length) return ranges;
+    const pages = list(detail.evidence).map(e => e.locator?.slide || e.locator?.page);
+    return [...new Set(pages.filter(n => Number.isSafeInteger(n) && n > 0))].map(n => [n, n]);
+  }
+  function reviewPageLabel(ranges) {
+    if (!ranges.length) return '';
+    const label = ranges.map(([a, b]) => a === b ? String(a) : `${a}–${b}`).join(ui('、', ', '));
+    return ui(`第 ${label} 页`, `${ranges.length === 1 && ranges[0][0] === ranges[0][1] ? 'Page' : 'Pages'} ${label}`);
+  }
+  function reviewPreview(detail, ranges, crop) {
+    const deck = /\.pptx?$/i.test(detail.filename);
+    if (!detail.source_id || !ranges.length || !deck && !/\.(pdf|jpe?g|png|bmp|tiff?|webp)$/i.test(detail.filename)) return null;
+    const courseId = state.courseId;
+    const citedPage = list(detail.evidence).map(e => e.locator?.slide || e.locator?.page)
+      .find(page => Number.isSafeInteger(page) && ranges.some(([a,b]) => page >= a && page <= b));
+    const firstPage = citedPage || ranges[0][0];
+    const label = crop ? ui('查看原图局部', 'Show original detail') : ui('查看整页', 'Show full page');
+    const body = el('div', { class: 'review-preview-body' });
+    let image;
+    function show(page) {
+      const location = reviewPageLabel([[page, page]]);
+      const caption = `${detail.filename} · ${location}${crop ? ' · ' + locatorLabel({paragraph: crop.paragraph}) : ''}`;
+      const path = url(deck ? '/api/slide-image' : '/api/source-page-image',
+        { course_id: courseId, source_id: detail.source_id, page, ...(crop ? { paragraph: crop.paragraph } : {}) });
+      image = pageImage(path, caption);
+      body.replaceChildren(el('figure', {}, el('figcaption', { text: caption, translate: 'no' }), image.node));
+      image.load();
+    }
+    const details = el('details', { class: 'review-preview', ontoggle: e => {
+      if (e.currentTarget.open && !image) show(firstPage);
+    } }, el('summary', { text: label }));
+    if (ranges.length > 1 || ranges[0][0] !== ranges[0][1]) {
+      const input = el('input', { type: 'number', step: 1, min: Math.min(...ranges.map(r => r[0])),
+        max: Math.max(...ranges.map(r => r[1])), value: firstPage, required: true,
+        'aria-label': ui('核对页码', 'Page to check'), oninput: e => e.target.setCustomValidity('') });
+      const form = el('form', { class: 'review-page-picker', onsubmit: e => {
+        e.preventDefault();
+        const page = input.valueAsNumber;
+        if (!ranges.some(([a, b]) => page >= a && page <= b)) {
+          input.setCustomValidity(ui('请选择标注范围内的页码', 'Choose a page within the cited range'));
+          input.reportValidity(); return;
+        }
+        show(page);
+      } }, input, el('button', { type: 'submit', class: 'button secondary small', text: ui('转到此页', 'Go to page') }));
+      details.append(form);
+    }
+    details.append(body);
+    return details;
+  }
+  function reviewEntry(detail, shownSlide) {
+    const ranges = reviewPageRanges(detail);
+    const evidence = list(detail.evidence);
+    const location = reviewPageLabel(ranges) || (evidence.length ? '' : ui('具体位置待定位', 'Location unconfirmed'));
+    const onlyShownPage = ranges.length === 1 && ranges[0][0] === shownSlide && ranges[0][1] === shownSlide;
+    const title = el('div', { class: 'review-location' },
+      el('strong', { text: detail.filename || ui('来源文件待确认', 'Source file unconfirmed'), translate: 'no' }),
+      location && el('span', { text: location }));
+    return el('section', { class: 'review-issue' }, title, el('p', { text: systemText(detail.message) }),
+      ...evidence.map(item => {
+        const loc = item.locator || {};
+        const hasPosition = ['slide','page','text_block','paragraph','timestamp','start','time_start','sheet'].some(key => loc[key] != null);
+        const line = loc.line ? ui(`第 ${loc.line} 行`, `Line ${loc.line}`) : '';
+        const position = [hasPosition ? locatorLabel(loc) : '', line].filter(Boolean).join(' · ');
+        const crop = Number.isSafeInteger(loc.paragraph) && loc.paragraph > 0 && Array.isArray(loc.box) && loc.box.length === 4
+          && loc.box.every(point => Array.isArray(point) && point.length === 2 && point.every(Number.isFinite))
+          && Number.isSafeInteger(loc.page) && loc.page > 0;
+        const description = item.kind === 'page_context' ? ui('原页节选（具体语句待定位）', 'Page excerpt (exact passage unconfirmed)')
+          : item.kind === 'unavailable' ? ui('未提取到可引用文字', 'No text excerpt available')
+          : loc.ocr_confidence != null || crop ? ui('OCR 识别片段', 'OCR transcription') : ui('相关原文', 'Source passage');
+        return el('div', { class: 'review-evidence' },
+          el('div', { class: 'review-evidence-label', text: [position, description].filter(Boolean).join(' · ') }),
+          item.excerpt && el('blockquote', { translate: 'no', text: item.excerpt }),
+          crop && reviewPreview(detail, [[loc.page, loc.page]], loc));
+      }), !onlyShownPage && reviewPreview(detail, ranges));
+  }
+  function reviewNotes(items, details, shownSlide) {
+    const records = list(details).filter(record => record && typeof record.message === 'string');
+    const located = new Set(records.map(record => record.message));
+    const fallback = [...new Set(list(items).filter(note => typeof note === 'string' && note.trim())
+      .flatMap(note => {
+        if (located.has(note.trim())) return [];
+        const sentences = note.trim().split(/(?<=[。！？])\s*/u);
+        return sentences.some(text => located.has(text)) ? sentences.filter(text => text && !located.has(text)) : [note];
+      }))];
+    if (!records.length && !fallback.length) return null;
     return el('aside', { class: 'source-review-notes' }, el('strong', { text: ui('核对原资料', 'Check the source') }),
-      ...notes.map(note => el('p', { text: systemText(note) })));
+      ...records.map(record => reviewEntry(record, shownSlide)), ...fallback.map(note => el('p', { text: systemText(note) })));
   }
   function overviewPage() {
     const course = currentCourse(); const items = chapters(); const readCount = items.filter(c => hasRead(c.id)).length; const percent = items.length ? Math.round(readCount / items.length * 100) : 0;
@@ -627,11 +712,12 @@
         } })), el('td', { text: source.filename || source.name || source.id }), el('td', {}, archivedKind(source)), el('td', { class: `source-status-${source.status}`, text: materialStatus(source) })))))));
     }
     else sourceCard.append(el('p', { class: 'small-text muted', text: t('暂无已归档资料。') }));
-    const concerns = sources().filter(source => list(source.warnings).length);
+    const concerns = sources().filter(source => list(source.warnings).length || list(source.review_details).length);
     if (concerns.length) sourceCard.append(el('details', { class: 'section-spacer' },
       el('summary', { text: ui('查看各文件的读取情况', 'View file reading notes') }),
-      ...concerns.map(source => el('section', { class: 'file-reading-note' }, el('strong', { text: source.filename }),
-        ...list(source.warnings).map(note => el('p', { text: systemText(plain(note)) }))))));
+      ...concerns.map(source => el('section', { class: 'file-reading-note' }, el('strong', { text: source.filename, translate: 'no' }),
+        list(source.review_details).length ? reviewNotes(source.warnings, source.review_details)
+          : list(source.warnings).map(note => el('p', { text: systemText(plain(note)) }))))));
     const pending = currentBundle()?.manifest;
     if (pending?.status === 'partial' && !pending.review_only && list(pending.warnings).length)
       sourceCard.append(el('details', { class: 'section-spacer' }, el('summary', { text: ui('未完成的整理事项', 'Unfinished processing items') }),
@@ -1016,7 +1102,7 @@
       text: data || error ? t('暂无可展示的重点总结。') : t('正在读取重点总结…') });
     return el('article', { class: 'card chapter-focus-summary' }, section(t('重点总结'), chapter?.title || t('全课程')),
       body,
-      reviewNotes(chapter?.summary_review_notes), list(references).length > 0 && refs(references), chapterReadingActions(chapter, !!summary));
+      reviewNotes(chapter?.summary_review_notes, chapter?.summary_review_details), list(references).length > 0 && refs(references), chapterReadingActions(chapter, !!summary));
   }
   const slideImageCache = new Map();
   const slideLoaders = new WeakMap();
@@ -1036,6 +1122,34 @@
     }
     return slideImageCache.get(path);
   }
+  function pageImage(path, caption) {
+    const node = el('div', { class: 'source-page-image', role: 'status' });
+    let loading = false;
+    function failed(message) {
+      loading = false;
+      node.replaceChildren(el('span', { class: 'slide-preview-status', text: message }), button(t('重试'), load, 'text'));
+    }
+    async function load() {
+      if (loading || !node.isConnected) return;
+      loading = true;
+      node.replaceChildren(el('span', { class: 'slide-preview-status', text: t('正在读取原页…') }));
+      try {
+        const blob = await cachedSlide(path);
+        if (!node.isConnected) { loading = false; return; }
+        const objectUrl = URL.createObjectURL(blob);
+        const img = el('img', { alt: caption, decoding: 'async' });
+        img.onload = () => URL.revokeObjectURL(objectUrl);
+        img.onerror = () => {
+          URL.revokeObjectURL(objectUrl);
+          slideImageCache.delete(path);
+          failed(t('原页预览暂不可用'));
+        };
+        img.src = objectUrl;
+        node.replaceChildren(img);
+      } catch (error) { failed(error.message || t('原页预览暂不可用')); }
+    }
+    return {node, load};
+  }
   async function downloadDeck(path, filename) {
     const objectUrl = URL.createObjectURL(await slideBlob(path));
     const link = el('a', { href: objectUrl, download: filename });
@@ -1047,26 +1161,16 @@
     const label = msg`第 ${number} 页`;
     const preview = url('/api/slide-image', { source_id: deck.source_id, page: number });
     const file = url('/api/slide-original', { source_id: deck.source_id });
-    const status = el('div', { class: 'slide-preview-status small-text muted', role: 'status', text: t('正在读取原页…') });
+    const caption = `${deck.filename} · ${label}`;
+    const image = pageImage(preview, caption);
     const figure = el('figure', { class: 'slide-original' }, el('figcaption', {},
-      el('span', { text: `${t('PPT 原页')} · ${label}` }),
-      button(t('下载 PPT 原件'), event => busy(event.currentTarget, () => downloadDeck(file, deck.filename)), 'text')), status);
-    const load = async () => {
+      el('span', { text: caption, translate: 'no' }),
+      button(t('下载 PPT 原件'), event => busy(event.currentTarget, () => downloadDeck(file, deck.filename)), 'text')), image.node);
+    slideLoaders.set(figure, () => {
       slideLoaders.delete(figure);
-      status.replaceChildren(t('正在读取原页…'));
-      try {
-        const blob = await cachedSlide(preview);
-        if (!figure.isConnected) return;
-        const objectUrl = URL.createObjectURL(blob);
-        const img = el('img', { alt: `${deck.filename} · ${label}`, decoding: 'async' });
-        img.onload = img.onerror = () => URL.revokeObjectURL(objectUrl);
-        img.src = objectUrl; status.replaceWith(img);
-      } catch (error) {
-        status.replaceChildren(error.message || t('原页预览暂不可用'), button(t('重试'), load, 'text'));
-      }
-    };
-    slideLoaders.set(figure, load);
-    return el('div', { class: 'slide-original-page' }, figure, reviewNotes(page.review_notes));
+      image.load();
+    });
+    return el('div', { class: 'slide-original-page' }, figure, reviewNotes(page.review_notes, page.review_details, number));
   }
   function slideDetails(key, title, ...content) {
     return el('details', { class: 'slide-details', open: state.slideDetails.has(key), ontoggle: event => {
@@ -1196,7 +1300,7 @@
         }))));
     }
     else card.append(notice(t('章节讲解待整理。'), 'warning'));
-    const chapterNotes = reviewNotes(chapter.review_notes);
+    const chapterNotes = reviewNotes(chapter.review_notes, chapter.review_details);
     if (chapterNotes) card.append(chapterNotes);
     if (chapter.source_refs) card.append(refs(chapter.source_refs));
     card.append(chapterReadingActions(chapter, !!(chapter.explanation || chapter.content)), el('p', { class: 'action-note', text: t('“我已理解”保存为自评；独立练习是否通过会另外记录。') }));
@@ -1536,7 +1640,10 @@
     const stem = el('div', { class: 'question-stem' }, markdown(safeQuestionText(question)));
     const practiceNote = question.practice_note?.split(/(?<=。)\s+/u).map(systemText).join(' ') || (question.requires_original_page ? t('本题需要参照来源页的图表或共用材料。') : t('题干已含答案，按讲解题记录。'));
     const card = el('article', { class: 'card question-card', 'data-practice-question': question.id, 'aria-label': msg`第 ${number} 题`, tabindex: -1 }, top, el('div', { class: 'question-source' }, el('strong', { text: msg`题目出处：${source.label}` }), sourceRefs.length ? refs(sourceRefs) : questionOriginKey(question) === 'provided' && el('span', { class: 'subtle', text: t(' · 位置待核对') })), (leaked || question.requires_original_page) && notice(practiceNote, 'warning'), question.answer_status === 'needs_review' && notice(t('资料答案有疑点，待复核。'), 'warning'), state.answerRevisions.has(question.id) && notice(t('答案已更新，请重新查看解析。'), 'warning'), pendingReview && notice(pendingReview.authorization_required ? t('答案重审等待授权。') : t('答案待重审。'), 'warning'), stem);
-    const sourceNotes = reviewNotes(question.review_notes);
+    const checks = list(question.review_details);
+    const answerMessages = new Set(checks.filter(item => item.scope === 'answer').map(item => item.message));
+    const sourceNotes = reviewNotes(list(question.review_notes).filter(note => !answerMessages.has(note)),
+      checks.filter(item => item.scope !== 'answer'));
     if (sourceNotes) card.append(sourceNotes);
     const form = el('form'); let getResponse;
     const draft = state.answerDrafts.get(key) || {};
@@ -1642,6 +1749,8 @@
       if (full.answer_reference_precision === 'chapter') panel.append(notice(t('当前为章节级资料出处，具体知识位置仍需核对。'), 'info'));
       if (['needs_support', 'pending_generation'].includes(full.answer_status) || full.answer_basis === 'insufficient_material') panel.append(notice(t('参考答案依据不足，尚未确认。'), 'warning'));
       if (full.explanation || feedback.explanation) panel.append(el('div', { class: 'inline-row section-spacer' }, el('h4', { text: t('解题思路') }), badge(full.explanation_origin === 'source' ? t('资料提供') : t('Agent 整理'), full.explanation_origin === 'source' ? 'teal' : 'outlined')), markdown(full.explanation || feedback.explanation));
+      const answerChecks = reviewNotes([], list(full.review_details).filter(item => item.scope === 'answer'));
+      if (answerChecks) panel.append(answerChecks);
       if (full.answer_status === 'needs_review' && full.candidate_answer != null) panel.append(el('details', { class: 'candidate-answer section-spacer' }, el('summary', { text: t('查看 Agent 候选疑点（待核对，尚未采纳）') }), el('div', { class: 'solution' }, notice(t('资料答案仍优先保留。以下仅为 Agent 提出的候选答案，不是已确认的正确答案。'), 'warning'), markdown(full.candidate_answer), full.candidate_explanation && markdown(full.candidate_explanation))));
       if (!reference && !full.explanation && !['needs_support', 'pending_generation'].includes(full.answer_status) && full.answer_basis !== 'insufficient_material') panel.append(el('p', { class: 'small-text muted', text: t('暂无可核对的参考解析。') }));
       const challenge = answerChallengeCard(full); if (challenge) panel.append(challenge);

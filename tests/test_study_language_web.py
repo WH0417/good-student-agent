@@ -1,4 +1,5 @@
 """Browser regression coverage for locally translated study content."""
+from base64 import b64decode
 from pathlib import Path
 import unittest
 from urllib.parse import parse_qs, urlsplit
@@ -155,3 +156,80 @@ class StudyLanguageWebTest(unittest.TestCase):
         p.locator(".search-result").wait_for()
         self.assertEqual(lookups, ["access policy", "访问规则"])
         self.assertEqual(p.locator("#global-search").input_value(), "access policy")
+
+    def test_source_passages_and_lazy_page_and_region_previews(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        course = {"id": "test-course", "name": "Linux", "mode": "pass"}
+        deck = {"message": "请核对权限表。", "source_id": "deck", "filename": "权限.ppt",
+                "ranges": [[5, 7], [11, 11]], "evidence": [
+                    {"kind": "page_context", "locator": {"slide": 6}, "excerpt": "原页示例：rwx"}]}
+        scan = {"message": "扫描的数字不清晰。", "source_id": "scan", "filename": "扫描.pdf",
+                "ranges": [[2, 2]], "evidence": [
+                    {"kind": "excerpt", "locator": {"page": 2, "paragraph": 3, "box": [[2, 4], [6, 4], [6, 8], [2, 8]]},
+                     "excerpt": "权限位 7 或 1"}]}
+        unknown = {"message": "需要原始资料确认。", "filename": None, "source_id": None, "ranges": [], "evidence": []}
+        answer = {"message": "复核答案末行。", "scope": "answer", "source_id": "key", "filename": "答案.txt",
+                  "ranges": [], "evidence": [{"kind": "excerpt", "locator": {"line": 8}, "excerpt": "资料答案 755"}]}
+        question = {"id": "q1", "question": "说明访问权限。", "origin": "provided", "answer": "755",
+                    "review_notes": [deck["message"], answer["message"], "Earlier note"], "review_details": [deck, scan, unknown, answer]}
+        detail = {"course": course, "package": {"manifest": {"id": "pkg"}, "practice": [question]}}
+        images = []
+        translations = []
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+t028AAAAASUVORK5CYII=")
+
+        def respond(route):
+            parsed = urlsplit(route.request.url)
+            if not parsed.path.startswith("/api/"):
+                file = web / (parsed.path.lstrip("/") or "index.html")
+                mime = {".js": "application/javascript", ".css": "text/css", ".html": "text/html"}
+                return route.fulfill(path=str(file), content_type=mime[file.suffix])
+            if parsed.path in ("/api/slide-image", "/api/source-page-image"):
+                params = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+                images.append((parsed.path, params, route.request.headers.get("x-session-token")))
+                return route.fulfill(body=png, content_type="image/png")
+            data = {"/api/courses": [course], "/api/defaults": {}, "/api/course": detail, "/api/reveal": question}.get(parsed.path)
+            if parsed.path == "/api/study-translation":
+                texts = route.request.post_data_json["texts"]
+                translations.extend(texts)
+                data = {"translations": ["Verify the permissions table." if t == deck["message"] else t for t in texts]}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.add_init_script("localStorage.setItem('goodstudent_language','en')")
+        p.route("http://127.0.0.1:9179/**", respond)
+        p.goto("http://127.0.0.1:9179/?page=practice&practice=provided&course=test-course#token=test")
+        card = p.locator(".review-issue").filter(has_text=deck["filename"])
+        card.get_by_text("Verify the permissions table.", exact=True).wait_for()
+        card.get_by_text("Pages 5–7, 11", exact=True).wait_for()
+        card.get_by_text(deck["evidence"][0]["excerpt"], exact=True).wait_for()
+        p.get_by_text("Earlier note", exact=True).wait_for()
+        self.assertEqual(images, [])
+        self.assertEqual(p.locator(".review-issue").filter(has_text="Source file unconfirmed").locator("summary").count(), 0)
+        card.get_by_text("Show full page", exact=True).click()
+        card.get_by_role("img", name="权限.ppt · Page 6", exact=True).wait_for()
+        picker = card.get_by_role("spinbutton", name="Page to check")
+        picker.fill("9")
+        card.get_by_role("button", name="Go to page").click()
+        self.assertFalse(picker.evaluate("input => input.validity.valid"))
+        picker.fill("11")
+        card.get_by_role("button", name="Go to page").click()
+        card.get_by_role("img", name="权限.ppt · Page 11", exact=True).wait_for()
+        scan_card = p.locator(".review-issue").filter(has_text=scan["filename"])
+        scan_card.get_by_text(scan["evidence"][0]["excerpt"], exact=True).wait_for()
+        scan_card.get_by_text("Show original detail", exact=True).click()
+        scan_card.get_by_role("img").wait_for()
+        scan_card.get_by_text("Show full page", exact=True).click()
+        scan_card.get_by_role("img", name="扫描.pdf · Page 2", exact=True).wait_for()
+        self.assertEqual(images, [
+            ("/api/slide-image", {"course_id": "test-course", "source_id": "deck", "page": "6"}, "test"),
+            ("/api/slide-image", {"course_id": "test-course", "source_id": "deck", "page": "11"}, "test"),
+            ("/api/source-page-image", {"course_id": "test-course", "source_id": "scan", "page": "2", "paragraph": "3"}, "test"),
+            ("/api/source-page-image", {"course_id": "test-course", "source_id": "scan", "page": "2"}, "test"),
+        ])
+        for entry in (deck, scan):
+            self.assertNotIn(entry["filename"], translations)
+            self.assertNotIn(entry["evidence"][0]["excerpt"], translations)
+        self.assertEqual(p.get_by_text(answer["evidence"][0]["excerpt"], exact=True).count(), 0)
+        self.assertEqual(p.get_by_text(answer["message"], exact=True).count(), 0)
+        p.locator(".answer-dropdown summary").click()
+        p.locator(".answer-panel").get_by_text(answer["evidence"][0]["excerpt"], exact=True).wait_for()

@@ -56,7 +56,7 @@ python WB --data-dir DATA publish --course COURSE --job JOB --lease LEASE
 - `focus_ids`：仅填该题实际考查且仍有效的重点。Agent 变式用 `reference_ids` 引用实际原题。题面来源和答案来源分别保留。
 - `answer_source_refs`：每题答案实际依据的课程文件与`locator`，缺原答案时尤其需要；原资料有答案则原样保留。`answer_basis`区分`source_answer`、`course_material`和`insufficient_material`，资料不足不编造确定结论。
 - `focus_methods`：需要时保存重点对应的`topic_title`、实际`focus_ids`、`method_steps`、`example`和`source_refs`；没有正式重点依据的例题标为复习建议。
-- `warnings`：实际待核对或缺口字符串列表，可为空。
+- `warnings`：每条写清一个疑点，注明来源文件全名、原始页码和要核对的具体内容。有可读文字时附上该处的简短原文，图表则说明具体区域。无页码的资料可用真实段落或时间戳，无法定位时标明缺口。没有疑点时留空。
 
 原题和变式核验题意、答案、计算与条件；不要把摘要预览充当讲解。资料中的参考答案也可能错，修正时保留区别。导图按章节分图，避免一个巨大节点图。
 

@@ -339,6 +339,12 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         deck, source = original_deck(service, course_id, source_id)
         return FileResponse(deck, filename=source['filename'], media_type='application/octet-stream')
 
+    @app.get('/api/source-page-image')
+    def source_image(course_id: str, source_id: str, page: int, paragraph: int | None = None):
+        from fastapi.responses import Response
+        from .source_preview import source_page_image
+        return Response(source_page_image(service, course_id, source_id, page, paragraph), media_type='image/png')
+
     @app.get('/api/course')
     def course(course_id: str):
         state = service.store.read(course_id)
@@ -374,9 +380,11 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         response['paper'] = read_paper(service, jobs, course_id, snapshot=course_jobs)
         from .review_notes import attach_question_notes, chapter_issues
         source_notes = chapter_issues({'source_ids': list(state['sources'])}, state['sources'])
-        attach_question_notes(originals, source_notes)
+        for source in response['sources']:
+            source['review_details'] = [note for note in source_notes if note['source_id'] == source['id']]
+        attach_question_notes(originals, source_notes, state['sources'])
         if response['paper']:
-            attach_question_notes(response['paper']['questions'], source_notes)
+            attach_question_notes(response['paper']['questions'], source_notes, state['sources'])
         response['exam_sources'] = [
             {'id': sid, 'filename': state['sources'][sid]['filename']}
             for sid in exam_source_ids(state, list(state['sources']))

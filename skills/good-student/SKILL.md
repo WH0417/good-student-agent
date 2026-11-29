@@ -2,7 +2,7 @@
 name: good-student
 description: 帮大学生把课件、录音、扫描资料和题目整理为本地复习工作台，一次准备知识讲解、导图、重点、练习与解析，按高分或速通模式复习。没有或只有部分录音也能使用。
 metadata:
-  version: "0.9.0"
+  version: "0.9.1"
 ---
 
 # 好学生 Agent

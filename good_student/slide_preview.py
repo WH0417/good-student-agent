@@ -82,7 +82,9 @@ def _convert_to_pdf(path, cache):
 
 def render_slide(service, course_id, source_id, page):
     path, source = original_deck(service, course_id, source_id)
-    if not isinstance(page, int) or page < 1 or not any(p.get('number') == page for p in source.get('pages', [])):
+    # Scanned or diagram-only slides may have no entry in the extraction index.
+    # The renderer checks the page against the archived presentation itself.
+    if not isinstance(page, int) or not 1 <= page <= 2**31 - 1:
         raise DataError('本课件中未找到该页。')
     digest = source.get('sha256', '')
     if not re.fullmatch(r'[0-9a-f]{64}', digest):

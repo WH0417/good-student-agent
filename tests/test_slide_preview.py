@@ -56,3 +56,14 @@ class SlidePreviewTest(TestCase):
                 self.assertEqual(response.headers['content-type'], 'image/jpeg')
                 self.assertEqual(response.content, str(number).encode())
         self.assertEqual(stages, ['转换 PPT', '读取 PPT 原页', '读取 PPT 原页'])
+
+    def test_original_slide_can_be_previewed_when_its_text_was_not_indexed(self):
+        with self.client.app.state.service.store.transaction(self.course) as state:
+            state['sources']['test_deck']['pages'] = [{'number': 2, 'text': '第二页'}]
+        def render(args, target, stage):
+            target.write_bytes(b'pdf' if '-f' not in args else b'first slide with diagrams')
+        with patch('good_student.slide_preview._renderer', side_effect=lambda tool: tool), \
+                patch('good_student.slide_preview._run', side_effect=render):
+            response = self.client.get('/api/slide-image', params={**self.parameters, 'page': 1}, headers=self.headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.content, b'first slide with diagrams')

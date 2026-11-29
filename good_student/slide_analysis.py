@@ -6,7 +6,7 @@ from pathlib import Path
 import re
 
 from .packages import PackageManager
-from .review_notes import chapter_issues, notes_at
+from .review_notes import chapter_issues, details_at
 from .storage import DataError, atomic_json
 
 
@@ -330,7 +330,9 @@ def chapter_insights(service, cid, package_id=None, chapter_id=None):
                 if cached is not None:
                     deck = _with_guidance(service, cid, source, cached)
                     for page in deck['pages']:
-                        page['review_notes'] = notes_at(issues, source['id'], page['number'])
+                        details = details_at(issues, source['id'], page['number'])
+                        page['review_details'] = details
+                        page['review_notes'] = list(dict.fromkeys(item['message'] for item in details))
                     decks.append(deck)
             complete = len(decks) == len(available)
             message = None if complete else 'PPT 逐页分析正在等待加载。'
