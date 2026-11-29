@@ -10,7 +10,7 @@ import traceback
 
 
 WINDOWS = sys.platform == "win32"
-KINDS = frozenset({"directory", "files", "audio"})
+KINDS = frozenset({"directory", "workspace", "files", "audio"})
 
 
 class PickerError(ValueError):
@@ -29,7 +29,7 @@ def _windows_script(kind):
     if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         $paths = @($dialog.SelectedPath)
     }
-""" if kind == "directory" else """
+""" if kind in ("directory", "workspace") else """
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
     $dialog.Multiselect = $true
     $dialog.CheckFileExists = $true
@@ -40,6 +40,9 @@ def _windows_script(kind):
         $paths = @($dialog.FileNames)
     }
 """
+    if kind == "workspace":
+        selection = selection.replace("选择课程资料文件夹", "选择好学生项目文件夹（包含 data 的文件夹，也可新建）").replace(
+            "ShowNewFolderButton = $false", "ShowNewFolderButton = $true")
     if kind == "files":
         selection = selection.replace("选择录音文件", "选择学习资料").replace(
             "录音文件|*.mp3;*.m4a;*.wav;*.aac;*.flac;*.ogg;*.mp4|所有文件|*.*",
@@ -130,8 +133,9 @@ def _tk_choose(kind):
         window = tk.Tk()
         window.withdraw()
         window.attributes("-topmost", True)
-        if kind == "directory":
-            path = filedialog.askdirectory(parent=window, title="选择课程资料文件夹", mustexist=True)
+        if kind in ("directory", "workspace"):
+            title = "选择好学生项目文件夹（包含 data 的文件夹，也可新建）" if kind == "workspace" else "选择课程资料文件夹"
+            path = filedialog.askdirectory(parent=window, title=title, mustexist=True)
             return [path] if path else []
         filters = ([("录音文件", "*.mp3 *.m4a *.wav *.aac *.flac *.ogg *.mp4")]
                    if kind == "audio" else [("学习资料", "*.ppt *.pptx *.pdf *.docx *.txt *.md *.markdown *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff"),

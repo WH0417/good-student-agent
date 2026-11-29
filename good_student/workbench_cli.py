@@ -20,7 +20,7 @@ def parser():
     open_ui = commands.add_parser('open')
     open_ui.add_argument('--course')
     open_ui.add_argument('--materials')
-    open_ui.add_argument('--recording', action='append', default=[])
+    open_ui.add_argument('--recording', action='append')
     open_ui.add_argument('--no-browser', action='store_true')
     open_ui.add_argument('--study-locale', choices=('en', 'zh-CN'))
     serving = commands.add_parser('serve')

@@ -154,6 +154,29 @@
   const hash = new URLSearchParams(location.hash.slice(1));
   try { state.token = hash.get('token') || sessionStorage.getItem('goodstudent_session_token') || ''; if (state.token) sessionStorage.setItem('goodstudent_session_token', state.token); } catch { state.token = hash.get('token') || ''; }
   if (hash.has('token')) history.replaceState(null, '', location.pathname + location.search);
+  let shortcutStatus = hash.get('token') ? hash.get('shortcut') : null;
+  function showShortcutNotice() {
+    const notice = $('#desktop-shortcut-note');
+    const name = hash.get('shortcut_name') || '好学生工作台';
+    const message = {
+      created: ui(`已在桌面创建「${name}」。下次双击这个图标即可打开工作台。`,
+        `Your desktop shortcut “${name}” is ready. Double-click it to open the workbench next time.`),
+      updated: ui(`桌面快捷方式「${name}」已更新。下次双击这个图标即可打开工作台。`,
+        `Your desktop shortcut “${name}” has been updated. Double-click it to open the workbench next time.`),
+      failed: ui('这次未能设置桌面快捷方式。下次双击项目中的「启动工作台.cmd」时会重试。',
+        'The desktop shortcut could not be set up. Double-click 启动工作台.cmd in the project folder to try again.'),
+    };
+    notice.hidden = !Object.hasOwn(message, shortcutStatus);
+    if (!notice.hidden) {
+      $('#desktop-shortcut-message').textContent = message[shortcutStatus];
+      notice.classList.toggle('shortcut-warning', shortcutStatus === 'failed');
+    }
+  }
+  $('#desktop-shortcut-dismiss').addEventListener('click', () => {
+    shortcutStatus = null;
+    showShortcutNotice();
+  });
+  showShortcutNotice();
 
   async function api(path, payload, signal) {
     if (payload && ['/api/jobs', '/api/mode', '/api/answer', '/api/challenge', '/api/export'].includes(path)) {
@@ -1883,6 +1906,7 @@
   $('#language-toggle').addEventListener('click', () => {
     window.workbenchDictation?.cancel();
     window.workbenchI18n.setLanguage(window.workbenchI18n.locale === 'en' ? 'zh-CN' : 'en');
+    showShortcutNotice();
     window.workbenchDictation?.refreshLabels();
     setConnection(connectionKey);
     render();

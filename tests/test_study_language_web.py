@@ -113,6 +113,38 @@ class StudyLanguageWebTest(unittest.TestCase):
         p.evaluate("oldResponse()")
         self.assertEqual(p.locator("main").inner_text(), "New course")
 
+    def test_desktop_shortcut_notice_is_localized_and_consumed_at_launch(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        base = "http://127.0.0.1:9179/"
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if path.startswith("/api/"):
+                return route.fulfill(json={"ok": True, "data": [] if path == "/api/courses" else {}})
+            return route.fulfill(path=str(web / (path.lstrip("/") or "index.html")))
+
+        p = self.page
+        p.route(base + "**", respond)
+        name = "好学生工作台 (2)"
+        p.goto(base + "#token=test&shortcut=created&shortcut_name=" + name)
+        notice = p.locator("#desktop-shortcut-note")
+        notice.wait_for()
+        self.assertIn(f"已在桌面创建「{name}」", notice.inner_text())
+        self.assertEqual(p.evaluate("location.hash"), "")
+        p.get_by_role("button", name="Switch to English").click()
+        self.assertIn(f"Your desktop shortcut “{name}” is ready", notice.inner_text())
+        notice.get_by_role("button", name="Close").click()
+        p.get_by_role("button", name="切换到中文").click()
+        self.assertTrue(notice.is_hidden())
+        p.goto(base + "?page=materials#token=test&shortcut=updated&shortcut_name=" + name)
+        notice.wait_for()
+        self.assertIn(f"桌面快捷方式「{name}」已更新", notice.inner_text())
+        p.reload()
+        p.wait_for_load_state("domcontentloaded")
+        self.assertTrue(notice.is_hidden())
+        p.goto(base + "?page=overview#token=test&shortcut=failed")
+        notice.wait_for()
+        self.assertIn("下次双击项目中的「启动工作台.cmd」时会重试", notice.inner_text())
+
     def test_search_fallback_and_verbatim_answer_in_the_workbench(self):
         web = Path(__file__).resolve().parents[1] / "web"
         course = {"id": "test-course", "name": "Linux", "mode": "pass"}
@@ -127,7 +159,7 @@ class StudyLanguageWebTest(unittest.TestCase):
             parsed = urlsplit(route.request.url)
             if not parsed.path.startswith("/api/"):
                 source = web / (parsed.path.lstrip("/") or "index.html")
-                mime = {".js": "application/javascript", ".css": "text/css", ".html": "text/html"}
+                mime = {".js": "application/javascript", ".css": "text/css", ".html": "text/html", ".ico": "image/x-icon"}
                 return route.fulfill(path=str(source), content_type=mime[source.suffix])
             data = {"/api/courses": [course], "/api/defaults": {}, "/api/course": detail, "/api/reveal": question}.get(parsed.path)
             if parsed.path == "/api/study-translation":
@@ -174,7 +206,7 @@ class StudyLanguageWebTest(unittest.TestCase):
             path = urlsplit(route.request.url).path
             if not path.startswith("/api/"):
                 source = web / (path.lstrip("/") or "index.html")
-                mime = {".js": "application/javascript", ".css": "text/css", ".html": "text/html"}
+                mime = {".js": "application/javascript", ".css": "text/css", ".html": "text/html", ".ico": "image/x-icon"}
                 return route.fulfill(path=str(source), content_type=mime[source.suffix])
             data = {"/api/courses": [course], "/api/defaults": {}, "/api/course": detail}.get(path)
             if path == "/api/study-translation":
@@ -242,7 +274,7 @@ class StudyLanguageWebTest(unittest.TestCase):
             parsed = urlsplit(route.request.url)
             if not parsed.path.startswith("/api/"):
                 file = web / (parsed.path.lstrip("/") or "index.html")
-                mime = {".js": "application/javascript", ".css": "text/css", ".html": "text/html"}
+                mime = {".js": "application/javascript", ".css": "text/css", ".html": "text/html", ".ico": "image/x-icon"}
                 return route.fulfill(path=str(file), content_type=mime[file.suffix])
             if parsed.path in ("/api/slide-image", "/api/source-page-image"):
                 params = {key: values[0] for key, values in parse_qs(parsed.query).items()}

@@ -11,6 +11,7 @@ import sys
 import time
 import uuid
 from urllib.request import urlopen
+from urllib.parse import urlencode
 import webbrowser
 
 from .packages import PackageManager
@@ -647,12 +648,13 @@ def launch(data_dir, *, defaults=None, browser=True, study_locale=None):
     root = Path(data_dir).resolve()
     folder = root / '.workbench'
     folder.mkdir(parents=True, exist_ok=True)
-    if defaults:
-        path = folder / 'defaults.json'
-        old = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-        atomic_json(path, {**old, **{k: v for k, v in defaults.items() if v is not None}})
     identity = sha256(str(root).encode()).hexdigest()[:24]
     with file_lock(folder / 'launch.lock', timeout=15):
+        changes = {k: v for k, v in (defaults or {}).items() if v is not None}
+        if changes:
+            path = folder / 'defaults.json'
+            old = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+            atomic_json(path, {**old, **changes})
         statefile = folder / 'server.json'
         record = None
         if statefile.exists():
@@ -689,7 +691,16 @@ def launch(data_dir, *, defaults=None, browser=True, study_locale=None):
                 time.sleep(0.1)
             if record is None:
                 raise DataError('本地工作台启动超时，已保留日志')
-    url = record['url'] + (('/?study_locale=' + study_locale) if study_locale else '') + '#token=' + record['token']
-    opened = webbrowser.open(url, new=2) if browser else False
+    from .desktop_shortcut import ensure_desktop_shortcut
+    shortcut = ensure_desktop_shortcut(root)
+    fragment = {'token': record['token']}
+    if shortcut:
+        fragment.update(shortcut=shortcut['status'], shortcut_name=shortcut['name'])
+    url = record['url'] + (('/?study_locale=' + study_locale) if study_locale else '') + '#' + urlencode(fragment)
+    try:
+        opened = webbrowser.open(url, new=2) if browser else False
+    except (OSError, webbrowser.Error):
+        opened = False
     return {'url': url, 'browser_opened': bool(opened), 'pid': record['pid'],
+            **({'desktop_shortcut': shortcut} if shortcut else {}),
             'data_dir': str(root), 'message': '工作台已启动；生成任务由活跃 Agent 接管。'}

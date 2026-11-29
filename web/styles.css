@@ -231,6 +231,9 @@ h4 { font-size: 16px; }
 #study-language-bar:not([hidden]) { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; padding: 5px clamp(16px, 3vw, 42px); border-bottom: 1px solid var(--line); background: var(--surface); font-size: 13px; }
 #study-language-state { color: var(--muted); overflow-wrap: anywhere; }
 #study-language-original { margin-left: auto; }
+#desktop-shortcut-note:not([hidden]) { display: flex; align-items: center; gap: 12px; padding: 8px clamp(16px, 3vw, 42px); background: var(--teal-soft); border-bottom: 1px solid var(--line); color: var(--ink); }
+#desktop-shortcut-note.shortcut-warning { background: #fff4df; }
+#desktop-shortcut-dismiss { margin-inline-start: auto; flex-shrink: 0; font-size: 20px; line-height: 1; }
 #study-language-bar [hidden] { display: none; }
 .topbar .global-search { min-width: 0; }
 .grid-two > .stack { min-width: 0; }
