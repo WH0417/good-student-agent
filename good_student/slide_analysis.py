@@ -2,23 +2,16 @@
 
 from hashlib import sha256
 import json
-from pathlib import Path
 import re
 
 from .packages import PackageManager
+from .chapter_sources import presentation_format
 from .review_notes import chapter_issues, details_at
 from .storage import DataError, atomic_json
 
 
 _VERSION = 1
-_DECK_SUFFIXES = {'.ppt', '.pptx'}
 _BULLET = re.compile(r'^\s*[•·●◆▪■►]+\s*')
-_CATEGORY = (
-    ('易错', re.compile(r'注意|容易|不要|不同|区别|不能|不得|避免|仅能|务必')),
-    ('示例', re.compile(r'例[题如子]|示例|案例|例如|举例|假设')),
-    ('步骤', re.compile(r'步骤|流程|依次|首先|其次|如何|方法|操作|执行|使用')),
-    ('概念', re.compile(r'定义|概念|特点|原理|简称|是指|称为|用于|作用|分为')),
-)
 _COMMAND = re.compile(
     r'^(?:sudo\s+)?(?:chmod|chown|chgrp|umask|useradd|usermod|userdel|passwd|groupadd|'
     r'ls|pwd|cd|cp|mv|rm|mkdir|rmdir|touch|cat|head|tail|find|grep|awk|sed|wc|sort|'
@@ -30,15 +23,11 @@ _PROMPT = re.compile(
 )
 
 
-def _is_deck(source):
-    path = source.get('stored_path') or source.get('filename') or ''
-    return Path(path).suffix.lower() in _DECK_SUFFIXES
-
-
-def slide_sources(state):
+def slide_sources(state, store=None):
     """Return only archived slides with real extracted page positions."""
     return [sid for sid, source in state['sources'].items()
-            if _is_deck(source) and source.get('pages') and source.get('status') in ('partial', 'complete')]
+            if source.get('pages') and source.get('status') in ('partial', 'complete')
+            and presentation_format(source, store, state['course']['id'])]
 
 
 def deck_identity(source):
@@ -69,6 +58,10 @@ def _cached_deck(service, cid, source):
     saved = _read_matching(_cache_path(service, cid, source['id']), source)
     deck = saved.get('deck') if saved else None
     if isinstance(deck, dict) and deck.get('source_id') == source['id'] and isinstance(deck.get('pages'), list):
+        # Older caches contain four keyword-selected lines per page. Read the
+        # archived text again so the source view also includes the omitted lines.
+        if any('source_text' not in page for page in deck['pages']):
+            return {**deck, 'pages': [_card(source, page) for page in source['pages']]}
         return deck
     return None
 
@@ -77,24 +70,24 @@ def has_cached_deck(service, cid, source):
     return _cached_deck(service, cid, source) is not None
 
 
-def _guided_deck(service, cid, source):
+def _lesson_content(service, cid, source):
+    from .slide_guidance import readable_lessons
+
     saved = _read_matching(guidance_path(service, cid, source['id']), source)
-    guided = saved.get('guided') if saved else None
-    if not isinstance(guided, list):
-        return []
-    return [item for item in guided if isinstance(item, dict)
-            and all(key in item for key in ('start', 'end', 'title', 'text'))]
+    if not saved:
+        return {'guided': [], 'skipped': [], 'guidance_ready': False}
+    return readable_lessons(source, saved)
 
 
 def read_guided_deck(service, cid, sid):
     state = service.store.read(cid)
     source = state['sources'].get(sid)
-    return _guided_deck(service, cid, source) if source and _is_deck(source) else []
+    return _lesson_content(service, cid, source)['guided'] if source and presentation_format(source, service.store, cid) else []
 
 
 def _with_guidance(service, cid, source, deck):
-    guided = _guided_deck(service, cid, source)
-    return {**deck, 'guided': guided} if guided else deck
+    return {**deck, 'format': presentation_format(source, service.store, cid),
+            **_lesson_content(service, cid, source)}
 
 
 def _lines(text):
@@ -135,36 +128,19 @@ def _ref(source, page):
 
 
 def _card(source, page):
-    lines = list(_lines(page.get('text') or ''))
+    text = page.get('text') or ''
+    lines = list(_lines(text))
     title = f"第 {page['number']} 页"
     if lines and len(lines[0]) <= 72 and not lines[0].endswith(('。', '；', '！', '？')):
-        title = lines.pop(0)
-    points = []
-    selected = set()
-    # Give the different types a place on the card even when the first text
-    # block is long. Restore source order after selection.
-    for category, match in _CATEGORY:
-        for index, line in enumerate(lines):
-            if index not in selected and match.search(line):
-                points.append((index, f'{category} · {_short(line, 168)}'))
-                selected.add(index)
-                break
-    for index, line in enumerate(lines):
-        if len(points) >= 4:
-            break
-        if index not in selected:
-            points.append((index, f'要点 · {_short(line, 168)}'))
-    return {'number': page['number'], 'title': title,
-            'points': [point for _, point in sorted(points)] or (
-                ['本页仅提取到标题，请参照课件。'] if title != f"第 {page['number']} 页"
-                else ['本页无已提取的文字，请查看原幻灯片。']),
-            'commands': _commands(lines + [title]), 'ref': _ref(source, page)}
+        title = lines[0]
+    return {'number': page['number'], 'title': title, 'source_text': text,
+            'commands': _commands(lines), 'ref': _ref(source, page)}
 
 
 def analyze_deck(service, cid, sid, on_progress=None):
     state = service.store.read(cid)
     source = state['sources'].get(sid)
-    if not source or sid not in slide_sources(state):
+    if not source or sid not in slide_sources(state, service.store):
         raise DataError('该资料不是本课可分析的 PPT')
     pages = source['pages']
     total = len(pages)
@@ -217,18 +193,22 @@ def _chapter_data(manager, cid, manifest, chapter_id):
         raise DataError('章节不属于当前课程复习包')
     if plan.get('status') != 'complete':
         return plan, None
-    path = manager._chapter_path(cid, manifest['id'], chapter_id)
-    try:
-        chapter = json.loads(path.read_text(encoding='utf-8'))
-    except (OSError, ValueError) as exc:
-        raise DataError('无法读取该章已有讲解') from exc
-    if not isinstance(chapter, dict) or chapter.get('id') != chapter_id:
-        raise DataError('章节记录异常')
-    return plan, chapter
+    return plan, manager._saved_chapter(cid, manifest['id'], plan)
 
 
 def _confirmed_points(state, ids, plan, chapter):
     selected = set(ids)
+    bounded = {b['source_id']: (b['start_page'], b['end_page'])
+               for b in (plan or {}).get('material_bindings', []) if 'start_page' in b}
+    def relevant(ref):
+        sid = ref.get('source_id')
+        if sid not in selected:
+            return False
+        if sid not in bounded:
+            return True
+        loc = ref.get('locator') or {}
+        page = next((loc[k] for k in ('slide', 'page', 'text_block') if isinstance(loc.get(k), int)), None)
+        return page is not None and bounded[sid][0] <= page <= bounded[sid][1]
     relevant_text = ' '.join(str(item.get('title', '')) + str(item.get('summary', '')) for item in (plan or {}, chapter or {}))
     points, refs = [], []
     for item in state.get('focus', {}).values():
@@ -238,11 +218,11 @@ def _confirmed_points(state, ids, plan, chapter):
         if not title:
             continue
         evidence = [e for e in [*item.get('evidence', []), item.get('candidate_context') or {}]
-                    if e.get('source_id') in selected and e.get('locator')]
+                    if relevant(e) and e.get('locator')]
         if item['source_type'] == 'teacher_explicit' and not evidence:
             continue
         topic = state.get('topics', {}).get(item.get('topic_id'), {})
-        selected_topic = any(ref.get('source_id') in selected for ref in topic.get('source_refs', []))
+        selected_topic = any(relevant(ref) for ref in topic.get('source_refs', []))
         if plan and not (evidence or selected_topic or title in relevant_text):
             continue
         label = '你确认的重点' if item['source_type'] == 'user_designated' else '老师明确强调'
@@ -310,16 +290,31 @@ def chapter_insights(service, cid, package_id=None, chapter_id=None):
     state = service.store.read(cid)
     manager = PackageManager(service)
     manifest = _active_manifest(service, manager, cid, package_id)
+    if manifest:
+        manifest['chapters'] = manager.chapter_directory(cid, state, manifest)
     plan, chapter = _chapter_data(manager, cid, manifest, chapter_id)
     scope = (plan or manifest or {}).get('source_ids', list(state['sources']))
     scope = [sid for sid in scope if sid in state['sources']]
     mode = state['course'].get('mode') or 'pass'
-    focus = _focus_summary(state, scope, plan, chapter, include_example=mode == 'high')
+    bindings = (plan or {}).get('material_bindings')
+    # A textbook can supply several chapters. Limit the preview to the bound
+    # page range instead of quoting the same cover or first chapter every time.
+    summary_state = state
+    if bindings and not chapter:
+        bound_sources = state['sources'].copy()
+        for b in bindings:
+            if 'start_page' in b:
+                source = bound_sources[b['source_id']]
+                bound_sources[b['source_id']] = {**source, 'pages': [
+                    p for p in source.get('pages', []) if b['start_page'] <= p['number'] <= b['end_page']]}
+        summary_state = {**state, 'sources': bound_sources}
+    focus = _focus_summary(summary_state, scope, plan, chapter, include_example=mode == 'high')
     slides = {'status': 'hidden', 'decks': []}
     if mode == 'high':
-        selected = [state['sources'][sid] for sid in scope if _is_deck(state['sources'][sid])]
-        readable = set(slide_sources(state))
-        available = [source for source in selected if source['id'] in readable]
+        deck_ids = scope if bindings is None else [b['source_id'] for b in bindings if b['format'] != 'book']
+        selected = [state['sources'][sid] for sid in deck_ids if sid in state['sources']
+                    and presentation_format(state['sources'][sid], service.store, cid)]
+        available = [s for s in selected if s.get('pages') and s.get('status') in ('partial', 'complete')]
         if not available:
             slides.update(status='missing', message='课件尚未提取出页面文字。' if selected else '这里没有 PPT 课件。')
         else:
@@ -327,17 +322,29 @@ def chapter_insights(service, cid, package_id=None, chapter_id=None):
             issues = chapter_issues(chapter or plan or {}, state['sources'])
             for source in available:
                 cached = _cached_deck(service, cid, source)
-                if cached is not None:
-                    deck = _with_guidance(service, cid, source, cached)
-                    for page in deck['pages']:
-                        details = details_at(issues, source['id'], page['number'])
-                        page['review_details'] = details
-                        page['review_notes'] = list(dict.fromkeys(item['message'] for item in details))
-                    decks.append(deck)
-            complete = len(decks) == len(available)
-            message = None if complete else 'PPT 逐页分析正在等待加载。'
-            if complete and len(available) < len(selected):
-                message = f'另有 {len(selected) - len(available)} 份课件尚未提取出页面文字。'
-            slides.update(status='ready' if complete else 'waiting', decks=decks,
-                          message=message)
-    return {'mode': mode, 'focus': focus, 'slides': slides}
+                if cached is None:
+                    # The source is already indexed even if a separate lesson or
+                    # the background page-index task finishes first.
+                    cached = {'source_id': source['id'], 'filename': source['filename'],
+                              'pages': [_card(source, page) for page in source['pages']]}
+                deck = _with_guidance(service, cid, source, cached)
+                bounds = next((b for b in bindings or [] if b['source_id'] == source['id']
+                               and 'start_page' in b), None)
+                if bounds:
+                    start, end = bounds['start_page'], bounds['end_page']
+                    deck['pages'] = [p for p in deck['pages'] if start <= p['number'] <= end]
+                    if 'guided' in deck:
+                        # Preserve the actual page numbers. A saved group spanning
+                        # two source chapters cannot be attributed to either alone.
+                        deck['guided'] = [g for g in deck['guided'] if start <= g['start'] and g['end'] <= end]
+                    deck['skipped'] = [g for g in deck['skipped'] if start <= g['start'] and g['end'] <= end]
+                for page in deck['pages']:
+                    details = details_at(issues, source['id'], page['number'])
+                    page['review_details'] = details
+                    page['review_notes'] = list(dict.fromkeys(item['message'] for item in details))
+                decks.append(deck)
+            missing = len(selected) - len(available)
+            message = f'另有 {missing} 份课件尚未提取出页面文字。' if missing else None
+            slides.update(status='ready', decks=decks, message=message)
+    return {'mode': mode, 'focus': focus, 'slides': slides,
+            'related_chapter_ids': (plan or {}).get('related_chapter_ids', [])}

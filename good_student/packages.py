@@ -11,6 +11,7 @@ import tempfile
 import uuid
 
 from .exam import exam_source_ids, is_original_paper, question_evidence, validate_mock_exam, validate_question_links
+from .chapter_sources import bind_plan, chapter_directory, material_chapters, verify_chapter_refs
 from .practice import grade_answer, validate_generated
 from .review_notes import attach_review_notes
 from .storage import DataError, atomic_json, file_lock, now
@@ -171,6 +172,7 @@ class PackageManager:
                 raise DataError("每章练习数量应为1到100")
             plans.append({"id": identifier, "title": _text(chapter.get("title"), "章节标题"),
                           "source_ids": ids, "question_count": count, "status": "pending"})
+        bind_plan(plans, material_chapters(self.store, course_id, state, source_ids))
         package_id = "pkg_" + uuid.uuid4().hex[:12]
         snapshots = [{"id": sid, "sha256": state["sources"][sid].get("sha256"),
                       "filename": state["sources"][sid].get("filename"),
@@ -381,6 +383,7 @@ class PackageManager:
                        "warnings": _strings(content.get("warnings", []), "待核对说明", allow_empty=True),
                        "source_refs": self._check_refs(state, manifest, plan, content.get("source_refs")),
                        "updated_at": now()}
+            verify_chapter_refs(plan, state['sources'], chapter['source_refs'])
             raw_examples = content.get("examples")
             if not isinstance(raw_examples, list) or not raw_examples:
                 raise DataError("章节至少需要一个有过程的典型例题")
@@ -462,6 +465,23 @@ class PackageManager:
         except (OSError, ValueError) as exc:
             raise DataError('全仿真卷记录无法读取') from exc
 
+    def _saved_chapter(self, course_id, package_id, plan):
+        try:
+            path = self._chapter_path(course_id, package_id, plan['id'])
+            chapter = json.loads(path.read_text(encoding='utf-8'))
+        except (OSError, ValueError) as exc:
+            raise DataError(f"章节内容无法读取：{plan['title']}；{exc}") from exc
+        if not isinstance(chapter, dict) or chapter.get('id') != plan['id']:
+            raise DataError('章节内容编号异常')
+        return chapter
+
+    def chapter_directory(self, course_id, state, manifest, chapters=None):
+        if chapters is None:
+            # The directory only consumes these if an older package needs links.
+            chapters = (self._saved_chapter(course_id, manifest['id'], plan) for plan in manifest['chapters']
+                        if plan['status'] == 'complete')
+        return chapter_directory(self.store, course_id, state, manifest, chapters)
+
     def _read_chapters(self, course_id, manifest, state=None):
         from .challenges import AnswerReviewManager
         state = self.store.read(course_id) if state is None else state
@@ -472,12 +492,7 @@ class PackageManager:
         for plan in manifest["chapters"]:
             if plan["status"] != "complete":
                 continue
-            try:
-                chapter = json.loads(self._chapter_path(course_id, manifest["id"], plan["id"]).read_text(encoding="utf-8"))
-            except (OSError, ValueError) as exc:
-                raise DataError(f"章节内容无法读取：{plan['title']}；{exc}") from exc
-            if chapter.get("id") != plan["id"]:
-                raise DataError("章节内容编号异常")
+            chapter = self._saved_chapter(course_id, manifest['id'], plan)
             for question in chapter['questions']:
                 canonical = canonical_questions.get(question['id'], {})
                 original_answer = canonical.get('answer')
@@ -659,6 +674,7 @@ class PackageManager:
             exam_status = 'needs_structure'
         else:
             exam_status = 'missing'
+        manifest['chapters'] = self.chapter_directory(course_id, state, manifest, chapters)
         return {"manifest": manifest, "chapters": chapters, "overview": read_text("overview.md"),
                 "mindmap": read_text("mindmap.mmd"), "focus": focus, "practice": practice,
                 "mock_exam": exam, "mock_exam_status": exam_status,

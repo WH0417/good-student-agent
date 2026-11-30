@@ -12,13 +12,14 @@ import tempfile
 from .storage import DataError, file_lock
 
 
-def original_deck(service, course_id, source_id):
+def original_deck(service, course_id, source_id, *, allow_pdf=False):
     source = service.store.read(course_id)['sources'].get(source_id)
     if not source or source.get('id') != source_id:
         raise DataError('本课程未找到这份 PPT。')
     path = service.store.contained(course_id, source.get('stored_path', ''))
     archive = service.store.contained(course_id, 'sources')
-    if path.parent != archive or path.suffix.lower() not in ('.ppt', '.pptx') or not path.is_file():
+    formats = ('.ppt', '.pptx', '.pdf') if allow_pdf else ('.ppt', '.pptx')
+    if path.parent != archive or path.suffix.lower() not in formats or not path.is_file():
         raise DataError('课程中缺少 PPT 原件。')
     return path, source
 

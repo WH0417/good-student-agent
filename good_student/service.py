@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from collections import defaultdict
 import hashlib
 import os
 from pathlib import Path
+import re
 import uuid
 
 from . import focus as focus_tools
@@ -12,6 +14,99 @@ from . import ingest
 from .storage import DataError, Store, file_lock, now, score_settings
 from .vendor.coach import index as index_tools
 from .vendor.coach.text import pack
+
+
+def _merge_ocr_retry(previous, result):
+    old_pages = {p['number']: p for p in previous.get('pages', [])}
+    pages = {p['number']: p for p in result.get('pages', [])}
+    old_records = {r.get('page', r.get('number')): r for r in previous.get('page_results', [])}
+    records = {r.get('page', r.get('number')): r for r in result.get('page_results', [])}
+    old_records.pop(None, None)
+    records.pop(None, None)
+    retained = set()
+    for n, page in old_pages.items():
+        old_text = (page.get('text') or '').strip()
+        if not old_text:
+            continue
+        new_text = (pages.get(n, {}).get('text') or '').strip()
+        new_incomplete = records.get(n, {}).get('status') in ('failed', 'pending', 'partial')
+        lost_text = new_text != old_text and new_text in old_text
+        if not new_text or new_incomplete and (old_records.get(n, {}).get('status') == 'complete' or lost_text):
+            pages[n] = page
+            retained.add(n)
+    if not retained:
+        return result
+    pages = {**old_pages, **pages}
+    # Keep selected text and its original OCR boxes, line numbers and confidence
+    # together. Mark pages which could not be re-read for local verification.
+    for n in retained:
+        old = old_records.get(n, {})
+        new = records.get(n, {})
+        warnings = [*old.get('warnings', []), *new.get('warnings', []), '本次识别未能核实此页，已保留上次识别的正文。']
+        records[n] = {**old, 'page': n, 'status': 'partial', 'warnings': list(dict.fromkeys(warnings))}
+    records = {**old_records, **records}
+    segments_by_page = defaultdict(list)
+    for source, use_old in ((previous, True), (result, False)):
+        for segment in source.get('segments', []):
+            n = segment.get('locator', {}).get('page')
+            if n is None and len(source.get('pages', [])) == 1:
+                n = source['pages'][0]['number']
+            if (n in retained) == use_old:
+                segments_by_page[n].append(segment)
+    segments = [seg for n in sorted(segments_by_page, key=lambda n: -1 if n is None else n)
+                for seg in segments_by_page[n]]
+    resolved = {n for n, record in records.items() if record.get('status') == 'complete'}
+    processing = {**previous.get('processing', {}), **result.get('processing', {}),
+                  'page_count': max(len(pages), len(records)), 'complete_pages': sorted(resolved),
+                  'ocr_pages': sorted(n for n, record in records.items() if record.get('method') == 'ocr')}
+    warnings = []
+    for warning in previous.get('warnings', []):
+        page = re.match(r'^第\s*(\d+)\s*页[：:]', warning)
+        if not page or int(page[1]) not in resolved:
+            warnings.append(warning)
+    warnings.extend(result.get('warnings', []))
+    warnings.extend(f'第 {n} 页：本次未能核实，已保留上次识别的正文。' for n in sorted(retained))
+    return {**result, 'status': 'partial', 'pages': [pages[n] for n in sorted(pages)],
+            'page_results': [records[n] for n in sorted(records)], 'segments': segments,
+            'processing': processing, 'warnings': list(dict.fromkeys(warnings))}
+
+
+def _merge_audio_retry(previous, result):
+    old = previous.get('segments', [])
+    if not old or result['status'] == 'complete':
+        return result
+    # An interrupted ASR run covers a prefix. Keep previously transcribed
+    # intervals when a new partial prefix overlaps; accept new disjoint speech.
+    new = result.get('segments', [])
+    if len(new) >= len(old) and new[:len(old)] == old:
+        return {**result, 'warnings': list(dict.fromkeys([*previous.get('warnings', []), *result.get('warnings', [])]))}
+    intervals = sorted((s['locator']['start'], s['locator']['end']) for s in old
+                       if all(k in s.get('locator', {}) for k in ('start', 'end')))
+    segments = list(old)
+    index = 0
+    for segment in new:
+        loc = segment.get('locator', {})
+        if 'start' not in loc or 'end' not in loc:
+            continue
+        while index < len(intervals) and intervals[index][1] <= loc['start']:
+            index += 1
+        if index == len(intervals) or loc['end'] <= intervals[index][0]:
+            # Preserve stored paragraph IDs for references to the previous run.
+            segments.append({**segment, 'locator': {**loc, 'paragraph': len(segments) + 1}})
+    segments.sort(key=lambda s: s.get('locator', {}).get('start', 0))
+    ranges = [{k: s['locator'][k] for k in ('start', 'end')} for s in segments
+              if all(k in s.get('locator', {}) for k in ('start', 'end'))]
+    failed = result.get('failed_ranges') or previous.get('failed_ranges') or []
+    end = max((r['end'] for r in ranges), default=0)
+    missing = [{**r, 'start': max(r.get('start', 0), end)} for r in failed
+               if r.get('end') is None or r['end'] > end]
+    return {**result, 'status': 'partial', 'segments': segments, 'completed_ranges': ranges, 'failed_ranges': missing,
+            'processing': {**previous.get('processing', {}), **result.get('processing', {})},
+            'pages': [{'number': 1, 'text': '\n'.join(
+                f"[{s['locator']['timestamp']}] {s['text']}" if s.get('locator', {}).get('timestamp') else s['text']
+                for s in segments)}],
+            'warnings': list(dict.fromkeys([*previous.get('warnings', []), *result.get('warnings', []),
+                                          '本次转写未完成，已保留先前识别的语音片段。']))}
 
 
 class StudentService:
@@ -190,6 +285,7 @@ class StudentService:
         with self.store.transaction(course_id) as state:
             current = state["sources"][source_id]
             current["media_task"] = task
+            output = (_merge_ocr_retry(current, output) if task == 'ocr' else _merge_audio_retry(current, output))
             for key in ("pages", "segments", "status", "warnings", "processing", "page_results", "completed_ranges", "failed_ranges"):
                 if key in output:
                     current[key] = deepcopy(output[key])

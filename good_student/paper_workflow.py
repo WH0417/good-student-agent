@@ -61,7 +61,28 @@ def save_paper(service, job, draft, additions=None):
     return result
 
 
-def queue_paper(service, jobs, cid, payload, settings):
+def queue_build_paper(service, jobs, build_job):
+    """Assemble one paper using an identifiable past exam inside this build."""
+    from .exam import exam_source_ids
+
+    cid = build_job['course_id']
+    for job in jobs.list(cid):
+        if job['kind'] == 'paper' and job['settings'].get('parent_build_id') == build_job['id']:
+            return {**job, 'reused': True}
+    ids = build_job['source_ids']
+    exams = exam_source_ids(service.store.read(cid), ids)
+    if not exams:
+        return None
+    preferred = build_job['settings'].get('exam_source_ids', [])
+    sid = next((sid for sid in preferred if sid in exams), exams[0])
+    settings = {'exam_source_id': sid}
+    if locale := build_job['settings'].get('study_locale'):
+        settings['study_locale'] = locale
+    return queue_paper(service, jobs, cid, {'source_ids': ids}, settings,
+                       parent_build_id=build_job['id'])
+
+
+def queue_paper(service, jobs, cid, payload, settings, *, parent_build_id=None):
     from .exam import exam_blueprint
     from .paper_jobs import prepare_paper
 
@@ -78,14 +99,17 @@ def queue_paper(service, jobs, cid, payload, settings):
     if not exam_blueprint(state, sid):
         raise DataError('试卷尚无可核对的结构，请选择已识别的往年卷')
     for old in jobs.list(cid):
-        if old['kind'] == 'paper' and old['status'] in ('queued', 'running', 'waiting_agent'):
+        if not parent_build_id and old['kind'] == 'paper' and old['status'] in ('queued', 'running', 'waiting_agent'):
             if old['settings'].get('exam_source_id') == sid and set(old['source_ids']) == set(ids):
                 return {**old, 'reused': True}
             raise DataError('本课程已有独立出卷任务，请先完成当前任务')
     # Block background pickup until the local plan is available. Writing both
     # plan and progress under the lease makes a retry reuse the same gaps.
+    paper_settings = {k: settings[k] for k in ('exam_source_id', 'study_locale') if k in settings}
+    if parent_build_id:
+        paper_settings['parent_build_id'] = parent_build_id
     job = jobs.create(cid, ids, kind='paper', request=str(payload.get('request', '')),
-                      settings={k: settings[k] for k in ('exam_source_id', 'study_locale') if k in settings},
+                      settings=paper_settings,
                       initial_worker='local-paper-plan')
     jid, token = job['id'], job['lease_token']
     try:

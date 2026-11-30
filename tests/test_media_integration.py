@@ -77,6 +77,49 @@ class MediaFlowTest(unittest.TestCase):
         with self.assertRaises(DataError):
             self.service.process_source(other, first["source"]["id"])
 
+    def test_partial_pdf_retry_keeps_old_pages_and_new_pages_with_their_own_boxes(self):
+        source = self.service.import_material(self.course, self.binary('课程.pdf'), 'material', auto_process=False)
+        sid = source['source']['id']
+        def output(texts, statuses, warnings):
+            return {'status': 'partial', 'pages': [{'number': i, 'text': text} for i, text in enumerate(texts, 1)],
+                    'segments': [{'text': text, 'locator': {'page': i, 'paragraph': 1, 'box': [i]}, 'speaker': 'unknown'}
+                                 for i, text in enumerate(texts, 1) if text],
+                    'page_results': [{'page': i, 'status': status, 'warnings': []} for i, status in enumerate(statuses, 1)],
+                    'warnings': warnings}
+        before = output(['旧版可读的首页', ''], ['complete', 'failed'], ['第 2 页：未能识别'])
+        retry = output(['', '刚补回的第二页'], ['failed', 'complete'], ['第 1 页：识别组件不可用'])
+        failure = {'status': 'pending', 'pages': [], 'segments': [], 'warnings': ['PDF 读取依赖未就绪']}
+        with patch('good_student.ocr.process_document', side_effect=[before, retry, failure]):
+            self.service.process_source(self.course, sid)
+            self.service.process_source(self.course, sid)
+            state = self.service.store.read(self.course)['sources'][sid]
+            self.assertEqual([p['text'] for p in state['pages']], ['旧版可读的首页', '刚补回的第二页'])
+            self.assertEqual([s['locator']['box'] for s in state['segments']], [[1],[2]])
+            self.assertEqual(state['processing']['complete_pages'], [2])
+            self.assertNotIn('第 2 页：未能识别', state['warnings'])
+            self.service.process_source(self.course, sid)
+        saved = self.service.store.read(self.course)['sources'][sid]
+        self.assertEqual(saved['status'], 'partial')
+        self.assertEqual(saved['pages'], state['pages'])
+        self.assertEqual(saved['segments'], state['segments'])
+        self.assertIn('PDF 读取依赖未就绪', saved['warnings'])
+        self.assertIn('第 1 页：识别组件不可用', saved['warnings'])
+
+    def test_partial_audio_retry_keeps_existing_timestamps_and_adds_new_speech(self):
+        source = self.service.import_material(self.course, self.binary('课.m4a'), 'audio', auto_process=False)
+        sid = source['source']['id']
+        before = recognition('已经转写的片段', 'partial')
+        new = recognition('后来转写的片段', 'partial')
+        new['segments'][0]['locator'].update(start=4, end=6, timestamp='00:04')
+        failure = {'status':'failed', 'pages':[], 'segments':[], 'warnings':['音频解码失败']}
+        with patch('good_student.audio.transcribe_audio', side_effect=[before, new, failure]):
+            for _ in range(3):
+                self.service.process_source(self.course, sid)
+        saved = self.service.store.read(self.course)['sources'][sid]
+        self.assertEqual([s['locator']['start'] for s in saved['segments']], [1, 4])
+        self.assertEqual(saved['pages'][0]['text'], '[00:01] 已经转写的片段\n[00:04] 后来转写的片段')
+        self.assertIn('音频解码失败', saved['warnings'])
+
     def test_existing_v01_audio_can_be_reprocessed_without_reupload(self):
         audio = self.binary("old.wav")
         first = self.service.import_material(self.course, audio, "audio", auto_process=False)

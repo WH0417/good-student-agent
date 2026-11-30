@@ -1,3 +1,3 @@
 """Local course memory and evidence-backed exam preparation."""
 
-__version__ = "0.9.3"
+__version__ = "0.10.2"

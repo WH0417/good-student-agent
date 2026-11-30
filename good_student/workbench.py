@@ -112,15 +112,25 @@ def _create_job(service, jobs, payload):
     if any(kind not in valid_kinds for kind in file_kinds.values()):
         raise DataError('资料类型无效')
     if kind == 'build' and settings.get('resume_job_id'):
+        from .build_workflow import plan_build, retry_modules, retryable_modules
         job = jobs.read(cid, settings['resume_job_id'])
-        if _review_only_build(PackageManager(service), job):
+        if job['kind'] != 'build' or job['status'] not in ('partial', 'failed'):
+            raise DataError('只能继续部分完成或失败的课程整理任务')
+        children = retryable_modules(jobs, job)
+        if _review_only_build(PackageManager(service), job) and not children:
             return {**job, 'reused': True, 'review_only': True}
-        return jobs.resume(cid, job['id'])
+        resumed = jobs.resume(cid, job['id'])
+        if children:
+            retry_modules(service, jobs, resumed, children)
+        plan_build(service, jobs, resumed)
+        return resumed
     # Do not import new files into an already frozen active build.
     if kind == 'build':
         existing = next((j for j in jobs.list(cid) if j['kind'] == 'build' and
                          j['status'] in ('queued', 'running', 'waiting_agent')), None)
         if existing:
+            from .build_workflow import plan_build
+            plan_build(service, jobs, existing)
             return {**existing, 'reused': True}
     paths = payload.get('files', [])
     if not isinstance(paths, list) or len(paths) > 5000:
@@ -158,8 +168,14 @@ def _create_job(service, jobs, payload):
     if kind == 'media':
         from .media_jobs import queue_media
         return queue_media(service, jobs, cid, list(dict.fromkeys(selected)), settings)
-    return jobs.create(cid, list(dict.fromkeys(selected)), request=str(payload.get('request', '')),
-                       kind=kind, settings=settings)
+    if kind == 'build' and service.store.read(cid)['course'].get('mode') is None:
+        service.set_mode(cid, 'high')
+    job = jobs.create(cid, list(dict.fromkeys(selected)), request=str(payload.get('request', '')),
+                      kind=kind, settings=settings)
+    if kind == 'build':
+        from .build_workflow import plan_build
+        plan_build(service, jobs, job)
+    return job
 
 
 def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False):
@@ -207,7 +223,9 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         elif job['kind'] == 'build' and job.get('package_id'):
             manifest = packages._manifest(job['course_id'], job['package_id'])
             if job['status'] == 'partial' and packages.review_only(job['course_id'], manifest):
-                response.update(review_only=True, stage='章节已整理 · 资料待核对')
+                from .build_workflow import retryable_modules
+                if not retryable_modules(jobs, job):
+                    response.update(review_only=True, stage='章节已整理 · 资料待核对')
             unfinished_status = {'cancelled': 'cancelled', 'partial': 'not_completed',
                                  'failed': 'not_completed'}.get(job['status'], 'queued')
             active_chapter = job.get('active_chapter_id') if job['status'] == 'running' else None
@@ -276,7 +294,7 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
 
     @app.post('/api/courses')
     def add_course(payload: dict):
-        state = service.store.create(payload.get('name', ''), payload.get('mode', 'pass'),
+        state = service.store.create(payload.get('name', ''), payload.get('mode', 'high'),
                                      payload.get('score_max', 100), payload.get('passing_score', 60))
         return ok(state['course'])
 
@@ -285,12 +303,6 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         cid = payload['course_id']
         _study_locale(payload.get('study_locale'))
         course = service.set_mode(cid, payload['mode'], payload.get('score_max'), payload.get('passing_score'))
-        if course['mode'] == 'high':
-            from .slide_guidance import queue_slide_analysis
-            with file_lock(service.store.contained(cid, 'jobs/.intake.lock'), timeout=15):
-                job = queue_slide_analysis(service, jobs, cid)
-            if job:
-                return ok({**course, 'slide_job': annotated_job(job)})
         return ok(course)
 
     @app.get('/api/study-translation/status')
@@ -337,7 +349,7 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     @app.get('/api/slide-original')
     def slide_original(course_id: str, source_id: str):
         from .slide_preview import original_deck
-        deck, source = original_deck(service, course_id, source_id)
+        deck, source = original_deck(service, course_id, source_id, allow_pdf=True)
         return FileResponse(deck, filename=source['filename'], media_type='application/octet-stream')
 
     @app.get('/api/source-page-image')
@@ -473,7 +485,11 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
 
     @app.post('/api/jobs/cancel')
     def cancel(payload: dict):
-        return ok(annotated_job(jobs.cancel(payload['course_id'], payload['job_id'])))
+        job = jobs.cancel(payload['course_id'], payload['job_id'])
+        if job['kind'] == 'media' and job['settings'].get('parent_build_id'):
+            from .build_workflow import reconcile_build
+            reconcile_build(service, jobs, jobs.read(job['course_id'], job['settings']['parent_build_id']))
+        return ok(annotated_job(job))
 
     @app.post('/api/isbn')
     def isbn(payload: dict):

@@ -59,15 +59,21 @@ def open_desktop(data):
     workspace = data.parent
     with file_lock(data / ".workbench/desktop-setup.lock", timeout=600):
         python = project_python(workspace)
-        ready = subprocess.run([str(python), "-B", "-c", "import fastapi, uvicorn"],
+        check = ("from importlib.util import find_spec; import fastapi, uvicorn; "
+                 "raise SystemExit(0 if all(find_spec(m) for m in "
+                 "('rapidocr','onnxruntime','pypdfium2','PIL','olefile')) else 2)")
+        ready = subprocess.run([str(python), "-B", "-c", check],
                                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if ready.returncode:
-            print("首次启动，正在准备工作台组件，请保持窗口打开。", flush=True)
+            print("正在准备工作台、PDF 与图片识别组件，请保持窗口打开。", flush=True)
             setup = subprocess.run([sys.executable, "-X", "utf8", "-B", str(SCRIPTS / "setup_workbench.py"),
                                     "--workspace", str(workspace)])
-            if setup.returncode:
+            if setup.returncode and ready.returncode != 2:
                 raise ValueError("工作台组件安装失败。请检查上方的安装提示，处理后重新双击。")
-            python = project_python(workspace)
+            if setup.returncode:
+                print("部分识别组件尚未就绪，将先打开已有课程。", flush=True)
+            else:
+                python = project_python(workspace)
     result = subprocess.run([str(python), "-X", "utf8", "-B", str(SCRIPTS / "workbench.py"),
                              "--data-dir", str(data), "open"], capture_output=True, encoding="utf-8", errors="replace")
     if result.returncode:

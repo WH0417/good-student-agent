@@ -8,6 +8,7 @@ Every page keeps its number so teaching can cite `file p.N`.
 import html as _html
 import logging
 import os
+import posixpath
 import re
 import zipfile
 import xml.etree.ElementTree as ET
@@ -204,15 +205,37 @@ def _pptx_text(root):
 def read_pptx(path):
     pages = []
     with zipfile.ZipFile(path) as zf:
-        names = zf.namelist()
-        slides = sorted(
-            (n for n in names if re.match(r"ppt/slides/slide\d+\.xml$", n)),
-            key=lambda n: int(re.search(r"(\d+)", n).group(1)),
-        )
+        names = set(zf.namelist())
+        presentation = "ppt/presentation.xml"
+        def relationships(part):
+            folder, filename = posixpath.split(part)
+            rels = posixpath.join(folder, "_rels", filename + ".rels")
+            if rels not in names:
+                return {}
+            result = {}
+            for rel in ET.fromstring(zf.read(rels)):
+                if rel.get("TargetMode") == "External" or not rel.get("Target"):
+                    continue
+                target = posixpath.normpath(posixpath.join(folder, rel.get("Target"))).lstrip("/")
+                if target in names:
+                    result[rel.get("Id")] = (rel.get("Type", "").rsplit("/", 1)[-1], target)
+            return result
+        if presentation in names:
+            rels = relationships(presentation)
+            slides = []
+            for entry in ET.fromstring(zf.read(presentation)).findall("{*}sldIdLst/{*}sldId"):
+                rid = next((v for k, v in entry.attrib.items() if k.endswith("}id")), None)
+                if rid not in rels or rels[rid][0] != "slide":
+                    raise ValueError("Slide order contains a missing slide relationship")
+                slides.append(rels[rid][1])
+        else:
+            # Legacy text-only exports can omit a presentation part entirely.
+            slides = sorted((n for n in names if re.fullmatch(r"ppt/slides/slide\d+\.xml", n)),
+                            key=lambda n: int(re.search(r"(\d+)", n).group(1)))
         for i, name in enumerate(slides, 1):
             text = _pptx_text(ET.fromstring(zf.read(name)))
-            notes = "ppt/notesSlides/notesSlide%d.xml" % int(re.search(r"(\d+)", name).group(1))
-            if notes in names:
+            notes = next((target for kind, target in relationships(name).values() if kind == "notesSlide"), None)
+            if notes:
                 ntext = _pptx_text(ET.fromstring(zf.read(notes)))
                 ntext = re.sub(r"^\d+$", "", ntext, flags=re.M).strip()  # slide number placeholder
                 if ntext:

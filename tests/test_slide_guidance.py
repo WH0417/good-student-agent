@@ -1,0 +1,71 @@
+"""Topic-based slide lessons, omissions and migration of earlier notes."""
+
+import json
+from tempfile import TemporaryDirectory
+import unittest
+
+from good_student.jobs import JobManager
+from good_student.service import StudentService
+from good_student.slide_analysis import _lesson_content, deck_identity, guidance_path
+from good_student.slide_guidance import deck_context, queue_slide_explanation, save_guided_deck
+from good_student.storage import DataError, atomic_json
+
+
+class SlideGuidanceTest(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.svc = StudentService(temp.name)
+        self.cid = self.svc.store.create('采集', 'high')['course']['id']
+        self.jobs = JobManager(self.svc)
+        self.sid = 'src_input'
+        self.source = {'id': self.sid, 'sha256': 'fixture', 'filename': '采集.pptx',
+                       'kind': 'material', 'status': 'complete', 'pages': [
+                           {'number': 1, 'text': '采集课程封面'},
+                           {'number': 2, 'text': '采集器主动\n请求数据源。'},
+                           {'number': 3, 'text': '数据源主动发送给采集器。'}]}
+        with self.svc.store.transaction(self.cid) as state:
+            state['sources'][self.sid] = self.source
+        self.job = self.jobs.create(self.cid, [self.sid], kind='slide_explain')
+        self.skip = {'start': 1, 'end': 1, 'reason': '课程封面，原页只有标题。'}
+        self.lesson = {'start': 2, 'end': 3, 'title': '谁先开口？',
+                       'text': '让气象站每分钟询问温度计一次，是拉。若温度计在读数变化时主动报告，就是推；判断只看谁发起通信。'}
+
+    def save(self, guided, skipped=()):
+        return save_guided_deck(self.svc, self.job, {'guided': guided, 'skipped': list(skipped)})
+
+    def test_consecutive_pages_share_a_lesson_and_the_cover_is_accounted_for(self):
+        self.assertEqual(self.save([self.lesson], [self.skip])['skipped_pages'], 1)
+        view = _lesson_content(self.svc, self.cid, self.source)
+        self.assertEqual(view, {'guided': [self.lesson], 'skipped': [self.skip], 'guidance_ready': True})
+        with self.assertRaisesRegex(DataError, '缺少去向'):
+            self.save([self.lesson])
+        with self.assertRaisesRegex(DataError, '重叠'):
+            self.save([self.lesson], [{**self.skip, 'end': 2}])
+        self.assertEqual(_lesson_content(self.svc, self.cid, self.source), view)
+
+    def test_wrapped_copies_are_rejected_but_explanations_can_quote_a_definition(self):
+        copied = {**self.lesson, 'text': '- 要点 · 采集器主动请求数据源。\n- 步骤 · 数据源主动发送给采集器。'}
+        with self.assertRaisesRegex(DataError, '课件摘录'):
+            self.save([copied], [self.skip])
+        quoting = {**self.lesson, 'text': '“采集器主动请求数据源。”\n' + self.lesson['text']}
+        self.save([quoting], [self.skip])
+        path = guidance_path(self.svc, self.cid, self.sid)
+        previous = {'identity': deck_identity(self.source), 'guided': [copied, self.lesson]}
+        atomic_json(path, previous)
+        view = _lesson_content(self.svc, self.cid, self.source)
+        self.assertFalse(view['guidance_ready'])
+        self.assertEqual(view['guided'], [self.lesson])
+        self.jobs.cancel(self.cid, self.job['id'])
+        replacement = queue_slide_explanation(self.svc, self.jobs, self.cid, [self.sid])
+        self.assertEqual(replacement['status'], 'queued')
+        save_guided_deck(self.svc, replacement, {'guided': [self.lesson], 'skipped': [self.skip]})
+        self.assertEqual(json.loads(path.with_name('slide_guidance_legacy.json').read_text('utf-8')), previous)
+
+    def test_context_continues_at_a_character_offset_without_losing_the_tail(self):
+        with self.svc.store.transaction(self.cid) as state:
+            state['sources'][self.sid]['pages'][1]['text'] = 'A' * 1300 + '读数由设备推送'
+        page = deck_context(self.svc, self.job, 1, 1)['pages'][0]
+        self.assertTrue(page['truncated'])
+        tail = deck_context(self.svc, self.job, 1, 1, page['next_offset'])['pages'][0]
+        self.assertEqual((tail['number'], tail['text'], tail['truncated']), (2, '读数由设备推送', False))

@@ -13,6 +13,16 @@ def supports_media(source, handwritten=False):
     return suffix in IMAGES if handwritten else suffix in IMAGES | AUDIO | {'.pdf'}
 
 
+def needs_recognition(source):
+    """Low-confidence text stays reviewable. Retry only genuinely missing work."""
+    if source.get('status') == 'complete':
+        return False
+    if source.get('status') == 'partial' and source.get('segments'):
+        return bool(source.get('failed_ranges') or any(
+            page.get('status') in ('pending', 'failed') for page in source.get('page_results', [])))
+    return True
+
+
 def queue_media(service, jobs, cid, ids, settings):
     state = service.store.read(cid)
     handwriting = settings.get('handwritten_focus') is True
@@ -21,8 +31,8 @@ def queue_media(service, jobs, cid, ids, settings):
     for old in jobs.list(cid):
         if (old['kind'] == 'media' and old['status'] in ('queued', 'running', 'waiting_agent')
                 and set(old['source_ids']).intersection(ids)):
-            if (set(old['source_ids']) == set(ids) and old['settings'].get('handwritten_focus') == handwriting
-                    and old['settings'].get('whole_image_focus') == (settings.get('whole_image_focus') is True)):
+            if (set(old['source_ids']) == set(ids) and bool(old['settings'].get('handwritten_focus')) == handwriting
+                    and bool(old['settings'].get('whole_image_focus')) == (settings.get('whole_image_focus') is True)):
                 return {**old, 'reused': True}
             raise DataError('选中的资料已有识别任务，请取消或等待现有任务完成')
     return jobs.create(cid, ids, kind='media', settings={'handwritten_focus': handwriting,
@@ -73,6 +83,8 @@ def run_media_job(service, jobs, job, stop_event):
         state = service.store.read(cid)
         frozen = {v['id']: v['sha256'] for v in job['input_sources']}
         for step in steps:
+            if step['status'] == 'completed':
+                continue
             sid = step['id']
             source = state['sources'].get(sid)
             step.update(status='running')
@@ -99,11 +111,17 @@ def run_media_job(service, jobs, job, stop_event):
                                 progress={'completed': len(deck['pages']), 'total': len(deck['pages']), 'unit': '页'})
                     save('已保存：' + step['title'])
                     continue
-                if job['settings'].get('handwritten_focus'):
+                integrated = bool(job['settings'].get('parent_build_id'))
+                if job['settings'].get('handwritten_focus') or (integrated and supports_media(source, handwritten=True)):
                     from .handwriting import process_handwritten_focus
+                    if (integrated and source.get('status') == 'partial' and source.get('segments')
+                            and needs_recognition(source)):
+                        service.process_source(cid, sid, on_progress=on_progress)
                     result = process_handwritten_focus(service, cid, sid, on_progress=on_progress,
-                                                       whole_image_focus=job['settings'].get('whole_image_focus', False))
-                elif source.get('status') in ('complete', 'partial') and source.get('segments'):
+                                                       whole_image_focus=job['settings'].get('whole_image_focus', False)
+                                                       or (integrated and source.get('kind') == 'course_focus'))
+                elif not needs_recognition(source) or (not integrated and source.get('status') == 'partial'
+                                                        and source.get('segments')):
                     result = {'source': source, 'reused': True}
                 else:
                     result = service.process_source(cid, sid, on_progress=on_progress)
@@ -112,6 +130,9 @@ def run_media_job(service, jobs, job, stop_event):
                 warnings = result['source'].get('warnings') or []
                 if warnings and step['status'] != 'completed':
                     step['message'] = str(warnings[0])
+                if step['status'] == 'failed':
+                    errors.append({'stage': module_name, 'source_id': sid, 'filename': step['title'],
+                                   'message': step.get('message') or '尚未读取到可用内容'})
                 if result.get('candidates'):
                     step['message'] = f"识别到 {len(result['candidates'])} 条待确认重点"
             except (OSError, ValueError, RuntimeError) as exc:

@@ -323,6 +323,8 @@ class JobManager:
                 "created_at": stamp, "updated_at": stamp,
                 "worker_id": None, "lease_token": None, "heartbeat_at": None, "error": None, "error_details": None,
             }
+            if kind == 'build':
+                job['generation_mode'] = 'high'
             if initial_worker:
                 self._start_attempt(job, initial_worker, stamp)
                 job['stage'] = '正在组卷' if kind == 'paper' else '正在准备任务'
@@ -429,7 +431,7 @@ class JobManager:
             original = deepcopy(job)
             yield job
             immutable = ("version", "id", "course_id", "kind", "request", "settings",
-                         "source_ids", "input_sources", "input_revision", "mode",
+                         "source_ids", "input_sources", "input_revision", "mode", "generation_mode",
                          "score_max", "passing_score", "created_at", "worker_id", "lease_token")
             if any(job.get(key) != original.get(key) for key in immutable):
                 raise DataError("提交结果不能更改任务身份、执行凭据或冻结输入")

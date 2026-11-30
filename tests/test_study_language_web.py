@@ -250,6 +250,290 @@ class StudyLanguageWebTest(unittest.TestCase):
         card.get_by_text(chapter_summary, exact=True).wait_for()
         self.assertEqual(card.locator(".source-ref:visible").count(), 23)
 
+    def test_review_and_navigation_preferences_survive_refresh(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        course = {"id": "test-course", "name": "Linux", "mode": "high"}
+        chapters = [
+            {"id": "source-1", "title": "Storage", "chapter_kind": "material", "status": "source",
+             "review_notes": ["Check disk size."]},
+            {"id": "topic-1", "title": "Old exercises", "chapter_kind": "topic", "content": "Practice."},
+        ]
+        detail = {"course": course, "package": {"manifest": {"id": "pkg"}, "chapters": chapters}}
+        deck = {"source_id": "source-1", "filename": "Storage.ppt", "pages": [
+            {"page": 1, "text": "Disk size", "review_notes": ["Check units."]}]}
+        mime = {".html": "text/html", ".css": "text/css", ".js": "application/javascript", ".ico": "image/x-icon"}
+
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if not path.startswith("/api/"):
+                source = web / (path.lstrip("/") or "index.html")
+                return route.fulfill(path=str(source), content_type=mime[source.suffix])
+            data = {"/api/courses": [course], "/api/course": detail, "/api/defaults": {},
+                    "/api/chapter-insights": {"slides": {"status": "ready", "decks": [deck]}}}.get(path)
+            if path == "/api/study-translation":
+                data = {"translations": route.request.post_data_json["texts"]}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route("http://127.0.0.1:9179/**", respond)
+        p.goto("http://127.0.0.1:9179/?page=chapters&course=test-course#token=test")
+        p.get_by_role("group", name="资料章节").get_by_text("课件", exact=True).wait_for()
+        p.get_by_role("group", name="旧专题与练习").get_by_text("Old exercises", exact=True).wait_for()
+        p.locator(".chapter-content > article + .chapter-slides").wait_for()
+        p.get_by_role("navigation", name="本章导航").get_by_role("button", name="PPT 讲解").click()
+        p.locator(".slide-deck").get_by_text("Storage.ppt", exact=True).wait_for()
+        body = p.locator(".source-review-notes").filter(has_text="Check disk size.")
+        body.get_by_text("Check disk size.", exact=True).wait_for()
+        body.get_by_role("button", name="隐藏全部待核对内容").click()
+        self.assertFalse(body.locator(".review-note-body").is_visible())
+
+        index = p.locator("#chapter-index")
+        index_button = p.locator('button[aria-controls="chapter-index"]')
+        sidebar = p.locator("#workbench-sidebar")
+        toggle = p.locator("#sidebar-toggle")
+        width = p.locator(".chapter-content").bounding_box()["width"]
+        index_button.press("Enter")
+        self.assertFalse(index.is_visible())
+        self.assertGreater(p.locator(".chapter-content").bounding_box()["width"], width + 100)
+        toggle.press("Space")
+        self.assertFalse(sidebar.is_visible())
+        self.assertEqual(p.locator(".workspace").bounding_box()["x"], 0)
+        p.reload()
+        body.get_by_role("button", name="显示全部待核对内容").wait_for()
+        self.assertFalse(index.is_visible())
+        self.assertFalse(sidebar.is_visible())
+        p.get_by_role("button", name="Switch to English").click()
+        p.set_viewport_size({"width": 375, "height": 720})
+        self.assertEqual(toggle.get_attribute("aria-label"), "Expand navigation")
+        toggle.click()
+        sidebar.wait_for()
+        p.get_by_role("button", name="Show chapter list").click()
+        index.wait_for()
+        body.get_by_role("button", name="Show all review notes").click()
+        body.get_by_text("Check disk size.", exact=True).wait_for()
+        self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), 375)
+
+    def test_material_directory_counts_and_resume_across_modes(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        course = {"id": "test-course", "name": "Linux", "mode": "high"}
+        material = {"id": "deck", "title": "第7章 存储", "status": "source", "chapter_kind": "material"}
+        topic = {"id": "old", "title": "昔日练习", "chapter_kind": "topic", "content": "课堂习题。"}
+        plans = [material, topic]
+        detail = {"course": course, "package": {"manifest": {"id": "pkg", "chapters": plans}, "chapters": [topic]},
+                  "workbench": {"reading": {"old": {"status": "read"}}, "last_chapter": "old"}}
+        insights = []
+        mime = {".html": "text/html", ".js": "application/javascript", ".css": "text/css", ".ico": "image/x-icon"}
+
+        def respond(route):
+            request = urlsplit(route.request.url)
+            if not request.path.startswith("/api/"):
+                source = web / (request.path.lstrip("/") or "index.html")
+                return route.fulfill(path=str(source), content_type=mime[source.suffix])
+            data = {"/api/courses": [course], "/api/defaults": {}, "/api/course": detail}.get(request.path)
+            if request.path == "/api/mode":
+                course["mode"] = route.request.post_data_json["mode"]
+            elif request.path == "/api/chapter-insights":
+                chosen = parse_qs(request.query)["chapter_id"][0]
+                insights.append((chosen, course["mode"]))
+                data = {"focus": {"text": "本章重点。"}, "slides": {"status": "hidden" if course["mode"] == "pass" else "ready",
+                        "message": "已读取本章节课件。", "decks": []}}
+                if course["mode"] == "high" and material.get("material_bindings") == [{"format": "book"}]:
+                    data["slides"] = {"status": "missing", "message": "这里没有 PPT 课件。", "decks": []}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route("http://127.0.0.1:9179/**", respond)
+        p.goto("http://127.0.0.1:9179/?page=overview&course=test-course#token=test")
+        p.get_by_role("button", name="继续旧专题").wait_for()
+        self.assertEqual(p.locator(".stat-card").filter(has_text="复习章节").locator(".stat-value").inner_text(), "1章")
+        self.assertEqual(p.locator(".progress-ring strong").inner_text(), "0%")
+        row = p.locator(".chapter-row").filter(has_text=material["title"])
+        row.get_by_text("课件", exact=True).wait_for()
+        row.get_by_role("button", name="查看").click()
+        p.locator(".chapter-content article .eyebrow").get_by_text("资料章节", exact=True).wait_for()
+        p.locator('[data-chapter-mode="pass"]').click()
+        p.locator(".chapter-focus-summary").get_by_text("本章重点。", exact=True).wait_for()
+        self.assertEqual(p.locator(".chapter-slide-insights").count(), 0)
+        p.locator('[data-chapter-mode="high"]').click()
+        p.get_by_role("navigation", name="本章导航").get_by_role("button", name="PPT 讲解").click()
+        p.locator(".chapter-slide-insights").get_by_text("已读取本章节课件。", exact=True).wait_for()
+        p.locator(".chapter-focus-summary").get_by_text("本章重点。", exact=True).wait_for()
+        self.assertEqual(insights[-2:], [("deck", "pass"), ("deck", "high")])
+        p.locator("#chapter-index").get_by_text(topic["title"], exact=True).click()
+        p.locator(".chapter-content article .eyebrow").get_by_text("旧专题与练习", exact=True).wait_for()
+        plans.remove(topic)
+        material["material_bindings"] = [{"format": "book"}]
+        material["primary_source_id"] = "published-textbook"
+        detail["package"]["chapters"] = []
+        detail["workbench"]["last_chapter"] = "removed"
+        p.goto("http://127.0.0.1:9179/?page=chapters&course=test-course#token=test")
+        p.locator("#chapter-index .active").get_by_text(material["title"], exact=True).wait_for()
+        self.assertEqual(p.locator("#chapter-index [role=group]").count(), 0)
+        p.locator("#missing-slides-dialog[open]").wait_for()
+        p.locator("#missing-slides-dialog").get_by_role("button").first.click()
+        p.locator("#chapter-index .active").get_by_text("教材", exact=True).wait_for()
+        p.locator(".chapter-focus-summary").get_by_text("本章重点。", exact=True).wait_for()
+
+    def test_material_chapter_keeps_notes_practice_and_slide_sources_separate(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        course = {"id": "test-course", "name": "大数据", "mode": "high"}
+        material = {"id": "zk-deck", "chapter_kind": "material", "status": "source", "title": "ZooKeeper 课件", "material_bindings": [{"format": "pptx"}],
+                    "related_chapter_ids": ["ch05", "ch04"]}
+        zk = {"id": "ch05", "title": "协调服务", "summary": "用会话维持节点。", "explanation": "## 会话\n客户端与集群建立会话。",
+              "examples": [{"title": "服务注册", "question": "怎样登记？", "solution": "创建节点。"}],
+              "pitfalls": ["断线后会话可能仍然有效。"], "mindmap": "mindmap\n  root((协调))\n    选举"}
+        hdfs = {"id": "ch04", "title": "文件系统", "summary": "关注副本。", "explanation": "文件由数据块组成。",
+                "questions": [{"id": "q4", "question": "副本放在哪儿？", "answer": "数据节点。"}]}
+        detail = {"course": course, "package": {"manifest": {"id": "pkg", "chapters": [
+            material, {**material, "id": "fs-deck", "title": "HDFS 原课件", "related_chapter_ids": ["ch04"]},
+            *[{"id": c["id"], "title": c["title"], "chapter_kind": "topic"} for c in [zk, hdfs]]]},
+            "chapters": [zk, hdfs]}, "workbench": {"reading": {"ch05": {"status": "read"}}}}
+        calls, progress = [], []
+        mime = {".html": "text/html", ".js": "application/javascript", ".css": "text/css", ".ico": "image/x-icon"}
+
+        def respond(route):
+            path = urlsplit(route.request.url)
+            if not path.path.startswith("/api/"):
+                asset = web / (path.path.lstrip("/") or "index.html")
+                return route.fulfill(path=str(asset), content_type=mime[asset.suffix])
+            data = {"/api/courses": [course], "/api/defaults": {}, "/api/course": detail}.get(path.path)
+            if path.path == "/api/mode":
+                course["mode"] = route.request.post_data_json["mode"]
+            elif path.path == "/api/progress":
+                update = route.request.post_data_json
+                progress.append(update["chapter_id"])
+                detail["workbench"]["reading"][update["chapter_id"]] = {"status": update["status"]}
+            elif path.path == "/api/chapter-insights":
+                chapter_id = parse_qs(path.query)["chapter_id"][0]
+                calls.append((course["mode"], chapter_id))
+                data = {"focus": {"text": hdfs["summary"]}, "slides": {"status": "ready", "decks": [{
+                    "source_id": "zksrc", "filename": "ZooKeeper.ppt", "guidance_ready": True, "pages": [{"number": 9}],
+                    "guided": [{"start": 9, "end": 9, "title": "怎样找服务？",
+                                "text": "在目录读取服务地址。" if chapter_id == "zk-deck" else "从副本读取数据块。"}]}]}}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route("http://127.0.0.1:9179/**", respond)
+        p.set_viewport_size({"width": 375, "height": 720})
+        p.goto("http://127.0.0.1:9179/?page=chapters&course=test-course#token=test")
+        nav = p.get_by_role("navigation", name="本章导航")
+        for title in ["重点总结", "知识讲解", "例题", "易错点", "章节导图", "课程答疑"]:
+            nav.get_by_role("button", name=title, exact=True).wait_for()
+        p.get_by_text("客户端与集群建立会话。", exact=True).wait_for()
+        p.get_by_text("断线后会话可能仍然有效。", exact=True).wait_for()
+        self.assertFalse(p.locator(".chapter-slides").evaluate("n => n.open"))
+        self.assertEqual(p.locator(".chapter-reading-choice select").input_value(), "ch05")
+        self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), 375)
+        p.get_by_role("combobox", name="关联章节讲解").select_option("ch04")
+        p.get_by_text(hdfs["explanation"], exact=True).wait_for()
+        p.reload()
+        p.get_by_text(hdfs["explanation"], exact=True).wait_for()
+        nav.get_by_role("button", name="PPT 讲解").click()
+        p.locator(".slide-lesson").get_by_text("在目录读取服务地址。").wait_for()
+        p.locator('[data-chapter-mode="pass"]').click()
+        p.locator(".chapter-focus-summary").get_by_text(hdfs["summary"], exact=True).wait_for()
+        p.wait_for_function("!document.querySelector('[data-chapter-mode=high]').disabled")
+        p.get_by_role("button", name="标记已读").click()
+        self.assertEqual(progress, ["ch04"])
+        if not p.locator("#chapter-index").is_visible():
+            p.get_by_role("button", name="展开章节目录").click()
+        p.locator("#chapter-index .active").get_by_text("关联讲解已读 2/2").wait_for()
+        self.assertIn(("pass", "ch04"), calls)
+        self.assertNotIn(("high", "ch04"), calls)
+        self.assertIn(("high", "zk-deck"), calls)
+        self.assertEqual(p.locator(".chapter-slide-insights").count(), 0)
+        p.get_by_role("button", name="练习这一章 →").click()
+        self.assertEqual(p.get_by_role("combobox", name="按章节筛选当前来源的题目").input_value(), "ch04")
+        p.get_by_text("副本放在哪儿？", exact=True).wait_for()
+        course["mode"] = "high"
+        p.goto("http://127.0.0.1:9179/?page=chapters&course=test-course&chapter=ch05#token=test")
+        p.get_by_text("客户端与集群建立会话。", exact=True).wait_for()
+        p.get_by_role("navigation", name="本章导航").get_by_role("button", name="PPT 讲解").click()
+        p.locator(".slide-lesson").get_by_text("在目录读取服务地址。").wait_for()
+        self.assertEqual(calls[-1], ("high", "zk-deck"))
+        p.goto("http://127.0.0.1:9179/?page=chapters&course=test-course&chapter=ch04#token=test")
+        p.get_by_role("navigation", name="本章导航").get_by_role("button", name="PPT 讲解").click()
+        p.get_by_role("combobox", name="对应资料章").select_option("fs-deck")
+        p.locator(".slide-lesson").get_by_text("从副本读取数据块。").wait_for()
+        self.assertEqual(calls[-1], ("high", "fs-deck"))
+
+    def test_topic_lessons_and_original_pages_are_separate(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        course = {"id": "test-course", "name": "Data", "mode": "high"}
+        chapter = {"id": "ch1", "title": "Service discovery", "chapter_kind": "material", "status": "source"}
+        detail = {"course": course, "package": {"manifest": {"id": "pkg", "chapters": [chapter]}}}
+        deck = {"source_id": "zk", "filename": "ZooKeeper.pdf", "format": "pdf", "guidance_ready": True,
+                "guided": [{"start": 9, "end": 10, "title": "服务搬走后怎么找到它？",
+                            "text": "**订单服务**换了地址。客户端先查服务名，再读取当前地址。"}],
+                "skipped": [{"start": 8, "end": 8, "reason": "目录"}],
+                "pages": [{"number": n, "source_text": f"第{n}页原文", "points": ["步骤 · 的分布式ID"]}
+                          for n in (8, 9, 10)]}
+        lessons = [deck]
+        images, requests = [], []
+        mime = {".js": "application/javascript", ".css": "text/css", ".html": "text/html", ".ico": "image/x-icon"}
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aYqkAAAAASUVORK5CYII=")
+
+        def respond(route):
+            path = urlsplit(route.request.url)
+            if not path.path.startswith("/api/"):
+                asset = web / (path.path.lstrip("/") or "index.html")
+                return route.fulfill(path=str(asset), content_type=mime[asset.suffix])
+            data = {"/api/courses": [course], "/api/course": detail, "/api/defaults": {},
+                    "/api/chapter-insights": {"slides": {"status": "ready", "decks": lessons}}}.get(path.path)
+            if path.path == "/api/source-page-image":
+                images.append(parse_qs(path.query)["page"][0])
+                return route.fulfill(body=png, content_type="image/png")
+            if path.path == "/api/jobs":
+                requests.append(route.request.post_data_json)
+                data = {"status": "queued"}
+            if path.path == "/api/study-translation":
+                data = {"translations": route.request.post_data_json["texts"]}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route("http://127.0.0.1:9179/**", respond)
+        p.goto("http://127.0.0.1:9179/?page=chapters&course=test-course#token=test")
+        lesson = p.locator(".slide-lesson")
+        p.get_by_text("章节讲解待整理。", exact=True).wait_for()
+        self.assertFalse(p.locator(".chapter-slides").evaluate("node => node.open"))
+        p.get_by_role("navigation", name="本章导航").get_by_role("button", name="PPT 讲解").click()
+        lesson.get_by_text("订单服务", exact=True).wait_for()
+        self.assertTrue(p.locator("#chapter-insights > .chapter-slide-insights").is_visible())
+        self.assertEqual(lesson.locator("strong").inner_text(), "订单服务")
+        lesson.get_by_text("第 9–10 页", exact=True).wait_for()
+        self.assertEqual(images, [])
+        self.assertNotIn("步骤 · 的分布式ID", p.locator(".slide-deck").inner_text())
+        lesson.locator("summary").first.click()
+        lesson.get_by_role("img", name="ZooKeeper.pdf · 第 9 页").wait_for()
+        lesson.get_by_role("combobox").select_option("10")
+        lesson.get_by_role("img", name="ZooKeeper.pdf · 第 10 页").wait_for()
+        lesson.get_by_text("查看原页提取文字").click()
+        lesson.get_by_text("第10页原文", exact=True).wait_for()
+        p.get_by_text("其他原页（1 页）").click()
+        p.get_by_text("目录", exact=True).wait_for()
+        self.assertEqual(images, ["9", "10", "8"])
+
+        # A deck from an old cache has originals and possibly a stale "points" list.
+        lessons[:] = [{**deck, "guided": [], "guidance_ready": False}]
+        p.locator("#refresh-button").click()
+        p.get_by_text("这份课件尚未生成主题讲解。").wait_for()
+        self.assertEqual(p.locator(".slide-lesson").count(), 0)
+        p.get_by_role("button", name="生成这份课件的讲解").click()
+        self.assertEqual(requests[0]["source_ids"], ["zk"])
+        self.assertEqual(requests[0]["kind"], "slide_explain")
+        lessons[:] = [{**deck, "guided": [], "guidance_ready": True}]
+        p.locator("#refresh-button").click()
+        p.get_by_text("这段课件没有单独的讲解主题，可查看原页。").wait_for()
+        self.assertEqual(p.get_by_role("button", name="生成这份课件的讲解").count(), 0)
+        p.get_by_role("button", name="Switch to English").click()
+        p.get_by_role("heading", name="Slide explanations").wait_for()
+        originals = p.locator(".slide-details").filter(has_text="View original slides (3 pages)")
+        if not originals.evaluate("element => element.open"):
+            originals.get_by_text("View original slides (3 pages)", exact=True).click()
+        p.get_by_role("combobox", name="Select a page").select_option("10")
+        p.get_by_text("Read text extracted from this page").click()
+        p.get_by_text("第10页原文", exact=True).wait_for()
+
     def test_source_passages_and_lazy_page_and_region_previews(self):
         web = Path(__file__).resolve().parents[1] / "web"
         course = {"id": "test-course", "name": "Linux", "mode": "pass"}

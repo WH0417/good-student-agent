@@ -56,15 +56,16 @@ class SlideAnalysisTest(unittest.TestCase):
         self.assertEqual(quick['focus']['refs'][0]['locator'], {'slide': 2})
         self.service.set_mode(self.cid, 'high')
         full = chapter_insights(self.service, self.cid, pid, 'files')
-        self.assertEqual(full['slides']['status'], 'waiting')
+        self.assertEqual(full['slides']['status'], 'ready')
+        self.assertEqual(full['slides']['decks'][0]['pages'][0]['ref']['locator'], {'slide': 2})
         self.assertIn('项目笔记', full['focus']['text'])
         self.assertTrue(any(part.get('heading') == '典型例子' for part in full['focus']['sections']))
         deck = analyze_deck(self.service, self.cid, sid)
         self.assertEqual([p['number'] for p in deck['pages']], [2, 3])
         self.assertEqual(deck['pages'][0]['commands'], ['chmod 640 notes.txt'])
-        self.assertEqual(len(deck['pages'][0]['points']), 4)
-        self.assertIn('易错', deck['pages'][0]['points'][-1])
-        self.assertIn('无已提取', deck['pages'][1]['points'][0])
+        self.assertEqual(deck['pages'][0]['source_text'], source['pages'][0]['text'])
+        self.assertNotIn('points', deck['pages'][0])
+        self.assertEqual(deck['pages'][1]['source_text'], '')
         guided = [{'start': 2, 'end': 3, 'title': '一起理解三组权限', 'text': '以共享笔记为例讲解。'}]
         atomic_json(guidance_path(self.service, self.cid, sid), {'identity': deck_identity(source), 'guided': guided})
         self.assertEqual(chapter_insights(self.service, self.cid, pid, 'files')['slides']['decks'][0]['guided'], guided)
@@ -85,6 +86,18 @@ class SlideAnalysisTest(unittest.TestCase):
         self.assertIn('文件权限', result['focus']['text'])
         self.assertTrue(any(part.get('heading') == '资料中的复习线索' for part in result['focus']['sections']))
         self.assertEqual(result['focus']['refs'][0]['source_id'], sid)
+
+    def test_legacy_four_line_cache_recovers_the_whole_source_page(self):
+        sid, source = self.add_deck()
+        self.service.set_mode(self.cid, 'high')
+        path = self.service.store.contained(self.cid, f'processing/{sid}/slide_analysis.json')
+        atomic_json(path, {'identity': deck_identity(source), 'deck': {
+            'source_id': sid, 'filename': source['filename'],
+            'pages': [{'number': 2, 'points': ['步骤 · 截断的短句']}, {'number': 3, 'points': []}]}})
+        deck = chapter_insights(self.service, self.cid)['slides']['decks'][0]
+        self.assertEqual(deck['pages'][0]['source_text'], source['pages'][0]['text'])
+        self.assertNotIn('points', deck['pages'][0])
+        self.assertFalse(deck['guided'])
 
     def test_cancellation_and_changed_text_decouple_cached_analysis(self):
         sid, source = self.add_deck()

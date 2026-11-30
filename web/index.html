@@ -15,7 +15,7 @@
 </head>
 <body>
   <div class="app-shell">
-    <aside class="sidebar" aria-label="工作台导航">
+    <aside id="workbench-sidebar" class="sidebar" aria-label="工作台导航">
       <a class="brand" href="#overview" aria-label="好学生复习工作台首页">
         <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><path d="M3 5.5c3-1 6-1 9 1.5 3-2.5 6-2.5 9-1.5v14c-3-1-6-1-9 1.5-3-2.5-6-2.5-9-1.5zM12 7v14"/></svg></span>
         <strong>好学生</strong>
@@ -29,6 +29,7 @@
     </aside>
     <div class="workspace">
       <header class="topbar">
+        <button id="sidebar-toggle" class="icon-button" type="button" aria-controls="workbench-sidebar" aria-expanded="true" aria-label="收起功能区" title="收起功能区"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
         <div class="breadcrumb"><span>学习空间</span><span aria-hidden="true">/</span><strong id="breadcrumb-course">我的课程</strong></div>
         <form id="search-form" class="global-search" role="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><input id="global-search" type="search" placeholder="搜索知识点、章节、重点…" autocomplete="off" aria-label="搜索当前课程"><kbd>Enter</kbd></form>
         <button id="language-toggle" class="button secondary small" type="button" lang="en" aria-label="Switch to English">English</button>

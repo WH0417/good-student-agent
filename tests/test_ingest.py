@@ -37,6 +37,27 @@ class InputTest(unittest.TestCase):
             self.assertEqual([page["number"] for page in record["pages"]], [1, 2])
             self.assertIn("后进先出", record["pages"][1]["text"])
 
+    def test_pptx_uses_presentation_order_and_linked_speaker_notes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "重排课件.pptx"
+            with zipfile.ZipFile(path, "w") as package:
+                package.writestr("ppt/presentation.xml",
+                    '<presentation xmlns:r="urn:relationships"><sldIdLst><sldId r:id="b"/><sldId r:id="a"/></sldIdLst></presentation>')
+                package.writestr("ppt/_rels/presentation.xml.rels",
+                    '<Relationships><R Id="a" Type="rel/slide" Target="slides/slide1.xml"/>'
+                    '<R Id="b" Type="rel/slide" Target="slides/slide3.xml"/></Relationships>')
+                for n in (1,2,3):
+                    part = ('<a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                            f'<a:t>原稿{n}</a:t></a:p>')
+                    package.writestr(f'ppt/slides/slide{n}.xml', part)
+                package.writestr('ppt/slides/_rels/slide3.xml.rels',
+                    '<Relationships><R Id="note" Type="rel/notesSlide" Target="../notesSlides/notesSlide7.xml"/></Relationships>')
+                package.writestr('ppt/notesSlides/notesSlide7.xml', part.replace('原稿3', '主讲备注'))
+            record, _ = prepare(path, "material")
+            self.assertEqual([p['number'] for p in record['pages']], [1, 2])
+            self.assertEqual(record['pages'][0]['text'], '原稿3\n\n[notes] 主讲备注')
+            self.assertEqual(record['pages'][1]['text'], '原稿1')
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -36,6 +36,22 @@ class PaperJobsTest(unittest.TestCase):
         return JobManager(self.service).create(self.cid, scope or self.scope, kind='paper',
                                                settings={'exam_source_id': exam or self.exam})
 
+    def test_build_uses_only_selected_exams_and_does_not_restart_cancelled_paper(self):
+        from good_student.paper_workflow import queue_build_paper
+
+        jobs = JobManager(self.service)
+        build = jobs.create(self.cid, [self.lesson])
+        self.assertIsNone(queue_build_paper(self.service, jobs, build))
+        jobs.cancel(self.cid, build['id'])
+        build = jobs.create(self.cid, self.scope)
+        paper = queue_build_paper(self.service, jobs, build)
+        self.assertEqual(paper['settings']['exam_source_id'], self.exam)
+        self.assertEqual(paper['settings']['parent_build_id'], build['id'])
+        self.assertEqual(paper['source_ids'], self.scope)
+        jobs.cancel(self.cid, paper['id'])
+        again = queue_build_paper(self.service, jobs, build)
+        self.assertEqual((again['id'], again['status']), (paper['id'], 'cancelled'))
+
     def test_repairs_only_the_missing_explanations_without_a_chapter_package(self):
         job = self.job()
         draft = prepare_paper(self.service, job)

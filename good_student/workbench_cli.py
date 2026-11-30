@@ -61,6 +61,7 @@ def parser():
             cmd.add_argument('--question-id')
             cmd.add_argument('--slide-start', type=int)
             cmd.add_argument('--slide-limit', type=int, default=8)
+            cmd.add_argument('--slide-offset', type=int, default=0, help='单页正文的续读位置')
         if name == 'prepare-source':
             cmd.add_argument('--retry', action='store_true', help='重新识别已有部分正文的录音或扫描件')
         if name == 'checkpoint':
@@ -98,6 +99,7 @@ def _json(path):
 
 
 def compact_context(service, packages, cid, state, job):
+    from .chapter_sources import material_chapters
     from .exam import exam_blueprint, exam_source_ids
     from .material_context import source_summary
 
@@ -114,9 +116,16 @@ def compact_context(service, packages, cid, state, job):
     manifest = packages._manifest(cid, job['package_id']) if job.get('package_id') else {}
     exams = exam_source_ids(state, job['source_ids'])
     return {
-        'job': {k: job.get(k) for k in ('id', 'course_id', 'kind', 'request', 'mode',
+        'job': {k: job.get(k) for k in ('id', 'course_id', 'kind', 'request', 'mode', 'generation_mode',
                                        'score_max', 'passing_score', 'status', 'stage', 'package_id')},
         'course_name': state['course']['name'], 'sources': sources, 'focus': focus, 'questions': questions,
+        'handwritten_clues': [
+            {k: item.get(k) for k in ('source_id', 'locator', 'topic_guess')}
+            for item in state['candidates'].values()
+            if item.get('origin') == 'handwritten_ocr' and item.get('status') == 'pending'
+            and item.get('source_id') in ids
+        ],
+        'material_chapters': material_chapters(service.store, cid, state, job['source_ids']),
         'exam_source_ids': exams, 'exam_blueprints': {sid: exam_blueprint(state, sid) for sid in exams},
         'chapters': [{k: ch.get(k) for k in ('id', 'title', 'source_ids', 'question_count', 'status', 'question_ids')}
                      for ch in manifest.get('chapters', [])],
@@ -156,7 +165,8 @@ def dispatch(args):
         while True:
             courses = [args.course] if args.course else [c['id'] for c in service.store.list_courses() if not c.get('error')]
             result = [j for cid in courses for j in jobs.list(cid)]
-            pending = [j for j in result if j['status'] in ('queued', 'waiting_agent')]
+            pending = [j for j in result if j['status'] in ('queued', 'waiting_agent')
+                       and j['kind'] not in ('media', 'slides')]
             if pending or time.monotonic() >= end:
                 return {'pending': pending, 'jobs': result}
             time.sleep(min(1, max(0, end - time.monotonic())))
@@ -166,8 +176,14 @@ def dispatch(args):
                           'settings': _json(args.settings) if args.settings else {}})
     cid, jid = args.course, args.job
     if args.command == 'claim':
+        job = jobs.read(cid, jid)
+        if job['kind'] == 'build':
+            from .build_workflow import prepare_headless_build
+            prepare_headless_build(service, jobs, job)
         return jobs.claim(cid, jid, args.worker)
     if args.command == 'resume':
+        if jobs.read(cid, jid)['kind'] == 'build':
+            return create_job(service, jobs, {'course_id': cid, 'settings': {'resume_job_id': jid}})
         return jobs.resume(cid, jid)
     job = jobs.read(cid, jid)
     if job['kind'] == 'paper' and args.command not in ('context', 'heartbeat', 'release', 'checkpoint', 'paper-save'):
@@ -185,7 +201,7 @@ def dispatch(args):
     if args.command == 'context':
         if job['kind'] == 'slide_explain':
             from .slide_guidance import deck_context
-            return deck_context(service, job, args.slide_start, args.slide_limit)
+            return deck_context(service, job, args.slide_start, args.slide_limit, args.slide_offset)
         state = service.store.read(cid)
         if args.query is not None:
             from .material_context import retrieve_context
@@ -226,7 +242,11 @@ def dispatch(args):
             reference = packages.read(cid, reference_package)
             if reference:
                 review_question = next((q for q in reference['practice'] if q['id'] == job['settings'].get('question_id')), review_question)
-                related_chapter = next((ch for ch in reference['chapters'] if ch['id'] == job['settings'].get('chapter_id')), None)
+                chapter_id = job['settings'].get('chapter_id')
+                related_chapter = next((ch for ch in reference['chapters'] if ch['id'] == chapter_id), None)
+                if related_chapter is None:
+                    related_chapter = next((ch for ch in reference['manifest']['chapters']
+                                            if ch['id'] == chapter_id and ch.get('status') == 'source'), None)
         if job['kind'] != 'build':
             return {'job': job, 'review_context': review_attempt, 'review_question': review_question,
                     'related_chapter': related_chapter, 'challenge_reason': job['settings'].get('reason'),

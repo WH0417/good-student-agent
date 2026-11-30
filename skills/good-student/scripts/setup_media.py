@@ -8,7 +8,8 @@ import subprocess
 import sys
 import venv
 
-PACKAGES = ["faster-whisper>=1.2,<1.3", "av>=11,<16", "rapidocr>=3,<4", "onnxruntime>=1.20,<2", "pypdfium2>=5,<6", "Pillow>=10", "olefile>=0.47"]
+DOCUMENT_PACKAGES = ["rapidocr>=3,<4", "onnxruntime>=1.20,<2", "pypdfium2>=5,<6", "Pillow>=10", "olefile>=0.47"]
+PACKAGES = ["faster-whisper>=1.2,<1.3", "av>=11,<16", *DOCUMENT_PACKAGES]
 
 
 def runtime_python(directory):
