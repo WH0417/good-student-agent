@@ -3,7 +3,8 @@
 import re
 import unicodedata
 
-from .chapter_sources import deck_sections
+from .chapter_sources import deck_sections, presentation_format
+from .jobs import ACTIVE_STATUSES
 from .storage import DataError, atomic_json
 
 
@@ -76,20 +77,28 @@ def _queue_base(service, jobs, cid, sources, previous, parent=None):
     return jobs.create(cid, ids, kind='slides', settings={'parent_build_id': parent} if parent else {})
 
 
-def _queue_explanation(service, jobs, cid, source, previous, locale, parent=None):
+def _queue_explanation(service, jobs, cid, source, previous, locale, parent=None, *, retry_failed=False):
     from .slide_analysis import _lesson_content
 
     ids = [source['id']]
-    for job in previous:
-        if job['kind'] != 'slide_explain' or job['source_ids'] != ids:
-            continue
-        if parent and job['settings'].get('parent_build_id') == parent and job['status'] != 'completed':
-            return {**job, 'reused': True}
-        if not parent and job['status'] in ('queued', 'running', 'waiting_agent'):
-            return {**job, 'reused': True}
     if _lesson_content(service, cid, source)['guidance_ready']:
         return {'course_id': cid, 'kind': 'slide_explain', 'status': 'completed', 'reused': True,
                 'stage': '已复用 PPT 详解', 'source_ids': ids}
+    failed = None
+    for job in previous:
+        if (job['kind'] != 'slide_explain' or job['source_ids'] != ids or not job['input_sources']
+                or job['input_sources'][0].get('sha256') != source.get('sha256')):
+            continue
+        if retry_failed and job['status'] == 'waiting_agent' and job.get('error'):
+            return jobs.resume(cid, job['id'], retry_waiting=True)
+        if job['status'] in ACTIVE_STATUSES:
+            return {**job, 'reused': True}
+        if retry_failed and failed is None and job['status'] in ('failed', 'partial'):
+            failed = job
+        if not retry_failed and parent and job['settings'].get('parent_build_id') == parent and job['status'] in ('failed', 'partial', 'cancelled'):
+            return {**job, 'reused': True}
+    if failed:
+        return jobs.resume(cid, failed['id'])
     settings = {'study_locale': locale} if locale else {}
     if parent:
         settings['parent_build_id'] = parent
@@ -109,12 +118,116 @@ def _selected_decks(service, cid, ids, *, require_full_view=False):
 def queue_build_slides(service, jobs, build):
     """Plan both slide modules under the intake lock from one scoped snapshot."""
     cid, parent = build['course_id'], build['id']
-    decks = _selected_decks(service, cid, build['source_ids'])
+    snapshot = {source['id']: source['sha256'] for source in build['input_sources']}
+    decks = [deck for deck in _selected_decks(service, cid, build['source_ids'])
+             if deck.get('sha256') == snapshot.get(deck['id'])]
     if decks:
         previous = jobs.list(cid)
         _queue_base(service, jobs, cid, decks, previous, parent)
         for source in decks:
             _queue_explanation(service, jobs, cid, source, previous, build['settings'].get('study_locale'), parent)
+
+
+def slide_coverage(service, state, jobs, ids=None):
+    """Report real teaching coverage, including known decks with unreadable pages."""
+    from .consents import ConsentManager
+    from .slide_analysis import _lesson_content
+
+    cid = state['course']['id']
+    latest = {}
+    batches = {}
+    for job in jobs:
+        if job['kind'] == 'slide_explain' and job['source_ids'] and job['input_sources']:
+            sid = job['source_ids'][0]
+            version = job['input_sources'][0].get('sha256')
+            if state['sources'].get(sid, {}).get('sha256') != version:
+                continue
+            previous = latest.get(sid)
+            if previous is None or (job['status'] in ACTIVE_STATUSES and previous['status'] not in ACTIVE_STATUSES):
+                latest[sid] = job
+        elif job['kind'] == 'slide_batch' and job['status'] in ACTIVE_STATUSES:
+            for sid in job['source_ids']:
+                batches.setdefault(sid, job)
+    coverage = []
+    consents = ConsentManager(service)
+    for sid in state['sources'] if ids is None else dict.fromkeys(ids):
+        source = state['sources'].get(sid)
+        if not source or not presentation_format(source, service.store, cid):
+            continue
+        lesson = _lesson_content(service, cid, source)
+        total = len(source.get('pages', []))
+        job = latest.get(sid)
+        if not job or job['status'] not in ACTIVE_STATUSES:
+            job = batches.get(sid) or job
+        if lesson['guidance_ready']:
+            status = 'completed'
+        elif not total or source.get('status') not in ('complete', 'partial'):
+            status = 'blocked'
+        elif not job or job['status'] == 'completed':
+            status = 'pending'
+        else:
+            status = job['status']
+            if status in ('queued', 'waiting_agent') and not consents.check(job):
+                status = 'awaiting_authorization'
+        covered = {page for group in (*lesson['guided'], *lesson['skipped'])
+                   for page in range(group['start'], group['end'] + 1)}
+        message = ('课件尚无可用于讲解的原页，请检查本地识别结果。' if status == 'blocked'
+                   else job.get('error') if job and status in ('failed', 'partial') else None)
+        coverage.append({'source_id': sid, 'filename': source['filename'], 'status': status,
+                         'completed_pages': len(covered), 'total_pages': total,
+                         'job_id': job['id'] if job else None, 'message': message})
+    return {'total': len(coverage), 'completed': sum(deck['status'] == 'completed' for deck in coverage),
+            'decks': coverage}
+
+
+def queue_slide_batch(service, jobs, cid, ids, study_locale=None):
+    """Create an explicit batch without reopening the course's saved chapters."""
+    from .consents import ConsentManager
+
+    state = service.store.read(cid)
+    if ids is not None and (not isinstance(ids, list) or any(type(sid) is not str or sid not in state['sources'] for sid in ids)):
+        raise DataError('请选择本课程已归档的课件')
+    previous = jobs.list(cid)
+    coverage = slide_coverage(service, state, previous, ids)
+    sources = list(dict.fromkeys(row['source_id'] for row in coverage['decks']
+                                 if row['status'] not in ('completed', 'blocked')))
+    if not sources:
+        return {'course_id': cid, 'kind': 'slide_batch', 'status': 'completed', 'source_ids': [],
+                'stage': '没有可补齐的课件讲解', 'reused': True}
+    batch = next((job for job in previous if job['kind'] == 'slide_batch' and job['status'] in ACTIVE_STATUSES
+                  and set(job['source_ids']) == set(sources)), None)
+    if not batch:
+        if state['course'].get('mode') is None:
+            service.set_mode(cid, 'high')
+        settings = {'study_locale': study_locale} if study_locale else {}
+        batch = jobs.create(cid, sources, kind='slide_batch', settings=settings)
+    if ConsentManager(service).check(batch):
+        return plan_slide_batch(service, jobs, batch)
+    return batch
+
+
+def plan_slide_batch(service, jobs, batch, *, require_consent=True):
+    """Called under the intake lock. A batch is complete once assigned to children."""
+    cid, jid = batch['course_id'], batch['id']
+    from .consents import ConsentManager
+
+    current = jobs.read(cid, jid)
+    if current['status'] not in ACTIVE_STATUSES:
+        return current
+    if require_consent and not ConsentManager(service).check(current):
+        return current
+    # Assign before marking the local scheduling task complete. After a crash
+    # a repeated assignment reuses existing work.
+    previous = jobs.list(cid)
+    scopes = {item['id']: item['sha256'] for item in current['input_sources']}
+    sources = _selected_decks(service, cid, current['source_ids'])
+    for source in sources:
+        if source.get('sha256') == scopes.get(source['id']):
+            _queue_explanation(service, jobs, cid, source, previous, current['settings'].get('study_locale'), jid,
+                               retry_failed=True)
+    lease = jobs.claim(cid, jid, 'local-slide-planner')['lease_token']
+    jobs.update(cid, jid, lease, status='completed', stage='课件讲解已安排')
+    return jobs.read(cid, jid)
 
 
 def queue_slide_analysis(service, jobs, cid, source_ids=None, *, parent_build_id=None):
@@ -138,8 +251,15 @@ def deck_context(service, job, start=None, limit=8, offset=0):
     if offset < 0 or (offset and (start is None or limit != 1)):
         raise DataError('续读页内文字时请指定单页 --slide-start 和 --slide-limit 1')
     if start is None:
+        draft = _read_guidance_draft(service, job['course_id'], source)
+        from .slide_analysis import _lesson_content
+
+        lesson = _lesson_content(service, job['course_id'], source)
+        saved = _covered_pages(lesson if lesson['guidance_ready'] else draft)
         return {'course_name': state['course']['name'], 'slide_source_id': source['id'],
                 'filename': source['filename'], 'slide_numbers': [p['number'] for p in pages],
+                'accounted_pages': sorted(saved),
+                'remaining_pages': [p['number'] for p in pages if p['number'] not in saved],
                 'chapter_ranges': [{'title': title, 'start': first, 'end': last}
                                    for title, first, last in deck_sections(source)],
                 'note': '图示和公式可能未提取；仅依据真实页号讲解。'}
@@ -169,11 +289,29 @@ def _crosses_chapter(groups, sections):
     return any(group['start'] < first <= group['end'] for _, first, _ in sections for group in groups)
 
 
-def save_guided_deck(service, job, payload):
-    from .slide_analysis import _read_matching, deck_identity, guidance_path
+def guidance_draft_path(service, cid, sid):
+    return service.store.contained(cid, f'processing/{sid}/slide_guidance_draft.json')
+
+
+def _read_guidance_draft(service, cid, source):
+    from .slide_analysis import _read_matching
+
+    return _read_matching(guidance_draft_path(service, cid, source['id']), source) or {}
+
+
+def _covered_pages(record):
+    return {number for key in ('guided', 'skipped') for item in record.get(key, [])
+            for number in range(item['start'], item['end'] + 1)}
+
+
+def save_guided_deck(service, job, payload, *, partial=False, source_identity=None):
+    from .slide_analysis import _lesson_content, _read_matching, deck_identity, guidance_path
 
     cid = job['course_id']
     source = _source_for_job(service.store.read(cid), job)
+    identity = deck_identity(source)
+    if source_identity is not None and identity != source_identity:
+        raise DataError('课件的识别结果在讲解期间发生变化，请从当前版本继续。')
     pages = {p['number']: p.get('text') or '' for p in source.get('pages', [])}
     if not isinstance(payload, dict) or not pages:
         raise DataError('请提交与实际课件对应的讲解分组')
@@ -181,20 +319,28 @@ def save_guided_deck(service, job, payload):
     groups, skipped = payload.get('guided'), payload.get('skipped', [])
     if not isinstance(groups, list) or not isinstance(skipped, list) or len(groups) + len(skipped) > len(pages):
         raise DataError('讲解 guided 和略过页 skipped 需为实际课件的页段列表')
-    record = {'identity': deck_identity(source), 'guidance_version': GUIDANCE_VERSION,
+    if not groups and not skipped:
+        lesson = _lesson_content(service, cid, source)
+        if partial and lesson['guidance_ready']:
+            return {'source_id': source['id'], 'pages': len(pages), 'groups': len(lesson['guided']),
+                    'completed_pages': len(pages), 'guidance_ready': True,
+                    'skipped_pages': len(_covered_pages({'skipped': lesson['skipped']}))}
+        raise DataError('请至少提交一个主题讲解或说明可略过的页段')
+    record = {'identity': identity, 'guidance_version': GUIDANCE_VERSION,
               'guided': [], 'skipped': []}
-    covered = set()
+    existing = _read_guidance_draft(service, cid, source) if partial else {}
+    supplied = set()
     for key, rows in (('guided', groups), ('skipped', skipped)):
         for row in rows:
             if not _in_pages(row, pages):
                 raise DataError('页码范围超出实际课件')
             start, end = row['start'], row['end']
             numbers = range(start, end + 1)
-            if not covered.isdisjoint(numbers):
+            if not supplied.isdisjoint(numbers):
                 raise DataError('讲解或略过页的范围重叠')
             if _crosses_chapter([row], sections):
                 raise DataError('请按 chapter_ranges 拆分跨章节的页段')
-            covered.update(numbers)
+            supplied.update(numbers)
             clean = {'start': start, 'end': end}
             fields = (('title', 160), ('text', 20000)) if key == 'guided' else (('reason', 400),)
             for field, bound in fields:
@@ -205,15 +351,40 @@ def save_guided_deck(service, job, payload):
             if key == 'guided' and _copies_slides(clean['text'], _range_text(pages, start, end)):
                 raise DataError(f'第 {start}–{end} 页的讲解全文均为课件摘录；请用具体情境解释概念和判断过程')
             record[key].append(clean)
+    for key in ('guided', 'skipped'):
+        for row in existing.get(key, []):
+            numbers = set(range(row['start'], row['end'] + 1))
+            if numbers <= supplied:
+                continue
+            if not numbers.isdisjoint(supplied):
+                raise DataError('本批与已保存的主题页段重叠，请从剩余页继续，或一次完整替换该主题。')
+            record[key].append(row)
         record[key].sort(key=lambda row: row['start'])
-    missing = pages.keys() - covered
-    if missing:
+    missing = pages.keys() - _covered_pages(record)
+    if missing and not partial:
         raise DataError('这些原页缺少去向，请合入相应主题或写明略过原因：' + '、'.join(map(str, sorted(missing)[:12])))
-    path = guidance_path(service, cid, source['id'])
-    previous = _read_matching(path, source)
-    if previous and previous.get('guidance_version') != GUIDANCE_VERSION:
-        # Keep the previous authored edition recoverable after the first upgrade.
-        atomic_json(path.with_name('slide_guidance_legacy.json'), previous)
-    atomic_json(path, record)
-    return {'source_id': source['id'], 'pages': len(pages), 'groups': len(groups),
-            'skipped_pages': sum(row['end'] - row['start'] + 1 for row in skipped)}
+    draft = guidance_draft_path(service, cid, source['id'])
+    if missing:
+        atomic_json(draft, record)
+    else:
+        path = guidance_path(service, cid, source['id'])
+        previous = _read_matching(path, source)
+        if previous and previous.get('guidance_version') != GUIDANCE_VERSION:
+            # Keep the previous authored edition recoverable after the first upgrade.
+            atomic_json(path.with_name('slide_guidance_legacy.json'), previous)
+        atomic_json(path, record)
+        draft.unlink(missing_ok=True)
+    return {'source_id': source['id'], 'pages': len(pages), 'groups': len(record['guided']),
+            'completed_pages': len(pages) - len(missing), 'guidance_ready': not missing,
+            'skipped_pages': sum(row['end'] - row['start'] + 1 for row in record['skipped'])}
+
+
+def commit_slide_guidance(service, owned, payload, *, partial=False, source_identity=None):
+    """Save a checked page result and update the currently owned job."""
+    result = save_guided_deck(service, owned, payload, partial=partial, source_identity=source_identity)
+    ready = result['guidance_ready']
+    owned.update(status='completed' if ready else 'running', error=None, error_details=None,
+                 stage='PPT 详解已保存' if ready else '已保存部分讲解，正在继续',
+                 progress={'completed': result['completed_pages'], 'total': result['pages'],
+                           'phase': 'PPT 详解', 'unit': '页'})
+    return result

@@ -12,11 +12,41 @@ from good_student.build_workflow import reconcile_build
 from good_student.media_jobs import needs_recognition, run_media_job
 from good_student.runner import AutoRunner
 from good_student.service import StudentService
+from good_student.storage import atomic_json
 from good_student.workbench import create_job
 from good_student.workbench_cli import dispatch, parser
 
 
 class UnifiedBuildTest(unittest.TestCase):
+    def test_each_selected_deck_has_a_job_and_inherits_the_build_authorization(self):
+        with TemporaryDirectory() as temp:
+            service = StudentService(temp)
+            cid = service.store.create('测试', 'pass')['course']['id']
+            jobs = JobManager(service)
+            ids = ['src_first', 'src_second', 'src_blocked', 'src_excluded']
+            with service.store.transaction(cid) as state:
+                for sid in ids:
+                    pages = [] if sid == 'src_blocked' else [{'number': 1, 'text': '本章示例'}]
+                    state['sources'][sid] = {'id': sid, 'filename': sid + '.pptx', 'kind': 'material',
+                                             'status': 'complete' if pages else 'failed', 'sha256': sid,
+                                             'pages': pages}
+            # Simulate an older build that already marked its module schedule
+            # complete but never gave the workbench a child for either deck.
+            build = jobs.create(cid, ids[:3], kind='build')
+            plan = service.store.contained(cid, f"jobs/{build['id']}/modules.json")
+            atomic_json(plan, {'media_job_id': None, 'scheduled': True})
+            renewed = create_job(service, jobs, {'course_id': cid, 'source_ids': [ids[3]]})
+            self.assertEqual(renewed['id'], build['id'])
+            self.assertEqual(renewed['source_ids'], ids[:3])
+            children = [job for job in jobs.list(cid) if job['kind'] == 'slide_explain']
+            self.assertEqual({job['source_ids'][0] for job in children}, set(ids[:2]))
+            consents = ConsentManager(service)
+            self.assertTrue(all(not consents.check(job) for job in children))
+            consents.grant(cid, build['id'])
+            self.assertTrue(all(consents.check(job) for job in children))
+            self.assertIsNone(reconcile_build(service, jobs, build))
+            self.assertEqual(len([job for job in jobs.list(cid) if job['kind'] == 'slide_explain']), 2)
+
     def test_pass_mode_build_prepares_only_its_frozen_scope_from_one_submission(self):
         with TemporaryDirectory() as temp:
             root = Path(temp)
@@ -71,6 +101,21 @@ class UnifiedBuildTest(unittest.TestCase):
             service.set_mode(cid, 'high')
             self.assertTrue(create_job(service, jobs, payload)['reused'])
             self.assertEqual({j['id'] for j in jobs.list(cid)}, snapshot)
+
+    def test_cli_can_plan_slide_batch_locally_without_granting_codex_consent(self):
+        with TemporaryDirectory() as temp:
+            service = StudentService(temp)
+            cid = service.store.create('测试', 'pass')['course']['id']
+            sid = 'src_deck'
+            with service.store.transaction(cid) as state:
+                state['sources'][sid] = {'id': sid, 'filename': '课件.pptx', 'kind': 'material', 'status': 'complete',
+                                         'sha256': 'deck-fixture', 'pages': [{'number': 1, 'text': '本章示例'}]}
+            args = ['--data-dir', temp, 'job-create', '--course', cid, '--kind', 'slide_batch', '--source', sid]
+            result = dispatch(parser().parse_args(args))
+            self.assertEqual(result['status'], 'completed')
+            child, = [job for job in JobManager(service).list(cid) if job['kind'] == 'slide_explain']
+            self.assertFalse(ConsentManager(service).check(child))
+            self.assertEqual(child['source_ids'], [sid])
 
     def test_partial_text_is_reused_unless_a_page_or_time_range_failed(self):
         source = {'status': 'partial', 'segments': [{'text': '已保存'}],

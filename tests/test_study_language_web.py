@@ -289,11 +289,15 @@ class StudyLanguageWebTest(unittest.TestCase):
 
         index = p.locator("#chapter-index")
         index_button = p.locator('button[aria-controls="chapter-index"]')
+        self.assertEqual(p.locator(".chapter-directory-heading").locator(index_button).count(), 1)
+        self.assertEqual(index_button.get_attribute("aria-expanded"), "true")
         sidebar = p.locator("#workbench-sidebar")
         toggle = p.locator("#sidebar-toggle")
         width = p.locator(".chapter-content").bounding_box()["width"]
         index_button.press("Enter")
         self.assertFalse(index.is_visible())
+        self.assertTrue(index_button.is_visible())
+        self.assertEqual(index_button.get_attribute("aria-expanded"), "false")
         self.assertGreater(p.locator(".chapter-content").bounding_box()["width"], width + 100)
         toggle.press("Space")
         self.assertFalse(sidebar.is_visible())
@@ -373,6 +377,43 @@ class StudyLanguageWebTest(unittest.TestCase):
         p.locator("#missing-slides-dialog").get_by_role("button").first.click()
         p.locator("#chapter-index .active").get_by_text("教材", exact=True).wait_for()
         p.locator(".chapter-focus-summary").get_by_text("本章重点。", exact=True).wait_for()
+
+    def test_missing_slide_lessons_can_be_queued_without_rebuilding_chapters(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        course = {"id": "test-course", "name": "计算机系统", "mode": "pass"}
+        decks = [
+            {"source_id": "s1", "filename": "已整理.pptx", "status": "completed", "completed_pages": 8, "total_pages": 8},
+            {"source_id": "s2", "filename": "待补.ppt", "status": "failed", "completed_pages": 4, "total_pages": 12},
+            {"source_id": "s3", "filename": "处理中.pdf", "status": "running", "completed_pages": 6, "total_pages": 25},
+        ]
+        detail = {"course": course, "slide_coverage": {"total": 3, "completed": 1, "decks": decks}, "jobs": []}
+        submitted = []
+        mime = {".html": "text/html", ".js": "application/javascript", ".css": "text/css", ".ico": "image/x-icon"}
+
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if not path.startswith("/api/"):
+                asset = web / (path.lstrip("/") or "index.html")
+                return route.fulfill(path=str(asset), content_type=mime[asset.suffix])
+            data = {"/api/defaults": {}, "/api/courses": [course], "/api/course": detail}.get(path)
+            if path == "/api/jobs" and route.request.method == "POST":
+                submitted.append(route.request.post_data_json)
+                decks[1]["status"] = "queued"
+                data = {"id": "job_new", "kind": "slide_batch", "status": "queued", "source_ids": ["s2"]}
+                detail["jobs"].append(data)
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route("http://127.0.0.1:9179/**", respond)
+        p.goto("http://127.0.0.1:9179/?page=materials&course=test-course#token=test")
+        p.get_by_text("课件讲解已完成 1/3 份", exact=True).wait_for()
+        p.get_by_text("查看各份课件的进度", exact=True).click()
+        line = p.locator(".slide-coverage li").filter(has_text="待补.ppt")
+        line.get_by_text("处理未完成 · 4/12 页", exact=True).wait_for()
+        p.get_by_role("button", name="补齐课件讲解", exact=True).click()
+        p.get_by_role("button", name="补齐课件讲解", exact=True).wait_for(state="hidden")
+        self.assertEqual(submitted, [{"course_id": "test-course", "kind": "slide_batch", "source_ids": ["s2"], "study_locale": "zh-CN"}])
+        line.get_by_text("等待处理 · 4/12 页", exact=True).wait_for()
 
     def test_material_chapter_keeps_notes_practice_and_slide_sources_separate(self):
         web = Path(__file__).resolve().parents[1] / "web"
@@ -505,13 +546,29 @@ class StudyLanguageWebTest(unittest.TestCase):
         self.assertNotIn("步骤 · 的分布式ID", p.locator(".slide-deck").inner_text())
         lesson.locator("summary").first.click()
         lesson.get_by_role("img", name="ZooKeeper.pdf · 第 9 页").wait_for()
+        self.assertTrue(lesson.get_by_role("button", name="上一页").is_disabled())
+        lesson.get_by_role("button", name="下一页").click()
+        lesson.get_by_role("img", name="ZooKeeper.pdf · 第 10 页").wait_for()
+        self.assertTrue(lesson.get_by_role("button", name="下一页").is_disabled())
+        lesson.get_by_role("button", name="上一页").click()
+        lesson.get_by_role("img", name="ZooKeeper.pdf · 第 9 页").wait_for()
         lesson.get_by_role("combobox").select_option("10")
         lesson.get_by_role("img", name="ZooKeeper.pdf · 第 10 页").wait_for()
         lesson.get_by_text("查看原页提取文字").click()
         lesson.get_by_text("第10页原文", exact=True).wait_for()
-        p.get_by_text("其他原页（1 页）").click()
-        p.get_by_text("目录", exact=True).wait_for()
+        originals = p.locator(".slide-details").filter(has_text="查看课件原页（3 页）")
+        originals.get_by_text("查看课件原页（3 页）", exact=True).click()
+        originals.get_by_text("目录", exact=True).wait_for()
         self.assertEqual(images, ["9", "10", "8"])
+        originals.get_by_role("button", name="上下模式").click()
+        self.assertEqual(originals.locator(".slide-reader-stack .slide-original").count(), 3)
+        self.assertFalse(originals.get_by_role("button", name="下一页", include_hidden=True).is_visible())
+        originals.get_by_role("combobox").select_option("10")
+        originals.get_by_role("img", name="ZooKeeper.pdf · 第 10 页").wait_for()
+        self.assertGreater(originals.locator(".slide-reader-stack").evaluate("node => node.scrollTop"), 0)
+        originals.get_by_role("button", name="单页模式").click()
+        self.assertEqual(originals.locator(".slide-original").count(), 1)
+        originals.get_by_role("img", name="ZooKeeper.pdf · 第 10 页").wait_for()
 
         # A deck from an old cache has originals and possibly a stale "points" list.
         lessons[:] = [{**deck, "guided": [], "guidance_ready": False}]
@@ -533,6 +590,18 @@ class StudyLanguageWebTest(unittest.TestCase):
         p.get_by_role("combobox", name="Select a page").select_option("10")
         p.get_by_text("Read text extracted from this page").click()
         p.get_by_text("第10页原文", exact=True).wait_for()
+
+        long_deck = {**deck, "guided": [], "pages": [{"number": n} for n in range(1, 41)]}
+        lessons[:] = [long_deck]
+        p.locator("#refresh-button").click()
+        originals = p.locator(".slide-details").filter(has_text="View original slides (40 pages)")
+        originals.get_by_text("View original slides (40 pages)", exact=True).click()
+        originals.get_by_role("button", name="Continuous mode").click()
+        self.assertEqual(originals.get_by_role("region", name="Original pages").locator("figure").count(), 40)
+        self.assertNotIn("40", images)
+        originals.get_by_role("combobox", name="Select a page").select_option("40")
+        originals.get_by_role("img", name="ZooKeeper.pdf · Page 40").wait_for()
+        self.assertNotIn("20", images)
 
     def test_source_passages_and_lazy_page_and_region_previews(self):
         web = Path(__file__).resolve().parents[1] / "web"
@@ -603,6 +672,10 @@ class StudyLanguageWebTest(unittest.TestCase):
             ("/api/source-page-image", {"course_id": "test-course", "source_id": "scan", "page": "2", "paragraph": "3"}, "test"),
             ("/api/source-page-image", {"course_id": "test-course", "source_id": "scan", "page": "2"}, "test"),
         ])
+        card.get_by_role("button", name="Previous page", exact=True).click()
+        card.get_by_role("img", name="权限.ppt · Page 7", exact=True).wait_for()
+        card.get_by_role("button", name="Continuous mode", exact=True).click()
+        self.assertEqual(card.locator(".slide-reader-stack figure").count(), 4)
         for entry in (deck, scan):
             self.assertNotIn(entry["filename"], translations)
             self.assertNotIn(entry["evidence"][0]["excerpt"], translations)

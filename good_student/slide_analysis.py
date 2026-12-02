@@ -71,12 +71,14 @@ def has_cached_deck(service, cid, source):
 
 
 def _lesson_content(service, cid, source):
-    from .slide_guidance import readable_lessons
+    from .slide_guidance import _read_guidance_draft, readable_lessons
 
     saved = _read_matching(guidance_path(service, cid, source['id']), source)
-    if not saved:
-        return {'guided': [], 'skipped': [], 'guidance_ready': False}
-    return readable_lessons(source, saved)
+    lessons = readable_lessons(source, saved or {})
+    if lessons['guidance_ready']:
+        return lessons
+    draft = _read_guidance_draft(service, cid, source)
+    return readable_lessons(source, draft) if draft else lessons
 
 
 def read_guided_deck(service, cid, sid):

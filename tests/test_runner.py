@@ -257,12 +257,104 @@ class AutoRunnerTest(unittest.TestCase):
             self.assertIn(requirement, prompt)
 
     def test_selected_study_language_applies_to_generation_and_existing_answer_rules(self):
-        for kind in ('build', 'paper', 'slide_explain', 'question', 'review'):
+        for kind in ('build', 'paper', 'question', 'review'):
             job = self.job(kind=kind)
             job['settings'] = {'study_locale': 'en'}
             prompt = self.runner._prompt(job, 'placeholder-lease')
             self.assertIn('English', prompt)
             self.assertIn('原答案', prompt)
+
+    def slide_job(self):
+        from good_student.consents import ConsentManager
+
+        listed = subprocess.CompletedProcess([], 0, stdout='apps stable true\nview_image stable true\n')
+        with patch('good_student.runner.subprocess.run', return_value=listed):
+            self.runner._slide_tool_options()
+        path = self.root / '专题课件.pptx'
+        path.write_bytes(b'local presentation fixture')
+        sid = self.service.import_material(self.cid, path, 'material', auto_process=False)['source']['id']
+        with self.service.store.transaction(self.cid) as state:
+            source = state['sources'][sid]
+            source.update(status='complete', location_type='slide',
+                          pages=[{'number': n, 'text': f'第 {n} 页的课件原文线索'} for n in range(3, 7)])
+        job = self.runner.jobs.create(self.cid, [sid], kind='slide_explain', settings={'study_locale': 'en'})
+        ConsentManager(self.service).grant(self.cid, job['id'])
+        return job
+
+    def model_response(self, calls, *, fail_on=None):
+        def start(command, **kwargs):
+            result_file = Path(command[command.index('--output-last-message') + 1])
+            self.assertEqual(command[command.index('--sandbox') + 1], 'read-only')
+            self.assertEqual(command[command.index('--disable') + 1], 'shell_tool')
+            self.assertIn('web_search="disabled"', command)
+            self.assertTrue(Path(command[command.index('--output-schema') + 1]).is_file())
+            self.assertFalse(result_file.parent.is_relative_to(self.service.store.root))
+
+            def reply(prompt):
+                pages = json.loads(prompt.splitlines()[-1])
+                calls.append((prompt, pages))
+                raw = self.runner.jobs._load(self.cid, self._slide_case['id'])
+                self.assertNotIn(raw['lease_token'], prompt)
+                self.assertNotIn(str(self.service.store.root), prompt)
+                if len(calls) == fail_on:
+                    return
+                atomic_json(result_file, {
+                    'guided': [{'start': pages[0][0], 'end': pages[-1][0],
+                                'title': 'A worked case',
+                                'text': 'Use a concrete problem to explain the causal steps and the common trap.'}],
+                    'skipped': [],
+                })
+                event = {'type': 'turn.completed', 'usage': {'input_tokens': 1200, 'output_tokens': 350,
+                                                           'cached_input_tokens': 50}}
+                kwargs['stdout'].write((json.dumps(event) + '\n').encode('utf-8'))
+            return _Child(reply, code=1 if len(calls) + 1 == fail_on else 0)
+        return start
+
+    def test_automatic_slide_explanation_uses_a_structured_response_and_real_numbers(self):
+        from good_student.slide_analysis import read_guided_deck
+
+        job = self._slide_case = self.slide_job()
+        calls = []
+        with patch('good_student.runner.subprocess.Popen', side_effect=self.model_response(calls)):
+            self.runner.run_job(job)
+        self.assertEqual(len(calls), 1)
+        prompt, pages = calls[0]
+        self.assertIn('English', prompt)
+        self.assertEqual([page[0] for page in pages], [3, 4, 5, 6])
+        saved = self.runner.jobs.read(self.cid, job['id'])
+        self.assertEqual((saved['status'], saved['progress']['completed']), ('completed', 4))
+        result, = read_guided_deck(self.service, self.cid, job['source_ids'][0])
+        self.assertEqual((result['start'], result['end']), (3, 6))
+        log = self.service.store.contained(self.cid, f"jobs/{job['id']}/runner.log")
+        self.assertEqual(json.loads(log.read_text('utf-8'))['usage']['input_tokens'], 1200)
+
+    def test_automatic_slide_explanation_reuses_saved_batches_after_failure(self):
+        from good_student.slide_analysis import read_guided_deck
+
+        job = self._slide_case = self.slide_job()
+        calls = []
+        with patch('good_student.slide_generation._MAX_PAGES', 2):
+            with patch('good_student.runner.subprocess.Popen', side_effect=self.model_response(calls, fail_on=2)):
+                self.runner.run_job(job)
+            saved = self.runner.jobs.read(self.cid, job['id'])
+            self.assertEqual((saved['status'], saved['progress']['completed']), ('failed', 2))
+            self.time += 1
+            resumed = self.runner.jobs.resume(self.cid, job['id'])
+            with patch('good_student.runner.subprocess.Popen', side_effect=self.model_response(calls)):
+                self.runner.run_job(resumed)
+        self.assertEqual([[page[0] for page in call[1]] for call in calls], [[3, 4], [5, 6], [5, 6]])
+        results = read_guided_deck(self.service, self.cid, job['source_ids'][0])
+        self.assertEqual([(r['start'], r['end']) for r in results], [(3, 4), (5, 6)])
+        self.assertEqual(self.runner.jobs.read(self.cid, job['id'])['status'], 'completed')
+
+    def test_slide_tool_probe_only_disables_optional_flags_the_host_knows(self):
+        listed = subprocess.CompletedProcess([], 0, stdout='apps stable true\nview_image stable true\n')
+        with patch('good_student.runner.subprocess.run', return_value=listed) as run:
+            flags = self.runner._slide_tool_options()
+            self.assertEqual(flags, self.runner._slide_tool_options())
+        run.assert_called_once()
+        self.assertEqual(flags, ['-c', 'web_search="disabled"', '--disable', 'shell_tool',
+                                 '--disable', 'apps', '--disable', 'view_image'])
 
 
 if __name__ == "__main__":

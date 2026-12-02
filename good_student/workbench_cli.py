@@ -10,7 +10,7 @@ import threading
 import time
 
 from .service import StudentService
-from .storage import DataError, atomic_json, now
+from .storage import DataError, atomic_json, file_lock, now
 
 
 def parser():
@@ -35,7 +35,7 @@ def parser():
     create.add_argument('--file', action='append', default=[])
     create.add_argument('--source', action='append')
     create.add_argument('--request', default='')
-    create.add_argument('--kind', default='build', choices=('build', 'paper', 'media', 'slides', 'slide_explain', 'question', 'review', 'challenge'))
+    create.add_argument('--kind', default='build', choices=('build', 'paper', 'media', 'slides', 'slide_explain', 'slide_batch', 'question', 'review', 'challenge'))
     create.add_argument('--settings', type=Path)
     for name in ('claim', 'resume', 'heartbeat', 'release', 'context', 'chapter-context', 'prepare-source', 'checkpoint',
                  'package-create', 'chapter-save', 'overview-save', 'exam-save', 'paper-save', 'slide-save', 'publish', 'respond', 'challenge-resolve'):
@@ -70,7 +70,7 @@ def parser():
             cmd.add_argument('--chapter', help='正在整理的已计划章节编号')
         if name == 'release':
             cmd.add_argument('--error')
-        if name == 'publish':
+        if name in ('publish', 'slide-save'):
             cmd.add_argument('--partial', action='store_true')
     return p
 
@@ -166,14 +166,22 @@ def dispatch(args):
             courses = [args.course] if args.course else [c['id'] for c in service.store.list_courses() if not c.get('error')]
             result = [j for cid in courses for j in jobs.list(cid)]
             pending = [j for j in result if j['status'] in ('queued', 'waiting_agent')
-                       and j['kind'] not in ('media', 'slides')]
+                       and j['kind'] not in ('media', 'slides', 'slide_batch')]
             if pending or time.monotonic() >= end:
                 return {'pending': pending, 'jobs': result}
             time.sleep(min(1, max(0, end - time.monotonic())))
     if args.command == 'job-create':
-        return create_job(service, jobs, {'course_id': args.course, 'files': args.file,
-                          'source_ids': args.source, 'request': args.request, 'kind': args.kind,
-                          'settings': _json(args.settings) if args.settings else {}})
+        job = create_job(service, jobs, {'course_id': args.course, 'files': args.file,
+                         'source_ids': args.source, 'request': args.request, 'kind': args.kind,
+                         'settings': _json(args.settings) if args.settings else {}})
+        if job['kind'] == 'slide_batch' and job['status'] == 'queued':
+            # The current Agent may claim the individual jobs without a browser.
+            # This schedules only local job files. AutoRunner still checks consent.
+            from .slide_guidance import plan_slide_batch
+            cid = job['course_id']
+            with file_lock(service.store.contained(cid, 'jobs/.intake.lock'), timeout=15):
+                return plan_slide_batch(service, jobs, job, require_consent=False)
+        return job
     cid, jid = args.course, args.job
     if args.command == 'claim':
         job = jobs.read(cid, jid)
@@ -284,12 +292,8 @@ def dispatch(args):
         owned['error'] = None
         owned['error_details'] = None
         if args.command == 'slide-save':
-            from .slide_guidance import save_guided_deck
-            result = save_guided_deck(service, owned, _json(args.file))
-            owned.update(status='completed', stage='PPT 详解已保存', progress={
-                'completed': result['pages'], 'total': result['pages'], 'phase': 'PPT 详解', 'unit': '页',
-            })
-            return result
+            from .slide_guidance import commit_slide_guidance
+            return commit_slide_guidance(service, owned, _json(args.file), partial=args.partial)
         if args.command == 'paper-save':
             from .paper_workflow import read_draft, save_paper
             result = save_paper(service, owned, read_draft(service, owned), _json(args.file))

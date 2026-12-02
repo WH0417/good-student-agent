@@ -84,7 +84,7 @@ def _create_job(service, jobs, payload):
     cid = str(payload.get('course_id', ''))
     service.store.read(cid)
     kind = str(payload.get('kind', 'build'))
-    if kind not in ('build', 'paper', 'media', 'slides', 'slide_explain', 'question', 'review', 'challenge'):
+    if kind not in ('build', 'paper', 'media', 'slides', 'slide_explain', 'slide_batch', 'question', 'review', 'challenge'):
         raise DataError('任务类型无效')
     settings = payload.get('settings') or {}
     if not isinstance(settings, dict):
@@ -95,6 +95,11 @@ def _create_job(service, jobs, payload):
     if kind == 'paper':
         from .paper_workflow import queue_paper
         return queue_paper(service, jobs, cid, payload, settings)
+    if kind == 'slide_batch':
+        from .slide_guidance import queue_slide_batch
+        if payload.get('files'):
+            raise DataError('请先将课件归档到本课程')
+        return queue_slide_batch(service, jobs, cid, payload.get('source_ids'), locale)
     if kind in ('slides', 'slide_explain'):
         from .slide_guidance import queue_slide_analysis, queue_slide_explanation
         if payload.get('files'):
@@ -388,6 +393,8 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         response['original_questions'] = originals
         course_jobs = jobs.list(course_id)
         response['jobs'] = [annotated_job(j) for j in course_jobs]
+        from .slide_guidance import slide_coverage
+        response['slide_coverage'] = slide_coverage(service, state, course_jobs)
         from .handwriting import list_handwritten_candidates
         response['focus_candidates'] = list_handwritten_candidates(state)
         response['paper'] = read_paper(service, jobs, course_id, snapshot=course_jobs)
@@ -509,7 +516,11 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         if payload.get('allow') is True:
             granted = consents.grant(payload['course_id'], payload['job_id'])
             job = jobs.read(payload['course_id'], payload['job_id'])
-            if job['status'] in ('partial', 'failed') and not _review_only_build(packages, job):
+            if job['kind'] == 'slide_batch':
+                from .slide_guidance import plan_slide_batch
+                with file_lock(service.store.contained(job['course_id'], 'jobs/.intake.lock'), timeout=15):
+                    plan_slide_batch(service, jobs, job)
+            elif job['status'] in ('partial', 'failed') and not _review_only_build(packages, job):
                 jobs.resume(payload['course_id'], payload['job_id'])
             return ok(granted)
         if payload.get('allow') is False:

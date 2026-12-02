@@ -30,8 +30,17 @@ def plan_build(service, jobs, build):
     cid, jid = build['course_id'], build['id']
     path = service.store.contained(cid, f'jobs/{jid}/modules.json')
     plan = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    from .slide_guidance import queue_build_slides
+
+    if plan.get('scheduled'):
+        # Older active builds may have a saved plan from before full deck
+        # scheduling. Only reconcile the slide jobs; preserve other modules.
+        if not plan.get('slides_reconciled'):
+            queue_build_slides(service, jobs, build)
+            atomic_json(path, {**plan, 'slides_reconciled': True})
+        return None
     # Cancelling chapter writing does not cancel independent requested modules.
-    if plan.get('scheduled') or (not plan and build['status'] not in ('queued', 'waiting_agent', 'running')):
+    if not plan and build['status'] not in ('queued', 'waiting_agent', 'running'):
         return None
     if 'media_job_id' not in plan:
         state = service.store.read(cid)
@@ -53,11 +62,9 @@ def plan_build(service, jobs, build):
             return media
 
     from .paper_workflow import queue_build_paper
-    from .slide_guidance import queue_build_slides
-
     queue_build_slides(service, jobs, build)
     queue_build_paper(service, jobs, build)
-    atomic_json(path, {**plan, 'scheduled': True})
+    atomic_json(path, {**plan, 'scheduled': True, 'slides_reconciled': True})
     return None
 
 

@@ -17,6 +17,40 @@ from good_student.workbench import create_app
 
 
 class WorkbenchTest(unittest.TestCase):
+    def test_explanation_batch_backfills_legacy_course_without_reopening_chapters(self):
+        service, jobs = self.app.state.service, self.app.state.jobs
+        with service.store.transaction(self.cid) as state:
+            for name in ('old', 'new', 'broken', 'outside'):
+                sid = f'src_{name}'
+                pages = [{'number': 1, 'text': '一个办法'}] if name != 'broken' else []
+                state['sources'][sid] = {'id': sid, 'sha256': f'hash-{name}', 'filename': f'{name}.pptx',
+                                         'kind': 'material', 'status': 'complete' if pages else 'failed',
+                                         'location_type': 'slide', 'pages': pages}
+        legacy = jobs.create(self.cid, ['src_old'], kind='build')
+        packages = self.app.state.packages
+        manifest = packages.create(self.cid, legacy, [
+            {'id': 'material_src_old', 'title': 'old', 'source_ids': ['src_old']}])
+        owned = jobs.claim(self.cid, legacy['id'], 'old-version')
+        jobs.update(self.cid, legacy['id'], owned['lease_token'], status='completed', package_id=manifest['id'])
+        retry = jobs.create(self.cid, ['src_old'], kind='slide_explain')
+        owned = jobs.claim(self.cid, retry['id'], 'old-version')
+        jobs.update(self.cid, retry['id'], owned['lease_token'], status='failed', error='测试中断')
+        batch = self.post('/api/jobs', {'course_id': self.cid, 'kind': 'slide_batch',
+                          'source_ids': ['src_old', 'src_new', 'src_broken']})
+        self.assertTrue(batch['authorization_required'])
+        self.assertEqual(batch['authorization']['source_names'], ['old.pptx', 'new.pptx'])
+        self.assertEqual(jobs.read(self.cid, retry['id'])['status'], 'failed')
+        self.post('/api/consent', {'course_id': self.cid, 'job_id': batch['id'], 'allow': True})
+        children = {j['source_ids'][0]: j for j in jobs.list(self.cid) if j['kind'] == 'slide_explain'}
+        self.assertEqual(set(children), {'src_old', 'src_new'})
+        self.assertEqual(children['src_old']['id'], retry['id'])
+        self.assertEqual(jobs.read(self.cid, legacy['id'])['status'], 'completed')
+        coverage = self.get('/api/course', course_id=self.cid)['slide_coverage']
+        self.assertEqual((coverage['total'], coverage['completed']), (4, 0))
+        self.assertEqual({d['source_id']: d['status'] for d in coverage['decks']},
+                         {'src_old': 'waiting_agent', 'src_new': 'queued', 'src_broken': 'blocked',
+                          'src_outside': 'pending'})
+
     def test_study_translation_is_course_scoped_and_reports_partial_cached_results(self):
         from good_student.study_translation import save_reviewed_translations, TranslationUnavailable
         course = self.app.state.service.store.course_dir(self.cid)

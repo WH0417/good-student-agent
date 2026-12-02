@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "good-student-agent"
-version = "0.10.2"
+version = "0.10.4"
 description = "Local course memory with traceable exam priorities and two revision modes"
 requires-python = ">=3.10"
 dependencies = []

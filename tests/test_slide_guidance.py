@@ -69,3 +69,29 @@ class SlideGuidanceTest(unittest.TestCase):
         self.assertTrue(page['truncated'])
         tail = deck_context(self.svc, self.job, 1, 1, page['next_offset'])['pages'][0]
         self.assertEqual((tail['number'], tail['text'], tail['truncated']), (2, '读数由设备推送', False))
+
+    def test_partial_save_survives_failed_execution_and_only_requires_remaining_pages(self):
+        from pathlib import Path
+        from good_student.workbench_cli import dispatch, parser
+
+        path = Path(self.svc.store.root) / 'batch.json'
+        args = ['--data-dir', str(self.svc.store.root), 'slide-save', '--course', self.cid,
+                '--job', self.job['id'], '--file', str(path), '--partial']
+        def save_batch(lease, guided, skipped=()):
+            atomic_json(path, {'guided': guided, 'skipped': list(skipped)})
+            return dispatch(parser().parse_args([*args, '--lease', lease]))
+
+        lease = self.jobs.claim(self.cid, self.job['id'], 'worker-1')['lease_token']
+        first = save_batch(lease, [self.lesson])
+        self.assertEqual(first['completed_pages'], 2)
+        self.assertFalse(first['guidance_ready'])
+        self.assertEqual(self.jobs.read(self.cid, self.job['id'])['status'], 'running')
+        self.jobs.update(self.cid, self.job['id'], lease, status='failed', error='测试执行中断')
+        self.assertEqual(_lesson_content(self.svc, self.cid, self.source)['guided'], [self.lesson])
+        self.assertEqual(deck_context(self.svc, self.job)['remaining_pages'], [1])
+        self.jobs.resume(self.cid, self.job['id'])
+        retry = self.jobs.claim(self.cid, self.job['id'], 'worker-2')['lease_token']
+        final = save_batch(retry, [], [self.skip])
+        self.assertTrue(final['guidance_ready'])
+        self.assertEqual(self.jobs.read(self.cid, self.job['id'])['status'], 'completed')
+        self.assertEqual(deck_context(self.svc, self.job)['remaining_pages'], [])

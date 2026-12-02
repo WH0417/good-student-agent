@@ -259,7 +259,7 @@
   };
   const runningJob = job => ['running', 'processing'].includes(jobStatus(job));
   const cancellableJob = job => ['awaiting_authorization', 'waiting_agent', 'queued', 'pending', 'running', 'processing'].includes(jobStatus(job));
-  const jobKindLabel = job => ({ build: t('章节整理'), media: t('资料识别'), paper: t('独立出卷'), slides: t('课件原页索引'), slide_explain: t('课件主题讲解'), question: t('知识答疑'), review: t('作答评阅'), challenge: t('答案重审') }[job.kind] || t('课程任务'));
+  const jobKindLabel = job => ({ build: t('章节整理'), media: t('资料识别'), paper: t('独立出卷'), slides: t('课件原页索引'), slide_explain: t('课件主题讲解'), slide_batch: t('安排课件讲解'), question: t('知识答疑'), review: t('作答评阅'), challenge: t('答案重审') }[job.kind] || t('课程任务'));
   const progressFor = id => state.detail?.workbench?.reading?.[id] || state.detail?.progress?.[id] || {};
   const hasRead = id => ['read', 'self_assessed', 'practice_passed', 'explained'].includes(progressFor(id).status);
   function directoryProgress(chapter) {
@@ -301,6 +301,7 @@
     state.openAnswers = new Set(); state.answerLoads = new Map(); state.openReferenceGroups.clear();
     state.goalDraft = null; state.chapterModeChange = null; state.chapterInsights = null; state.chapterInsightsRequest = null; state.slideDetails.clear(); state.slidePages.clear();
     $('#main').replaceChildren(el('div', { class: 'loading-screen' }, el('div', { class: 'spinner' }), el('p', { text: t('正在打开课程…') })));
+    clearDetachedPagePreviews();
     await refreshCourse({ launchChapter });
   }
   const editingText = () => ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement?.tagName) || window.workbenchDictation?.isActive();
@@ -380,6 +381,7 @@
     if (!state.courseId || !state.detail) { main.replaceChildren(welcome()); return; }
     const content = state.searchResults !== null ? searchPage() : ({ materials: materialsPage, overview: overviewPage, map: mapPage, focus: focusPage, chapters: chaptersPage, practice: practicePage, records: recordsPage }[state.page] || overviewPage)();
     main.replaceChildren(content);
+    clearDetachedPagePreviews();
     updateJobBanner(content);
     if (state.page === 'chapters' && state.searchResults === null) {
       if (!state.chapterModeChange && state.chapterInsights?.key === chapterInsightsKey()) showMissingSlidesNotice(state.chapterInsights.data?.slides);
@@ -482,6 +484,39 @@
       await refreshCourse();
     }), 'secondary small');
   }
+  async function submitMissingSlideLessons(sourceIds) {
+    const courseId = state.courseId;
+    const job = await api('/api/jobs', { course_id: courseId, kind: 'slide_batch', source_ids: sourceIds });
+    if (state.courseId !== courseId) return;
+    await refreshCourse();
+    if (state.courseId !== courseId) return;
+    toast(job.authorization_required ? t('任务已保存，等待你授权 Codex 处理选中资料。') : t('课件补齐任务已提交。'));
+    maybeOpenConsent(job);
+  }
+  function slideCoverage() {
+    const coverage = state.detail?.slide_coverage;
+    const decks = list(coverage?.decks);
+    if (!coverage?.total || !decks.length) return null;
+    const remaining = decks.filter(deck => ['pending', 'partial', 'failed', 'cancelled', 'awaiting_authorization'].includes(deck.status))
+      .map(deck => deck.source_id);
+    const key = 'slide-coverage:' + state.courseId;
+    const heading = el('div', { class: 'inline-row space-between' },
+      el('strong', { text: msg`课件讲解已完成 ${coverage.completed}/${coverage.total} 份` }),
+      remaining.length > 0 && button(t('补齐课件讲解'), event => busy(event.currentTarget, () => submitMissingSlideLessons(remaining)), 'secondary small'));
+    const details = el('details', { class: 'job-steps', open: state.openReferenceGroups.has(key), ontoggle: ({ currentTarget }) => {
+      if (!currentTarget.isConnected) return;
+      if (currentTarget.open) state.openReferenceGroups.add(key);
+      else state.openReferenceGroups.delete(key);
+    } }, el('summary', { text: t('查看各份课件的进度') }),
+    el('ul', { class: 'job-step-list' }, ...decks.map(deck => {
+      const label = { pending: t('待讲解'), blocked: t('资料待处理') }[deck.status] || t(jobLabels[deck.status]) || t('待讲解');
+      const count = deck.total_pages > 0 && msg`${deck.completed_pages}/${deck.total_pages} 页`;
+      return el('li', {}, el('span', { text: deck.filename, class: 'break-anywhere', translate: 'no' }),
+        badge([label, count].filter(Boolean).join(' · '), deck.status === 'completed' ? 'teal' : 'outlined'),
+        deck.message && el('p', { text: systemText(deck.message) }));
+    })));
+    return el('div', { class: 'slide-coverage section-spacer' }, heading, details);
+  }
   function backgroundJobsCard() {
     const allJobs = jobs();
     const running = allJobs.filter(runningJob);
@@ -489,7 +524,7 @@
     const finished = allJobs.filter(job => !cancellableJob(job));
     const sorted = [...running, ...waiting, ...finished.slice(0, 8)];
     const total = [running.length && msg`${running.length} 项运行中`, waiting.length && msg`${waiting.length} 项等待`].filter(Boolean).join(' · ');
-    const card = el('section', { id: 'background-jobs', class: 'card background-jobs' }, section(t('后台任务'), total || t('当前没有运行或等待的任务')));
+    const card = el('section', { id: 'background-jobs', class: 'card background-jobs' }, section(t('后台任务'), total || t('当前没有运行或等待的任务')), slideCoverage());
     if (!allJobs.length) { card.append(el('p', { class: 'small-text muted', text: t('暂无后台任务。') })); return card; }
     card.append(el('div', { class: 'job-list' }, ...sorted.map(job => {
       const status = jobStatus(job);
@@ -549,19 +584,38 @@
       .find(page => Number.isSafeInteger(page) && ranges.some(([a,b]) => page >= a && page <= b));
     const firstPage = citedPage || ranges[0][0];
     const label = crop ? ui('查看原图局部', 'Show original detail') : ui('查看整页', 'Show full page');
-    const body = el('div', { class: 'review-preview-body' });
-    let image;
-    function show(page) {
+    function original(page) {
       const location = reviewPageLabel([[page, page]]);
       const caption = `${detail.filename} · ${location}${crop ? ' · ' + locatorLabel({paragraph: crop.paragraph}) : ''}`;
       const path = url(deck ? '/api/slide-image' : '/api/source-page-image',
         { course_id: courseId, source_id: detail.source_id, page, ...(crop ? { paragraph: crop.paragraph } : {}) });
-      image = pageImage(path, caption);
-      body.replaceChildren(el('figure', {}, el('figcaption', { text: caption, translate: 'no' }), image.node));
-      image.load();
+      const image = pageImage(path, caption);
+      return { node: el('figure', {}, el('figcaption', { text: caption, translate: 'no' }), image.node), load: image.load };
+    }
+    const slides = deck || list(currentBundle()?.manifest?.chapters).some(chapter => list(chapter.material_bindings).some(
+      binding => binding.source_id === detail.source_id && binding.format === 'pdf'));
+    if (!crop && slides) {
+      // Review notes may cite the same page for different passages. Keep their disclosures separate.
+      const key = JSON.stringify(['review', courseId, detail.source_id, ranges, detail.message, firstPage]);
+      const source = sources().find(item => item.id === detail.source_id);
+      const pageCount = source?.status === 'complete' ? source.page_count : 0;
+      const bounded = pageCount > 0 ? ranges.map(([a, b]) => [a, Math.min(b, pageCount)]).filter(([a, b]) => a <= b) : ranges;
+      // Keep the numeric preview usable if an old note cites an implausibly large range.
+      const total = bounded.reduce((sum, [a, b]) => sum + b - a + 1, 0);
+      if (total > 0 && total <= 5000) {
+        const pages = [...new Set(bounded.flatMap(([a, b]) => Array.from({ length: b - a + 1 }, (_, i) => a + i)))]
+          .sort((a, b) => a - b);
+        return originalPageReader(pages, key, label, original, { firstPage, review: true });
+      }
+    }
+    const body = el('div', { class: 'review-preview-body' });
+    function show(page) {
+      const preview = original(page);
+      body.replaceChildren(preview.node);
+      preview.load();
     }
     const details = el('details', { class: 'review-preview', ontoggle: e => {
-      if (e.currentTarget.open && !image) show(firstPage);
+      if (e.currentTarget.open && !body.childElementCount) show(firstPage);
     } }, el('summary', { text: label }));
     if (ranges.length > 1 || ranges[0][0] !== ranges[0][1]) {
       const input = el('input', { type: 'number', step: 1, min: Math.min(...ranges.map(r => r[0])),
@@ -1098,7 +1152,7 @@
 
   function chapterMenu() {
     const active = activeChapter();
-    const menu = el('aside', { id: 'chapter-index', class: 'card chapter-menu', hidden: folds.chapters, 'aria-label': t('章节列表') });
+    const menu = el('nav', { id: 'chapter-index', class: 'chapter-menu', hidden: folds.chapters, 'aria-label': t('章节列表') });
     const entries = chapters();
     const tabs = entries.map((chapter, n) => {
       const status = sourceStatus(chapter) || (chapter.status === 'pending' ? t('正在整理') : t('未开始'));
@@ -1120,16 +1174,20 @@
         menu.append(group);
       }
     } else menu.append(...tabs);
-    return menu;
+    return el('aside', { class: 'card chapter-directory' },
+      el('div', { class: 'chapter-directory-heading' }, el('strong', { text: ui('章节目录', 'Chapter list') }), chapterIndexToggle(menu)),
+      menu);
   }
-  function chapterIndexToggle() {
+  function chapterIndexToggle(menu) {
     const label = () => folds.chapters ? ui('展开章节目录', 'Show chapter list') : ui('收起章节目录', 'Hide chapter list');
-    return el('button', { class: 'button secondary small', type: 'button', text: label(),
-      'aria-controls': 'chapter-index', 'aria-expanded': String(!folds.chapters), onclick: event => {
+    const text = () => folds.chapters ? ui('展开', 'Show') : ui('收起', 'Hide');
+    return el('button', { class: 'button secondary small', type: 'button', text: text(),
+      'aria-label': label(), 'aria-controls': menu.id, 'aria-expanded': String(!folds.chapters), onclick: event => {
         toggleFold('chapters');
-        $('#chapter-index').hidden = folds.chapters;
+        menu.hidden = folds.chapters;
+        event.currentTarget.setAttribute('aria-label', label());
         event.currentTarget.setAttribute('aria-expanded', String(!folds.chapters));
-        event.currentTarget.textContent = label();
+        event.currentTarget.textContent = text();
       } });
   }
   const chapterMode = () => state.chapterModeChange?.mode || currentCourse().mode || 'pass';
@@ -1236,6 +1294,27 @@
       reviewNotes(chapter?.summary_review_notes, chapter?.summary_review_details), list(references).length > 0 && refs(references, `chapter:${chapter?.id || 'all'}:summary`), chapterReadingActions(chapter, !!summary));
   }
   const slideImageCache = new Map();
+  const pendingPagePreviews = new Map();
+  const pagePreviewObserver = typeof IntersectionObserver === 'function' ? new IntersectionObserver(entries => {
+    for (const entry of entries) {
+      if (!entry.target.isConnected) { stopPagePreview(entry.target); continue; }
+      if (!entry.isIntersecting) continue;
+      const load = pendingPagePreviews.get(entry.target);
+      stopPagePreview(entry.target);
+      load?.();
+    }
+  }, { rootMargin: '100px' }) : null;
+  function stopPagePreview(node) {
+    if (pendingPagePreviews.delete(node)) pagePreviewObserver.unobserve(node);
+  }
+  function clearDetachedPagePreviews() {
+    for (const node of pendingPagePreviews.keys()) if (!node.isConnected) stopPagePreview(node);
+  }
+  function watchPagePreview(preview) {
+    if (!pagePreviewObserver) return preview.load();
+    pendingPagePreviews.set(preview.node, preview.load);
+    pagePreviewObserver.observe(preview.node);
+  }
   async function slideBlob(path) {
     const response = await fetch(path, { headers: { 'X-Session-Token': state.token } });
     if (!response.ok) {
@@ -1301,35 +1380,103 @@
       el('summary', { text: t('查看原页提取文字') }), el('p', { translate: 'no', text: page.source_text }));
     return { node: el('div', { class: 'slide-original-page' }, figure, excerpt, reviewNotes(page.review_notes, page.review_details, number)), load: image.load };
   }
-  function slidePageViewer(deck, pages, key, label) {
+  function originalPageReader(pages, key, label, makePreview, { firstPage = pages[0], review = false } = {}) {
     if (!pages.length) return null;
-    const body = el('div', { class: 'slide-details-body' });
+    const body = el('div', { class: review ? 'review-preview-body' : 'slide-details-body' });
     const frame = el('div', { class: 'slide-reader-page' });
-    function show(page) {
-      state.slidePages.set(key, page.number);
-      const reason = list(deck.skipped).find(item => item.start <= page.number && page.number <= item.end)?.reason;
-      const preview = slideOriginal(page, deck);
-      frame.replaceChildren();
-      if (reason) frame.append(el('p', { class: 'source-page-note', 'data-study-text': '', text: reason }));
-      frame.append(preview.node);
-      preview.load();
-    }
-    function open() {
-      const initial = pages.find(page => page.number === state.slidePages.get(key)) || pages[0];
-      if (pages.length > 1) {
-        const picker = el('select', { 'aria-label': t('选择原页'), onchange: event => show(pages[event.target.selectedIndex]) },
-          ...pages.map(page => el('option', { value: page.number, text: msg`第 ${page.number} 页` })));
-        picker.value = String(initial.number);
-        body.append(el('label', { class: 'slide-page-picker' }, t('选择原页'), picker));
+    let index = Math.max(0, pages.indexOf(state.slidePages.get(key) ?? firstPage));
+    let stacked = stored('original_page_mode') === 'stack';
+    const previous = button(t('上一页'), () => show(index - 1), 'secondary small');
+    const next = button(t('下一页'), () => show(index + 1), 'secondary small');
+    const arrows = el('div', { class: 'slide-reader-arrows' }, previous, next);
+    const singleMode = button(t('单页模式'), () => setMode(false), 'secondary small');
+    const stackMode = button(t('上下模式'), () => setMode(true), 'secondary small');
+    const modes = el('div', { class: 'slide-reader-modes', role: 'group', 'aria-label': t('原页浏览方式') }, singleMode, stackMode);
+    const picker = review
+      ? el('input', { type: 'number', step: 1, min: pages[0], max: pages[pages.length - 1], required: true,
+        'aria-label': ui('核对页码', 'Page to check'), oninput: e => e.target.setCustomValidity('') })
+      : el('select', { 'aria-label': t('选择原页'), onchange: e => show(e.target.selectedIndex) },
+        ...pages.map(page => el('option', { value: page, text: msg`第 ${page} 页` })));
+    const jump = review ? el('form', { class: 'review-page-picker', onsubmit: e => {
+      e.preventDefault();
+      const selected = pages.indexOf(picker.valueAsNumber);
+      if (selected < 0) {
+        picker.setCustomValidity(ui('请选择标注范围内的页码', 'Choose a page within the cited range'));
+        picker.reportValidity();
+      } else show(selected);
+    } }, picker, el('button', { type: 'submit', class: 'button secondary small', text: ui('转到此页', 'Go to page') }))
+      : el('label', { class: 'slide-page-picker' }, t('选择原页'), picker);
+
+    function show(selected) {
+      if (selected < 0 || selected >= pages.length) return;
+      index = selected;
+      const page = pages[index];
+      state.slidePages.set(key, page);
+      if (review) picker.setCustomValidity('');
+      picker.value = String(page);
+      previous.disabled = index === 0;
+      next.disabled = index === pages.length - 1;
+      if (stacked) {
+        frame.scrollTop = frame.children[index].offsetTop;
+      } else {
+        const preview = makePreview(page);
+        frame.replaceChildren(preview.node);
+        preview.load();
       }
-      body.append(frame); show(initial);
     }
-    return el('details', { class: 'slide-details', open: state.slideDetails.has(key), ontoggle: ({ currentTarget }) => {
-      if (currentTarget.open) {
+    function draw() {
+      const continuous = stacked && pages.length > 1;
+      stacked = continuous;
+      singleMode.setAttribute('aria-pressed', String(!continuous));
+      stackMode.setAttribute('aria-pressed', String(continuous));
+      arrows.hidden = continuous;
+      frame.classList.toggle('slide-reader-stack', continuous);
+      if (continuous) {
+        frame.tabIndex = 0;
+        frame.setAttribute('role', 'region');
+        frame.setAttribute('aria-label', t('原页列表'));
+      } else {
+        frame.removeAttribute('tabindex');
+        frame.removeAttribute('role');
+        frame.removeAttribute('aria-label');
+      }
+      for (const node of frame.children) stopPagePreview(node);
+      frame.replaceChildren();
+      if (continuous) {
+        const previews = pages.map(makePreview);
+        frame.append(...previews.map(preview => preview.node));
+        for (const preview of previews) watchPagePreview(preview);
+      }
+      show(index);
+    }
+    function setMode(continuous) {
+      if (stacked === continuous) return;
+      stacked = continuous;
+      remember('original_page_mode', stacked ? 'stack' : 'single');
+      draw();
+    }
+    return el('details', {
+      class: review ? 'review-preview' : 'slide-details',
+      open: state.slideDetails.has(key),
+      ontoggle: ({ currentTarget }) => {
+        if (!currentTarget.isConnected) return;
+        if (!currentTarget.open) { state.slideDetails.delete(key); return; }
         state.slideDetails.add(key);
-        if (!body.childElementCount) open();
-      } else state.slideDetails.delete(key);
-    } }, el('summary', { text: label }), body);
+        if (body.childElementCount) return;
+        if (pages.length > 1) body.append(el('div', { class: 'slide-reader-controls' }, modes, arrows, jump));
+        body.append(frame);
+        draw();
+      },
+    }, el('summary', { text: label }), body);
+  }
+  function slidePageViewer(deck, pages, key, label) {
+    const originals = new Map(pages.map(page => [page.number, page]));
+    return originalPageReader([...originals.keys()], key, label, number => {
+      const reason = list(deck.skipped).find(item => item.start <= number && number <= item.end)?.reason;
+      const preview = slideOriginal(originals.get(number), deck);
+      if (reason) preview.node.prepend(el('p', { class: 'source-page-note', 'data-study-text': '', text: reason }));
+      return preview;
+    });
   }
   function slideGuidedCard(lesson, deck, allPages) {
     const range = lesson.start === lesson.end ? msg`第 ${lesson.start} 页` : msg`第 ${lesson.start}–${lesson.end} 页`;
@@ -1360,7 +1507,6 @@
     if (active) actions.append(cancelJobButton(job));
     if (job?.authorization_required && active) actions.append(button(t('授权生成详解'), () => openConsentDialog(job), 'primary small'));
     if (!ready && !active && !build && pages.length) actions.append(button(t('生成这份课件的讲解'), e => busy(e.currentTarget, () => prepareDeck(deck)), 'secondary small'));
-    const otherPages = pages.filter(page => !guided.some(lesson => lesson.start <= page.number && page.number <= lesson.end));
     return el('article', { class: 'slide-deck' }, section(deck.filename || t('课件'), msg`${pages.length} 页`, actions.childElementCount > 0 && actions),
       job && (active || !ready && !['complete', 'completed'].includes(jobStatus(job))) &&
         el('div', { class: 'slide-job-info' }, badge(jobLabel(job), active ? 'blue' : 'outlined'), jobProgress(job), jobErrors(job)),
@@ -1368,8 +1514,8 @@
         t(guided.length ? '部分主题尚未生成讲解。' : '这份课件尚未生成主题讲解。') }),
       ready && !guided.length && el('p', { class: 'small-text muted', text: t('这段课件没有单独的讲解主题，可查看原页。') }),
       guided.length > 0 && el('div', { class: 'slide-guided' }, ...guided.map(lesson => slideGuidedCard(lesson, deck, pages))),
-      slidePageViewer(deck, otherPages, `${deck.source_id}:other:${otherPages[0]?.number}`,
-        guided.length ? msg`其他原页（${otherPages.length} 页）` : msg`查看课件原页（${pages.length} 页）`));
+      slidePageViewer(deck, pages, `${deck.source_id}:originals:${pages[0]?.number}:${pages.at(-1)?.number}`,
+        msg`查看课件原页（${pages.length} 页）`));
   }
   function slideInsightsCard(slides, embedded = false) {
     if (slides?.status === 'hidden') return null;
@@ -1403,6 +1549,7 @@
   function refreshInsightCards() {
     $('#chapter-insights')?.replaceWith(chapterInsightsContent(insightsChapter()));
     $('#chapter-section-summary[data-source-summary]')?.replaceChildren(sourceSummary(activeChapter()));
+    clearDetachedPagePreviews();
   }
   function chapterJump(label, target) {
     target.tabIndex = -1;
@@ -1419,7 +1566,7 @@
     const chapter = readingChapter(material, readings);
     const choice = readingSelector(material, readings, chapter);
     const mode = chapterMode();
-    const page = el('div', {}, heading(t('章节讲解'), '', [chapter && chapterIndexToggle(), chapterModeControls()]), mode === 'high' && previewRibbon());
+    const page = el('div', {}, heading(t('章节讲解'), '', [chapterModeControls()]), mode === 'high' && previewRibbon());
     if (mode === 'pass' || !chapter) {
       const insight = chapterInsightsContent(chapter);
       const child = mode === 'high' && !chapter ? el('div', { class: 'chapter-content stack' }, el('div', { class: 'card' }, empty(t('暂无已整理的章节'), t('可先阅读课件分析。'), button(t('整理资料'), () => navigate('materials'), 'secondary'), 'chapters')), insight) : insight;

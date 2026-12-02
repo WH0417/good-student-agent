@@ -338,7 +338,7 @@ class JobManager:
         self.store.read(course_id)
         return self._public(self._load(course_id, job_id))
 
-    def resume(self, course_id, job_id):
+    def resume(self, course_id, job_id, *, retry_waiting=False):
         """Explicitly reopen a partial/failed task without losing its package.
 
         A cancelled task stays cancelled: resuming it requires a new user task.
@@ -347,7 +347,9 @@ class JobManager:
         """
         with self._lock(course_id):
             job = self._load(course_id, job_id)
-            if job["status"] not in ("partial", "failed"):
+            released_lesson = (retry_waiting and job["kind"] == "slide_explain" and (
+                (job["status"] == "waiting_agent" and job.get("error")) or self._expired(job)))
+            if job["status"] not in ("partial", "failed") and not released_lesson:
                 raise DataError("只能恢复部分完成或失败的任务")
             if job["kind"] == "build":
                 for other in self._all(course_id):
