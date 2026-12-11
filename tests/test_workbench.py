@@ -17,6 +17,94 @@ from good_student.workbench import create_app
 
 
 class WorkbenchTest(unittest.TestCase):
+    def test_unlabelled_scored_sections_need_confirmation_before_paper_assembly(self):
+        service = self.app.state.service
+        text = ('一、选择题（共2题，共4分）\n1. 哪种结构后进先出？\nA. 栈\nB. 队列\n'
+                '2. 哪种结构先进先出？\nA. 栈\nB. 队列\n二、简答题（共1题，共6分）\n1. 解释栈的用途。')
+
+        def save(name, contents=text, kind='material'):
+            path = self.materials / name
+            path.write_text(contents, encoding='utf-8')
+            return service.import_material(self.cid, path, kind)['source']['id']
+
+        candidate = save('111.txt')
+        practice = save('222.txt', '期末模拟卷\n' + text)
+        save('只有分值.txt', text.split('2. 哪种')[0])
+        save('随堂练习.txt', text + '\n附录')
+        save('数据库教材.md', text + '\n教学参考')
+        save('333.txt', text + '\n另附', 'exercise')
+        before = service.store.read(self.cid)['revision']
+        course = self.get('/api/course', course_id=self.cid)
+        self.assertEqual(service.store.read(self.cid)['revision'], before)
+        self.assertEqual(course['exam_sources'], [])
+        self.assertEqual([item['id'] for item in course['exam_candidates']], [candidate])
+        evidence = course['exam_candidates'][0]['evidence']
+        self.assertEqual([v['page'] for v in evidence], [1, 1])
+        self.assertIn('共4分', evidence[0]['heading'])
+        self.assertIn('共6分', evidence[1]['heading'])
+        def request(sid, **settings):
+            return self.client.post('/api/jobs', json={'kind': 'paper', 'course_id': self.cid,
+                'source_ids': [sid], 'settings': {'exam_source_id': sid, **settings}})
+        self.assertEqual(request(candidate).status_code, 400)
+        self.assertEqual(request(practice, confirm_exam_candidate=True).status_code, 400)
+        self.assertEqual(self.client.post('/api/jobs', json={'course_id': self.other, 'kind': 'paper',
+            'source_ids': [candidate], 'settings': {'exam_source_id': candidate, 'confirm_exam_candidate': True}}).status_code, 400)
+        self.assertEqual(service.store.read(self.cid)['revision'], before)
+        result = request(candidate, confirm_exam_candidate=True)
+        self.assertEqual(result.status_code, 200, result.text)
+        job = result.json()['data']
+        self.assertEqual(job['status'], 'waiting_agent', job.get('error'))
+        new = job['settings']['exam_source_id']
+        self.assertNotEqual(new, candidate)
+        self.assertEqual(job['source_ids'], [new])
+        self.assertEqual(service.store.read(self.cid)['sources'][new]['archive_source_id'], candidate)
+        refreshed = self.get('/api/course', course_id=self.cid)
+        self.assertEqual([row['id'] for row in refreshed['exam_sources']], [new])
+        self.assertEqual(refreshed['exam_candidates'], [])
+        self.assertEqual(request(candidate, confirm_exam_candidate=True).json()['data']['id'], job['id'])
+
+    def test_activity_poll_tracks_authorization_progress_and_saved_results_without_reloading_course(self):
+        service, jobs = self.app.state.service, self.app.state.jobs
+        source = service.import_material(self.cid, self.source, 'material')['source']
+        job = jobs.create(self.cid, [source['id']], kind='question')
+        course = self.get('/api/course', course_id=self.cid)
+        params = {key: course[key] for key in ('content_version', 'slide_version')}
+        with patch.object(service.store, 'read', side_effect=AssertionError('unchanged course decoded')), \
+             patch.object(self.app.state.packages, 'read', side_effect=AssertionError('bundle reloaded')):
+            result = self.get('/api/activity', course_id=self.cid, **params)
+            self.assertEqual(set(result), {'content_version', 'slide_version', 'jobs', 'runner'})
+            self.assertTrue(result['jobs'][0]['authorization_required'])
+            self.assertEqual(result['jobs'][0]['authorization']['course_name'], '数据库')
+        self.post('/api/consent', {'course_id': self.cid, 'job_id': job['id'], 'allow': True})
+        newer = self.get('/api/activity', course_id=self.cid, **params)
+        self.assertFalse(newer['jobs'][0]['authorization_required'])
+        self.assertNotEqual(newer['content_version'], params['content_version'])
+        owned = jobs.claim(self.cid, job['id'], 'test')
+        jobs.update(self.cid, job['id'], owned['lease_token'], progress={'completed': 1, 'total': 2})
+        running = self.get('/api/activity', course_id=self.cid)
+        self.assertEqual(running['content_version'], newer['content_version'])
+        self.assertEqual(running['jobs'][0]['progress']['percent'], 50)
+        jobs.update(self.cid, job['id'], owned['lease_token'], status='completed')
+        atomic_json(service.store.contained(self.cid, f"jobs/{job['id']}/response.json"), {'text': 'done'})
+        finished = self.get('/api/activity', course_id=self.cid)
+        self.assertNotEqual(finished['content_version'], running['content_version'])
+        self.assertEqual(finished['jobs'][0]['progress']['percent'], 100)
+        self.assertEqual(self.get('/api/activity', course_id=self.other)['jobs'], [])
+
+    def test_slide_checkpoint_refreshes_only_coverage_and_package_changes_invalidate_content(self):
+        service = self.app.state.service
+        course = self.get('/api/course', course_id=self.cid)
+        params = {key: course[key] for key in ('content_version', 'slide_version')}
+        atomic_json(service.store.contained(self.cid, 'processing/src_test/slide_guidance_draft.json'), {})
+        with patch.object(self.app.state.packages, 'read', side_effect=AssertionError('bundle reloaded')):
+            slides = self.get('/api/activity', course_id=self.cid, **params)
+        self.assertNotEqual(slides['slide_version'], params['slide_version'])
+        self.assertEqual(slides['content_version'], params['content_version'])
+        self.assertIn('slide_coverage', slides)
+        atomic_json(service.store.contained(self.cid, 'packages/pkg_000000000001/manifest.json'), {})
+        published = self.get('/api/activity', course_id=self.cid, **params)
+        self.assertNotEqual(published['content_version'], params['content_version'])
+
     def test_explanation_batch_backfills_legacy_course_without_reopening_chapters(self):
         service, jobs = self.app.state.service, self.app.state.jobs
         with service.store.transaction(self.cid) as state:
@@ -120,6 +208,29 @@ class WorkbenchTest(unittest.TestCase):
         return self.post("/api/jobs", {"course_id": self.cid, "files": [str(self.source)],
                                        "request": "生成全科复习包"})
 
+    def test_exam_exclusions_are_course_local_and_frozen_when_submitted(self):
+        payload = {"course_id": self.cid, "exam_exclusions": "  第三章；附录 A  "}
+        self.assertEqual(self.post("/api/exam-scope", payload)["exam_exclusions"], "第三章；附录 A")
+        self.assertEqual(self.get("/api/course", course_id=self.cid)["course"]["exam_exclusions"], "第三章；附录 A")
+        self.assertFalse(self.get("/api/course", course_id=self.other)["course"].get("exam_exclusions"))
+        self.assertEqual(self.client.post("/api/exam-scope", json={**payload, "exam_exclusions": []}).status_code, 400)
+        build = self.queue()
+        self.assertEqual(build["settings"]["exam_exclusions"], "第三章；附录 A")
+        self.post("/api/exam-scope", {**payload, "exam_exclusions": ""})
+        conflict = self.client.post("/api/jobs", json={"course_id": self.cid, "source_ids": build["source_ids"]})
+        self.assertEqual(conflict.status_code, 400)
+        jobs = self.app.state.jobs
+        child = jobs.create(self.cid, build["source_ids"], kind="slide_explain", settings={"parent_build_id": build["id"]})
+        self.assertEqual(child["settings"]["exam_exclusions"], "第三章；附录 A")
+        lease = jobs.claim(self.cid, build["id"], "test")["lease_token"]
+        jobs.update(self.cid, build["id"], lease, status="failed", error="测试中断")
+        resumed = self.post("/api/jobs", {"course_id": self.cid, "settings": {"resume_job_id": build["id"]}})
+        self.assertEqual(resumed["settings"]["exam_exclusions"], "第三章；附录 A")
+        jobs.cancel(self.cid, build["id"])
+        new = self.post("/api/jobs", {**payload, "source_ids": build["source_ids"], "exam_exclusions": "第五章"})
+        self.assertEqual(new["settings"]["exam_exclusions"], "第五章")
+        self.assertEqual(self.get("/api/course", course_id=self.cid)["course"]["exam_exclusions"], "第五章")
+
     def prepare_package(self, original=False):
         service, manager, jobs = self.app.state.service, self.app.state.packages, self.app.state.jobs
         job = self.queue()
@@ -155,7 +266,7 @@ class WorkbenchTest(unittest.TestCase):
             "questions": questions,
         })
         manager.write_overview(self.cid, pid, "先理解栈的后进先出原则，再学习基本操作并完成典型练习。",
-                                "flowchart TD\n A[课程] --> B[栈]")
+                                "flowchart TD\n A[课程] --> B[栈]", comparisons=[], comparison_note="本轮资料仅提供栈的定义。")
         manager.publish(self.cid, pid)
         owned = jobs.claim(self.cid, job["id"], "test-builder")
         jobs.complete(self.cid, job["id"], owned["lease_token"], pid)
@@ -532,7 +643,8 @@ class WorkbenchTest(unittest.TestCase):
         manifest = manager.create(self.cid, job, [{"id": "stack", "title": "栈", "source_ids": [sid], "question_count": 2}])
         pid = manifest["id"]
         manager.write_chapter(self.cid, pid, "stack", old_package["chapters"][0])
-        manager.write_overview(self.cid, pid, old_package["overview"], old_package["mindmap"])
+        manager.write_overview(self.cid, pid, old_package["overview"], old_package["mindmap"],
+                               comparisons=old_package["comparisons"], comparison_note=old_package["manifest"].get("comparison_note"))
         self.assertTrue(manager.publish(self.cid, pid, partial=True)["review_only"])
         owned = jobs.claim(self.cid, job["id"], "review-builder")
         jobs.complete(self.cid, job["id"], owned["lease_token"], pid, partial=True)

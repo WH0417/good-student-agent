@@ -34,6 +34,28 @@ class SlideGuidanceTest(unittest.TestCase):
     def save(self, guided, skipped=()):
         return save_guided_deck(self.svc, self.job, {'guided': guided, 'skipped': list(skipped)})
 
+    def test_exam_scope_keeps_separate_completed_lessons_and_drafts(self):
+        from good_student.slide_generation import batch_prompt, remaining_source
+        from good_student.slide_guidance import slide_coverage
+
+        self.save([self.lesson], [self.skip])
+        rule = '采集器推拉模式不考'
+        with self.svc.store.transaction(self.cid) as state:
+            state['course']['exam_exclusions'] = rule
+        scoped = queue_slide_explanation(self.svc, self.jobs, self.cid, [self.sid])
+        self.assertNotEqual(scoped.get('status'), 'completed')
+        self.assertEqual(scoped['settings']['exam_exclusions'], rule)
+        self.assertEqual(remaining_source(self.svc, scoped)[1], set())
+        self.assertIn(rule, batch_prompt('采集.pptx', '简体中文', [(2, '测试')], rule))
+        save_guided_deck(self.svc, scoped, {'guided': [], 'skipped': [self.skip]}, partial=True)
+        self.assertEqual(remaining_source(self.svc, scoped)[1], {1})
+        self.assertEqual(deck_context(self.svc, self.job)['remaining_pages'], [])
+        omitted = {'start': 2, 'end': 3, 'reason': '本次不考推拉模式。'}
+        save_guided_deck(self.svc, scoped, {'guided': [], 'skipped': [omitted]}, partial=True)
+        self.assertEqual(_lesson_content(self.svc, self.cid, self.source, rule)['skipped'], [self.skip, omitted])
+        self.assertEqual(_lesson_content(self.svc, self.cid, self.source)['guided'], [self.lesson])
+        self.assertEqual(slide_coverage(self.svc, self.svc.store.read(self.cid), self.jobs.list(self.cid))['completed'], 1)
+
     def test_consecutive_pages_share_a_lesson_and_the_cover_is_accounted_for(self):
         self.assertEqual(self.save([self.lesson], [self.skip])['skipped_pages'], 1)
         view = _lesson_content(self.svc, self.cid, self.source)
@@ -69,6 +91,20 @@ class SlideGuidanceTest(unittest.TestCase):
         self.assertTrue(page['truncated'])
         tail = deck_context(self.svc, self.job, 1, 1, page['next_offset'])['pages'][0]
         self.assertEqual((tail['number'], tail['text'], tail['truncated']), (2, '读数由设备推送', False))
+
+    def test_code_fence_label_does_not_turn_copied_code_into_an_explanation(self):
+        command = 'SELECT COUNT(*)\nFROM readings;'
+        with self.svc.store.transaction(self.cid) as state:
+            state['sources'][self.sid]['pages'][1]['text'] = command
+        block = f'```sql\n{command}\n```'
+        code_only = {**self.lesson, 'text': block}
+        with self.assertRaisesRegex(DataError, '课件摘录'):
+            self.save([code_only], [self.skip])
+        worked = {**self.lesson, 'text': '1. 每次测温保存一条记录。\n2. 统计表中的行数。\n\n'
+                                         + block + '\n\n示例中连续测温三次，所以结果是 3。'}
+        self.save([worked], [self.skip])
+        source = self.svc.store.read(self.cid)['sources'][self.sid]
+        self.assertEqual(_lesson_content(self.svc, self.cid, source)['guided'], [worked])
 
     def test_partial_save_survives_failed_execution_and_only_requires_remaining_pages(self):
         from pathlib import Path

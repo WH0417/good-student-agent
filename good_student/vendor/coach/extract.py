@@ -6,6 +6,7 @@ Markdown / TXT / HTML.  Images are listed as figures, not parsed.
 Every page keeps its number so teaching can cite `file p.N`.
 """
 import html as _html
+from io import BytesIO
 import logging
 import os
 import posixpath
@@ -245,7 +246,11 @@ def read_pptx(path):
 
 
 def read_text(path):
-    raw = open(path, "rb").read()
+    if hasattr(path, "read"):
+        raw = path.read()
+    else:
+        with open(path, "rb") as stream:
+            raw = stream.read()
     for enc in ("utf-8-sig", "gb18030", "latin-1"):
         try:
             text = raw.decode(enc)
@@ -340,7 +345,7 @@ def list_files(materials):
     return sorted(out, key=lambda p: natural_key(os.path.relpath(p, materials)))
 
 
-def extract_source(materials, path):
+def extract_source(materials, path, *, raw=None):
     rel = os.path.relpath(path, materials).replace("\\", "/")
     ext = os.path.splitext(path)[1].lower()
     if ext in IMAGE_EXT:
@@ -348,9 +353,9 @@ def extract_source(materials, path):
         return src
     src = Source(path, rel, "other")
     try:
-        if os.path.getsize(path) > MAX_FILE_BYTES:
+        if (len(raw) if raw is not None else os.path.getsize(path)) > MAX_FILE_BYTES:
             raise ValueError("file larger than %d MB" % (MAX_FILE_BYTES // (1024 * 1024)))
-        src.pages = READERS[ext](path)
+        src.pages = READERS[ext](path if raw is None else BytesIO(raw))
     except PdfSupportMissing:
         src.error = "pdf_support_missing"
         return src

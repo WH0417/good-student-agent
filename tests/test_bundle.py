@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from zipfile import ZipFile
 
 from tools.build_skill import build
 
@@ -14,6 +15,9 @@ class BundleTest(unittest.TestCase):
             root = Path(temporary)
             folder, archive = build(root / "distribution")
             self.assertTrue(archive.is_file())
+            with ZipFile(archive) as zipped:
+                zipped.extractall(root / "clean-install")
+            folder = root / "clean-install" / "good-student"
             self.assertTrue((folder / "LICENSE").is_file())
             self.assertTrue((folder / "scripts/good_student/vendor/coach/LICENSE").exists())
             self.assertTrue((folder / "scripts/web/app.js").is_file())

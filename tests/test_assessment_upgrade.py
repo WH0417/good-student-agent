@@ -109,7 +109,7 @@ class AssessmentUpgradeTest(unittest.TestCase):
         chapter['source_refs'].append({'source_id': paper, 'locator': {'text_block': 1}})
         self.manager.write_chapter(self.cid, pid, 'stack', chapter)
         self.manager.write_overview(self.cid, pid, '按先理解操作方式，再利用练习复盘顺序的路径学习。',
-                                    'mindmap\n root((课程))\n  栈')
+                                    'mindmap\n root((课程))\n  栈', comparisons=[], comparison_note='本轮资料只说明栈。')
         self.assertEqual(self.manager.publish(self.cid, pid)['status'], 'complete')
         published = self.manager.read(self.cid, pid)
         self.assertEqual(published['mock_exam_status'], 'available')

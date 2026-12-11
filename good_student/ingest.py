@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+from io import BytesIO
+import os
 from pathlib import Path
 import re
 
@@ -92,15 +94,19 @@ def split_segments(text, suffix=".txt"):
     return records
 
 
-def prepare(path, kind):
+def identify(path, kind):
     path = Path(path).expanduser().resolve()
     if kind not in KINDS:
         raise DataError("未知资料类型")
     if not path.is_file():
         raise DataError(f"文件不存在：{path}")
-    if path.stat().st_size > 200 * 1024 * 1024:
-        raise DataError("单文件超过 200 MB，请先分段再导入")
-    raw = path.read_bytes()
+    with path.open("rb") as stream:
+        size = os.fstat(stream.fileno()).st_size
+        if size > 200 * 1024 * 1024:
+            raise DataError("单文件超过 200 MB，请先分段再导入")
+        raw = stream.read(size + 1)
+    if len(raw) != size:
+        raise DataError(f"读取时文件大小发生变化，请重试：{path.name}")
     if not raw:
         raise DataError("资料为空文件")
     digest = hashlib.sha256(raw).hexdigest()
@@ -121,13 +127,22 @@ def prepare(path, kind):
         source["media_task"] = "ocr"
         source["location_type"] = "page" if path.suffix.lower() == ".pdf" else "image"
         source["warnings"] = ["资料已保存，等待读取扫描页或图片文字"]
-    elif path.suffix.lower() in TEXT:
+    elif path.suffix.lower() not in TEXT | {".ppt"} and path.suffix.lower() not in extract.READERS:
+        raise DataError("支持 TXT/Markdown/SRT/VTT/PPTX/DOCX/PDF；旧版 PPT 请先转换")
+    return source, raw
+
+
+def extract_content(path, source, raw):
+    path = Path(path).expanduser().resolve()
+    if source.get("media_task"):
+        return
+    if path.suffix.lower() in TEXT:
         text = decode_text(raw)
         source["segments"] = split_segments(text, path.suffix.lower())
         source["pages"] = [{"number": 1, "text": text}]
     elif path.suffix.lower() == ".ppt":
         from .legacy_ppt import read_legacy_ppt
-        source["pages"] = read_legacy_ppt(path)
+        source["pages"] = read_legacy_ppt(BytesIO(raw))
         source["location_type"] = "slide"
         source["status"] = "partial"
         source["warnings"] = ["已读取旧版课件的当前幻灯片文本，图示仍需结合原件核对"]
@@ -136,9 +151,7 @@ def prepare(path, kind):
                 segment["locator"]["slide"] = page["number"]
                 source["segments"].append(segment)
     else:
-        if path.suffix.lower() not in extract.READERS:
-            raise DataError("支持 TXT/Markdown/SRT/VTT/PPTX/DOCX/PDF；旧版 PPT 请先转换")
-        result = extract.extract_source(str(path.parent), str(path))
+        result = extract.extract_source(str(path.parent), str(path), raw=raw)
         if result.error:
             source["status"] = "failed"
             source["warnings"] = [result.error]
@@ -151,9 +164,14 @@ def prepare(path, kind):
             source["warnings"] = list(result.warnings)
             if any(not page.text.strip() for page in result.pages) or "no_text" in result.warnings:
                 source["status"] = "partial"
-    if kind != "audio" and source["status"] == "complete" and not source["segments"]:
+    if source["status"] == "complete" and not source["segments"]:
         source["status"] = "partial"
         source["warnings"].append("未提取到有效文本，需要查看原始页面")
+
+
+def prepare(path, kind):
+    source, raw = identify(path, kind)
+    extract_content(path, source, raw)
     return source, raw
 
 

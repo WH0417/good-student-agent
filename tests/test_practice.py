@@ -9,6 +9,20 @@ def source(sid, filename, kind, text, status="complete"):
 
 
 class PracticeExtractionTests(unittest.TestCase):
+    def test_short_question_requires_a_numbered_prompt_in_confirmed_exam(self):
+        text = "说明用法。\n1. 解释栈的用途。\n2. 页码。"
+        for kind in ("exercise", "material", "exam"):
+            with self.subTest(kind=kind):
+                bank = build_bank({"src": source("src", "111.txt", kind, text)})
+                if kind == "exam":
+                    self.assertEqual(len(bank), 1)
+                    question = next(iter(bank.values()))
+                    self.assertEqual(question["question"], "解释栈的用途。")
+                    self.assertEqual(question["source"], {
+                        "kind": "exam", "file": "111.txt", "page": 1, "head": "1. 解释栈的用途。"})
+                else:
+                    self.assertEqual(bank, {})
+
     def test_new_file_does_not_renumber_previous_question(self):
         old = source("s_old", "exercise9.txt", "exercise",
                      "1. How many elements are in {1, 2}?\nAnswer: 2")

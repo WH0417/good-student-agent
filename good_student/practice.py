@@ -27,6 +27,49 @@ def _identifier(prefix: str, *parts) -> str:
     return prefix + hashlib.sha256(encoded.encode("utf-8")).hexdigest()[:24]
 
 
+_OCR_OPTION = re.compile(r'(?:^[ \t]*(?P<bare>A)(?=[\u3400-\u9fff])|(?<!\S)[（(]?(?P<label>[A-H])[)）.．、])[ \t]*', re.M)
+_PRINTED_CHOICE = re.compile(r'^\s*[\[【]\s*([A-H])\s*[\]】]')
+_SHORT_EXAM_PROMPT = re.compile(r"[?？]$|^(?:解释|简述|概述|列出|写出|计算|求解|证明|判断|比较|说明|画出)")
+
+
+def _short_exam_question(text, block):
+    return (block["label"] and block["head"] and block["page"] >= 1 and len(text) >= 3 and
+            any(char.isalnum() for char in text) and _SHORT_EXAM_PROMPT.search(text))
+
+
+def restore_exam_choice(question):
+    """Recover printed options and a printed key without changing archived question IDs."""
+    stem = question.get("question")
+    options = question.get("options") or []
+    ref = question.get("source")
+    if (not isinstance(stem, str) or not isinstance(options, list) or
+            not all(isinstance(option, str) for option in options) or not isinstance(ref, dict) or
+            not ref.get("file") or not ref.get("page") or not question.get("source_id")):
+        return
+    if "\n" in stem and (not options or options[0].startswith("B. ")):
+        # The legacy parser may already have moved B–D out of the text, leaving
+        # its unpunctuated A at the end of the stem.
+        block = "\n".join([stem, *options])
+        labels = list(_OCR_OPTION.finditer(block))
+        letters = "".join(m["bare"] or m["label"] for m in labels)
+        # Lost punctuation or merged columns need stronger evidence than a single
+        # label in prose. Accept only a complete, ordered block starting on a new line.
+        if (len(letters) >= 3 and "ABCDEFGH".startswith(letters) and
+                not block[block.rfind("\n", 0, labels[0].start()) + 1:labels[0].start()].strip()):
+            head = block[:labels[0].start()].strip()
+            bodies = [block[m.end():labels[i + 1].start() if i + 1 < len(labels) else None].strip()
+                      for i, m in enumerate(labels)]
+            if head and all(bodies):
+                options = [f"{letter}. {body}" for letter, body in zip(letters, bodies)]
+                question.update(question=head, options=options, type="choice")
+                stem = head
+    key = _PRINTED_CHOICE.match(stem)
+    if (key and options and not question.get("answer") and
+            any(option.startswith(key[1] + ". ") for option in options)):
+        question.update(answer=key[1], answer_source_id=question["source_id"],
+                        answer_source={k: ref[k] for k in ("file", "page", "head") if k in ref})
+
+
 def build_bank(sources: dict[str, dict]) -> dict[str, dict]:
     """Extract original questions with stable source-bound IDs.
 
@@ -72,7 +115,7 @@ def build_bank(sources: dict[str, dict]) -> dict[str, dict]:
             source.kind = "ambiguous_solution"
 
     chapter_list = chapter_tools.build_chapters(extracted)
-    items = question_tools.extract_questions(extracted, chapter_list)
+    items = question_tools.extract_questions(extracted, chapter_list, keep_short_exam=_short_exam_question)
     bank = {}
     for item in items:
         # A solution alone is not a complete original exercise statement.
@@ -98,6 +141,8 @@ def build_bank(sources: dict[str, dict]) -> dict[str, dict]:
         question["source_ids"] = list(dict.fromkeys(
             sid for sid in (source_id, question["answer_source_id"]) if sid
         ))
+        if record.get("kind") == "exam":
+            restore_exam_choice(question)
         bank[question["id"]] = question
     return bank
 

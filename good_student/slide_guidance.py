@@ -22,6 +22,7 @@ def _copies_slides(text, source_text):
     # Ignore wrapping, punctuation and the labels formerly attached to OCR
     # lines. Quotations in a worked explanation are fine. Reject a lesson only
     # if every line is an identifiable extract from the referenced pages.
+    text = re.sub(r'(?m)^[ \t]*```[\w.+#-]*[ \t\r]*$', '', text)
     lines = [_plain_text(_LEGACY_POINT.sub('', line)) for line in re.split(r'[。！？；;\n]+|(?<=[.!?])\s+', text)]
     return any(lines) and all(line in source_text for line in lines if line)
 
@@ -77,16 +78,17 @@ def _queue_base(service, jobs, cid, sources, previous, parent=None):
     return jobs.create(cid, ids, kind='slides', settings={'parent_build_id': parent} if parent else {})
 
 
-def _queue_explanation(service, jobs, cid, source, previous, locale, parent=None, *, retry_failed=False):
+def _queue_explanation(service, jobs, cid, source, previous, locale, parent=None, *, retry_failed=False, exclusions=''):
     from .slide_analysis import _lesson_content
 
     ids = [source['id']]
-    if _lesson_content(service, cid, source)['guidance_ready']:
+    if _lesson_content(service, cid, source, exclusions)['guidance_ready']:
         return {'course_id': cid, 'kind': 'slide_explain', 'status': 'completed', 'reused': True,
                 'stage': '已复用 PPT 详解', 'source_ids': ids}
     failed = None
     for job in previous:
         if (job['kind'] != 'slide_explain' or job['source_ids'] != ids or not job['input_sources']
+                or job['settings'].get('exam_exclusions', '') != exclusions
                 or job['input_sources'][0].get('sha256') != source.get('sha256')):
             continue
         if retry_failed and job['status'] == 'waiting_agent' and job.get('error'):
@@ -100,6 +102,7 @@ def _queue_explanation(service, jobs, cid, source, previous, locale, parent=None
     if failed:
         return jobs.resume(cid, failed['id'])
     settings = {'study_locale': locale} if locale else {}
+    settings['exam_exclusions'] = exclusions
     if parent:
         settings['parent_build_id'] = parent
     return jobs.create(cid, ids, kind='slide_explain', settings=settings)
@@ -125,7 +128,8 @@ def queue_build_slides(service, jobs, build):
         previous = jobs.list(cid)
         _queue_base(service, jobs, cid, decks, previous, parent)
         for source in decks:
-            _queue_explanation(service, jobs, cid, source, previous, build['settings'].get('study_locale'), parent)
+            _queue_explanation(service, jobs, cid, source, previous, build['settings'].get('study_locale'), parent,
+                               exclusions=build['settings'].get('exam_exclusions', ''))
 
 
 def slide_coverage(service, state, jobs, ids=None):
@@ -137,6 +141,8 @@ def slide_coverage(service, state, jobs, ids=None):
     latest = {}
     batches = {}
     for job in jobs:
+        if job['settings'].get('exam_exclusions', '') != state['course'].get('exam_exclusions', ''):
+            continue
         if job['kind'] == 'slide_explain' and job['source_ids'] and job['input_sources']:
             sid = job['source_ids'][0]
             version = job['input_sources'][0].get('sha256')
@@ -154,7 +160,7 @@ def slide_coverage(service, state, jobs, ids=None):
         source = state['sources'].get(sid)
         if not source or not presentation_format(source, service.store, cid):
             continue
-        lesson = _lesson_content(service, cid, source)
+        lesson = _lesson_content(service, cid, source, state['course'].get('exam_exclusions', ''))
         total = len(source.get('pages', []))
         job = latest.get(sid)
         if not job or job['status'] not in ACTIVE_STATUSES:
@@ -195,6 +201,7 @@ def queue_slide_batch(service, jobs, cid, ids, study_locale=None):
         return {'course_id': cid, 'kind': 'slide_batch', 'status': 'completed', 'source_ids': [],
                 'stage': '没有可补齐的课件讲解', 'reused': True}
     batch = next((job for job in previous if job['kind'] == 'slide_batch' and job['status'] in ACTIVE_STATUSES
+                  and job['settings'].get('exam_exclusions', '') == state['course'].get('exam_exclusions', '')
                   and set(job['source_ids']) == set(sources)), None)
     if not batch:
         if state['course'].get('mode') is None:
@@ -224,7 +231,7 @@ def plan_slide_batch(service, jobs, batch, *, require_consent=True):
     for source in sources:
         if source.get('sha256') == scopes.get(source['id']):
             _queue_explanation(service, jobs, cid, source, previous, current['settings'].get('study_locale'), jid,
-                               retry_failed=True)
+                               retry_failed=True, exclusions=current['settings'].get('exam_exclusions', ''))
     lease = jobs.claim(cid, jid, 'local-slide-planner')['lease_token']
     jobs.update(cid, jid, lease, status='completed', stage='课件讲解已安排')
     return jobs.read(cid, jid)
@@ -241,7 +248,10 @@ def queue_slide_explanation(service, jobs, cid, ids, study_locale=None, *, paren
     sources = _selected_decks(service, cid, ids, require_full_view=not parent_build_id)
     if not sources:
         raise DataError('请选择当前课程的一份课件')
-    return _queue_explanation(service, jobs, cid, sources[0], jobs.list(cid), study_locale, parent_build_id)
+    exclusions = (jobs.read(cid, parent_build_id)['settings'] if parent_build_id
+                  else service.store.course_header(cid)).get('exam_exclusions', '')
+    return _queue_explanation(service, jobs, cid, sources[0], jobs.list(cid), study_locale, parent_build_id,
+                              exclusions=exclusions)
 
 
 def deck_context(service, job, start=None, limit=8, offset=0):
@@ -251,12 +261,13 @@ def deck_context(service, job, start=None, limit=8, offset=0):
     if offset < 0 or (offset and (start is None or limit != 1)):
         raise DataError('续读页内文字时请指定单页 --slide-start 和 --slide-limit 1')
     if start is None:
-        draft = _read_guidance_draft(service, job['course_id'], source)
+        exclusions = job['settings'].get('exam_exclusions', '')
+        draft = _read_guidance_draft(service, job['course_id'], source, exclusions)
         from .slide_analysis import _lesson_content
 
-        lesson = _lesson_content(service, job['course_id'], source)
+        lesson = _lesson_content(service, job['course_id'], source, exclusions)
         saved = _covered_pages(lesson if lesson['guidance_ready'] else draft)
-        return {'course_name': state['course']['name'], 'slide_source_id': source['id'],
+        return {'course_name': state['course']['name'], 'slide_source_id': source['id'], 'exam_exclusions': exclusions,
                 'filename': source['filename'], 'slide_numbers': [p['number'] for p in pages],
                 'accounted_pages': sorted(saved),
                 'remaining_pages': [p['number'] for p in pages if p['number'] not in saved],
@@ -289,14 +300,15 @@ def _crosses_chapter(groups, sections):
     return any(group['start'] < first <= group['end'] for _, first, _ in sections for group in groups)
 
 
-def guidance_draft_path(service, cid, sid):
-    return service.store.contained(cid, f'processing/{sid}/slide_guidance_draft.json')
+def guidance_draft_path(service, cid, sid, exclusions=''):
+    from .slide_analysis import guidance_path
+    return guidance_path(service, cid, sid, exclusions, draft=True)
 
 
-def _read_guidance_draft(service, cid, source):
+def _read_guidance_draft(service, cid, source, exclusions=''):
     from .slide_analysis import _read_matching
 
-    return _read_matching(guidance_draft_path(service, cid, source['id']), source) or {}
+    return _read_matching(guidance_draft_path(service, cid, source['id'], exclusions), source) or {}
 
 
 def _covered_pages(record):
@@ -308,6 +320,7 @@ def save_guided_deck(service, job, payload, *, partial=False, source_identity=No
     from .slide_analysis import _lesson_content, _read_matching, deck_identity, guidance_path
 
     cid = job['course_id']
+    exclusions = job.get('settings', {}).get('exam_exclusions', '')
     source = _source_for_job(service.store.read(cid), job)
     identity = deck_identity(source)
     if source_identity is not None and identity != source_identity:
@@ -320,7 +333,7 @@ def save_guided_deck(service, job, payload, *, partial=False, source_identity=No
     if not isinstance(groups, list) or not isinstance(skipped, list) or len(groups) + len(skipped) > len(pages):
         raise DataError('讲解 guided 和略过页 skipped 需为实际课件的页段列表')
     if not groups and not skipped:
-        lesson = _lesson_content(service, cid, source)
+        lesson = _lesson_content(service, cid, source, exclusions)
         if partial and lesson['guidance_ready']:
             return {'source_id': source['id'], 'pages': len(pages), 'groups': len(lesson['guided']),
                     'completed_pages': len(pages), 'guidance_ready': True,
@@ -328,7 +341,7 @@ def save_guided_deck(service, job, payload, *, partial=False, source_identity=No
         raise DataError('请至少提交一个主题讲解或说明可略过的页段')
     record = {'identity': identity, 'guidance_version': GUIDANCE_VERSION,
               'guided': [], 'skipped': []}
-    existing = _read_guidance_draft(service, cid, source) if partial else {}
+    existing = _read_guidance_draft(service, cid, source, exclusions) if partial else {}
     supplied = set()
     for key, rows in (('guided', groups), ('skipped', skipped)):
         for row in rows:
@@ -342,7 +355,9 @@ def save_guided_deck(service, job, payload, *, partial=False, source_identity=No
                 raise DataError('请按 chapter_ranges 拆分跨章节的页段')
             supplied.update(numbers)
             clean = {'start': start, 'end': end}
-            fields = (('title', 160), ('text', 20000)) if key == 'guided' else (('reason', 400),)
+            # An unusually long original page can combine several independently authored subtopics.
+            text_limit = max(20_000, len(pages[start])) if start == end else 20_000
+            fields = (('title', 160), ('text', text_limit)) if key == 'guided' else (('reason', 400),)
             for field, bound in fields:
                 value = row.get(field)
                 if not isinstance(value, str) or not value.strip() or len(value.strip()) > bound:
@@ -363,11 +378,11 @@ def save_guided_deck(service, job, payload, *, partial=False, source_identity=No
     missing = pages.keys() - _covered_pages(record)
     if missing and not partial:
         raise DataError('这些原页缺少去向，请合入相应主题或写明略过原因：' + '、'.join(map(str, sorted(missing)[:12])))
-    draft = guidance_draft_path(service, cid, source['id'])
+    draft = guidance_draft_path(service, cid, source['id'], exclusions)
     if missing:
         atomic_json(draft, record)
     else:
-        path = guidance_path(service, cid, source['id'])
+        path = guidance_path(service, cid, source['id'], exclusions)
         previous = _read_matching(path, source)
         if previous and previous.get('guidance_version') != GUIDANCE_VERSION:
             # Keep the previous authored edition recoverable after the first upgrade.

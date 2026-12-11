@@ -3,7 +3,7 @@ import tempfile
 import unittest
 import zipfile
 
-from good_student.ingest import prepare, split_segments
+from good_student.ingest import extract_content, identify, prepare, split_segments
 from good_student.storage import DataError
 
 
@@ -18,6 +18,18 @@ class InputTest(unittest.TestCase):
         record = split_segments("豆包纪要：老师强调第三章很重要。")[0]
         self.assertNotIn("timestamp", record["locator"])
         self.assertEqual(record["locator"]["paragraph"], 1)
+
+    def test_office_parser_uses_same_bytes_as_archive_even_if_path_changes(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / '讲义.pptx'
+            with zipfile.ZipFile(path, 'w') as package:
+                package.writestr('ppt/slides/slide1.xml',
+                                 '<a:p xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+                                 '<a:t>选中的原稿</a:t></a:p>')
+            record, raw = identify(path, 'material')
+            path.write_bytes(b'file replaced between selection and parsing')
+            extract_content(path, record, raw)
+            self.assertEqual(record['pages'], [{'number': 1, 'text': '选中的原稿'}])
 
     def test_invalid_subtitles_are_refused_without_repair(self):
         for text in ("1\n00:00:09,000 --> 00:00:02,000\nText", "1\nno timing\nText"):

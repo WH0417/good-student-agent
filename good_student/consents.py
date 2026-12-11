@@ -32,18 +32,18 @@ class ConsentManager:
                                                for s in job.get('input_sources', [])))
 
     def describe(self, course_id):
-        self.service.store.read(course_id)
+        self.service.store.course_header(course_id)
         grant = self._read().get(course_id, {})
         return {'allowed': bool(grant.get('allowed')), 'source_count': len(set(grant.get('source_sha256', []))),
                 'destination': self.destination, 'granted_at': grant.get('granted_at')}
 
-    def annotate(self, job):
+    def annotate(self, job, *, course_name=None):
         result = deepcopy(job)
         requires_model = job['kind'] not in ('media', 'slides') and (job['kind'] != 'paper' or bool(job.get('paper_missing')))
         required = requires_model and job['status'] in ('queued', 'waiting_agent') and not self.check(job)
         result['authorization_required'] = required
         result['authorization'] = {'required': required, 'course_id': job['course_id'],
-            'course_name': self.service.store.read(job['course_id'])['course']['name'],
+            'course_name': course_name if course_name is not None else self.service.store.course_header(job['course_id'])['name'],
             'source_count': len(job.get('input_sources', [])),
             'source_names': [s.get('filename') or '课程资料' for s in job.get('input_sources', [])],
             'destination': self.destination,

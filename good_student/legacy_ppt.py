@@ -36,7 +36,7 @@ def _texts(data, start, end, depth=0):
 
 def read_legacy_ppt(path):
     import olefile
-    with olefile.OleFileIO(str(path)) as package:
+    with olefile.OleFileIO(path if hasattr(path, "read") else str(path)) as package:
         data = package.openstream("PowerPoint Document").read()
         user = package.openstream("Current User").read()
     if len(user) < 20:

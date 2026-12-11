@@ -7,8 +7,8 @@ from .media_jobs import needs_recognition, run_media_job, supports_media
 from .storage import DataError, atomic_json, file_lock
 
 
-def retryable_modules(jobs, build):
-    children = [job for job in jobs.list(build['course_id'])
+def retryable_modules(jobs, build, *, snapshot=None):
+    children = [job for job in (snapshot if snapshot is not None else jobs.list(build['course_id']))
                 if job['settings'].get('parent_build_id') == build['id']]
     return [job for job in children if job['status'] == 'failed' or (
         job['status'] == 'partial' and any(step['status'] == 'failed' for step in job.get('steps', [])))]

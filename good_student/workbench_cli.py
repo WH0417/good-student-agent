@@ -23,6 +23,7 @@ def parser():
     open_ui.add_argument('--recording', action='append')
     open_ui.add_argument('--no-browser', action='store_true')
     open_ui.add_argument('--study-locale', choices=('en', 'zh-CN'))
+    commands.add_parser('refresh-shortcut', help='更新当前本地工程的 Windows 桌面快捷方式')
     serving = commands.add_parser('serve')
     serving.add_argument('--port', type=int, default=0)
     for name in ('jobs', 'wait'):
@@ -35,6 +36,7 @@ def parser():
     create.add_argument('--file', action='append', default=[])
     create.add_argument('--source', action='append')
     create.add_argument('--request', default='')
+    create.add_argument('--exam-exclusions', help='本课程不考的范围；留空清除，未指定则沿用已有偏好')
     create.add_argument('--kind', default='build', choices=('build', 'paper', 'media', 'slides', 'slide_explain', 'slide_batch', 'question', 'review', 'challenge'))
     create.add_argument('--settings', type=Path)
     for name in ('claim', 'resume', 'heartbeat', 'release', 'context', 'chapter-context', 'prepare-source', 'checkpoint',
@@ -118,7 +120,8 @@ def compact_context(service, packages, cid, state, job):
     return {
         'job': {k: job.get(k) for k in ('id', 'course_id', 'kind', 'request', 'mode', 'generation_mode',
                                        'score_max', 'passing_score', 'status', 'stage', 'package_id')},
-        'course_name': state['course']['name'], 'sources': sources, 'focus': focus, 'questions': questions,
+        'course_name': state['course']['name'], 'exam_exclusions': job['settings'].get('exam_exclusions', ''),
+        'sources': sources, 'focus': focus, 'questions': questions,
         'handwritten_clues': [
             {k: item.get(k) for k in ('source_id', 'locator', 'topic_guess')}
             for item in state['candidates'].values()
@@ -130,6 +133,7 @@ def compact_context(service, packages, cid, state, job):
         'chapters': [{k: ch.get(k) for k in ('id', 'title', 'source_ids', 'question_count', 'status', 'question_ids')}
                      for ch in manifest.get('chapters', [])],
         'overview_ready': bool(manifest.get('overview_ready')),
+        'comparisons_ready': manifest.get('comparisons_ready'),
     }
 
 
@@ -140,11 +144,19 @@ def _record_chapter_progress(job, manifest):
     if completed < len(chapters):
         job['stage'] = '正在整理章节'
     else:
-        job['stage'] = '准备发布复习包' if manifest.get('overview_ready') else '正在整理总览和知识脉络'
+        ready = manifest.get('overview_ready') and manifest.get('comparisons_ready') is not False
+        job['stage'] = '准备发布复习包' if ready else '正在整理总览和知识总结'
 
 
 def dispatch(args):
     from .workbench import launch, serve, create_job
+    if args.command == 'refresh-shortcut':
+        from .desktop_shortcut import ensure_desktop_shortcut
+        from .workbench import runtime_build_id
+        result = ensure_desktop_shortcut(args.data_dir, build_id=runtime_build_id(), force=True)
+        if not result or result.get('status') == 'failed':
+            raise DataError('无法更新 Windows 桌面快捷方式')
+        return result
     if args.command == 'open':
         return launch(args.data_dir, defaults={'course_id': args.course,
                       'material_directory': args.materials, 'recording_paths': args.recording},
@@ -171,7 +183,10 @@ def dispatch(args):
                 return {'pending': pending, 'jobs': result}
             time.sleep(min(1, max(0, end - time.monotonic())))
     if args.command == 'job-create':
+        if args.exam_exclusions is not None and args.kind != 'build':
+            raise DataError('--exam-exclusions 适用于新课程整理任务')
         job = create_job(service, jobs, {'course_id': args.course, 'files': args.file,
+                         **({'exam_exclusions': args.exam_exclusions} if args.exam_exclusions is not None else {}),
                          'source_ids': args.source, 'request': args.request, 'kind': args.kind,
                          'settings': _json(args.settings) if args.settings else {}})
         if job['kind'] == 'slide_batch' and job['status'] == 'queued':
@@ -194,6 +209,9 @@ def dispatch(args):
             return create_job(service, jobs, {'course_id': cid, 'settings': {'resume_job_id': jid}})
         return jobs.resume(cid, jid)
     job = jobs.read(cid, jid)
+    comparison = job['kind'] == 'question' and 'comparison_action' in job['settings']
+    if comparison and args.command not in ('context', 'heartbeat', 'release', 'checkpoint', 'respond'):
+        raise DataError('重点对比任务请使用 context 读取资料、respond 提交结果')
     if job['kind'] == 'paper' and args.command not in ('context', 'heartbeat', 'release', 'checkpoint', 'paper-save'):
         raise DataError('独立出卷任务只允许读取选中资料和提交补题，不能改动章节或识别结果')
     if job['kind'] == 'slide_explain' and args.command not in ('context', 'heartbeat', 'release', 'checkpoint', 'slide-save'):
@@ -201,11 +219,7 @@ def dispatch(args):
     if args.command == 'chapter-context':
         if not job.get('package_id'):
             raise DataError('任务尚无章节内容')
-        package = packages.read(cid, job['package_id'], preview=True)
-        chapter = next((ch for ch in package['chapters'] if ch['id'] == args.chapter), None)
-        if not chapter:
-            raise DataError('该章尚未完成或不在本任务中')
-        return chapter
+        return packages.read_chapter(cid, job['package_id'], args.chapter)
     if args.command == 'context':
         if job['kind'] == 'slide_explain':
             from .slide_guidance import deck_context
@@ -218,6 +232,12 @@ def dispatch(args):
             ids = [args.source] if args.source else job['source_ids']
             return retrieve_context(service.store, cid, state, ids, args.query, args.budget)
         if args.question_id:
+            if job['kind'] == 'challenge' and job['settings'].get('paper_id'):
+                from .paper_workflow import paper_reference
+                if args.question_id != job['settings'].get('question_id'):
+                    raise DataError('题目不属于本次答案复核')
+                return paper_reference(service, jobs, cid, job['settings']['paper_id'],
+                                       args.question_id, job['settings'].get('reference_version'))
             question = state['questions'].get(args.question_id)
             if not question or question.get('source_id') not in job['source_ids'] or question.get('origin') == 'ai_generated':
                 raise DataError('原题不在本次任务范围内')
@@ -232,6 +252,8 @@ def dispatch(args):
 
             draft = read_draft(service, job)
             return {'missing': draft['missing'], 'reused': len(draft['questions']),
+                    **({'exam_exclusions': draft['exam_exclusions'], 'scope_questions': draft['scope_questions']}
+                       if draft.get('exam_exclusions') else {}),
                     'mode': job['mode'], 'course_name': state['course']['name'],
                     'sample_source_id': draft['exam_source_id'],
                     'sources': [source_summary(state['sources'][sid]) for sid in job['source_ids']]}
@@ -240,13 +262,21 @@ def dispatch(args):
         if args.source:
             if args.source not in job['source_ids']:
                 raise DataError('资料不在本次任务范围内')
-            return service.source_slice(cid, args.source, args.start, args.limit)
+            return service.source_slice(cid, args.source, args.start, args.limit, state=state)
+        if comparison:
+            from .comparison_requests import comparison_context
+            return comparison_context(packages, cid, job, state)
         package = packages.read(cid, job['package_id'], preview=True) if job.get('package_id') else None
         review_attempt = next((a for a in state['attempts'] if a['id'] == job['settings'].get('attempt_id')), None)
         review_question = state['questions'].get(job['settings'].get('question_id'))
         reference_package = (review_attempt or {}).get('reference_package_id') or job['settings'].get('package_id')
         related_chapter = None
-        if reference_package:
+        reference_paper = (review_attempt or {}).get('reference_paper_id') or job['settings'].get('paper_id')
+        if reference_paper:
+            from .paper_workflow import paper_reference
+            review_question = paper_reference(service, jobs, cid, reference_paper, job['settings'].get('question_id'),
+                                              job['settings'].get('reference_version'))
+        elif reference_package:
             reference = packages.read(cid, reference_package)
             if reference:
                 review_question = next((q for q in reference['practice'] if q['id'] == job['settings'].get('question_id')), review_question)
@@ -323,7 +353,9 @@ def dispatch(args):
                 manifest = packages._manifest(cid, owned['package_id'])
             else:
                 plan = _json(args.file)
-                manifest = packages.create(cid, owned, plan['chapters'] if isinstance(plan, dict) else plan)
+                scope = {key: plan[key] for key in ('excluded_chapter_ids', 'excluded_question_ids', 'excluded_focus_ids')
+                         if isinstance(plan, dict) and key in plan}
+                manifest = packages.create(cid, owned, plan['chapters'] if isinstance(plan, dict) else plan, **scope)
                 owned['package_id'] = manifest['id']
             _record_chapter_progress(owned, manifest)
             return manifest
@@ -339,7 +371,10 @@ def dispatch(args):
                 return {'chapter_id': result['id'], 'title': result['title'], 'saved': True}
             if args.command == 'overview-save':
                 item = _json(args.file)
-                result = packages.write_overview(cid, pid, item['overview'], item['mindmap'])
+                if item.get('comparisons') is None and packages._manifest(cid, pid).get('comparisons_ready') is False:
+                    raise DataError('请在概览 JSON 的 comparisons 中一起提交重点对比总结')
+                result = packages.write_overview(cid, pid, item['overview'], item['mindmap'],
+                                                 comparisons=item.get('comparisons'), comparison_note=item.get('comparison_note'))
                 _record_chapter_progress(owned, packages._manifest(cid, pid))
                 return result
             if args.command == 'exam-save':
@@ -359,6 +394,9 @@ def dispatch(args):
             response = {'job_id': jid, 'kind': job['kind'], 'request': job['request'],
                         'text': text, 'at': now(), 'chapter_id': job['settings'].get('chapter_id'),
                         'package_id': job['settings'].get('package_id')}
+            if comparison:
+                from .comparison_requests import save_comparison_response
+                response = save_comparison_response(packages, cid, owned, text)
             atomic_json(service.store.contained(cid, f'jobs/{jid}/response.json'), response)
             owned.update(status='completed', stage='答疑已保存')
             return response

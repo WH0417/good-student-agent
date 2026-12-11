@@ -17,9 +17,11 @@ def needs_recognition(source):
     """Low-confidence text stays reviewable. Retry only genuinely missing work."""
     if source.get('status') == 'complete':
         return False
-    if source.get('status') == 'partial' and source.get('segments'):
+    if source.get('status') == 'partial' and (source.get('segments') or source.get('segment_count')):
         return bool(source.get('failed_ranges') or any(
-            page.get('status') in ('pending', 'failed') for page in source.get('page_results', [])))
+            page.get('status') in ('pending', 'failed') or page.get('method') == 'partial_native_text'
+            or (page.get('status') == 'partial' and page.get('line_count') == 0)
+            for page in source.get('page_results', [])))
     return True
 
 
@@ -94,7 +96,7 @@ def run_media_job(service, jobs, job, stop_event):
             def on_progress(progress):
                 nonlocal last_report
                 step['progress'] = progress
-                if slides and time.monotonic() - last_report < .25:
+                if time.monotonic() - last_report < .25:
                     if stop_event.is_set() or jobs._load(cid, jid)['status'] == 'cancelled':
                         raise DataError('任务已取消')
                     return
@@ -116,7 +118,7 @@ def run_media_job(service, jobs, job, stop_event):
                     from .handwriting import process_handwritten_focus
                     if (integrated and source.get('status') == 'partial' and source.get('segments')
                             and needs_recognition(source)):
-                        service.process_source(cid, sid, on_progress=on_progress)
+                        service.process_source(cid, sid, on_progress=on_progress, retry_missing_only=True)
                     result = process_handwritten_focus(service, cid, sid, on_progress=on_progress,
                                                        whole_image_focus=job['settings'].get('whole_image_focus', False)
                                                        or (integrated and source.get('kind') == 'course_focus'))
@@ -124,7 +126,8 @@ def run_media_job(service, jobs, job, stop_event):
                                                         and source.get('segments')):
                     result = {'source': source, 'reused': True}
                 else:
-                    result = service.process_source(cid, sid, on_progress=on_progress)
+                    options = {'retry_missing_only': True} if integrated else {}
+                    result = service.process_source(cid, sid, on_progress=on_progress, **options)
                 status = result['source']['status']
                 step['status'] = {'complete': 'completed', 'partial': 'partial'}.get(status, 'failed')
                 warnings = result['source'].get('warnings') or []

@@ -1,4 +1,4 @@
-"""Install the Windows desktop entry on the first successful workbench launch."""
+"""Keep the Windows desktop entry pointed at the current workbench and course data."""
 import ctypes
 import json
 import os
@@ -33,9 +33,12 @@ _SAVE_LINK = """
 $ErrorActionPreference = 'Stop'
 [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
 $shell = New-Object -ComObject WScript.Shell
-for ($n = 1; $n -le 100; $n++) {
-    $name = $env:GS_LINK_NAME
-    if ($n -gt 1) { $name += ' (' + $n + ')' }
+$names = @(
+    $env:GS_LINK_OLD_NAME
+    $env:GS_LINK_NAME
+    foreach ($n in 2..100) { $env:GS_LINK_NAME + ' (' + $n + ')' }
+) | Where-Object { $_ } | Select-Object -Unique
+foreach ($name in $names) {
     $path = Join-Path $env:GS_LINK_DESKTOP ($name + '.lnk')
     $exists = Test-Path -LiteralPath $path
     if ($exists -and -not (Test-Path -LiteralPath $path -PathType Leaf)) { continue }
@@ -43,7 +46,8 @@ for ($n = 1; $n -le 100; $n++) {
     if ($exists) {
         $ours = $link.TargetPath -eq $env:GS_LINK_TARGET -and
                 (-not $link.Arguments -or $link.Arguments -eq $env:GS_LINK_ARGS)
-        $moved = $name -eq $env:GS_LINK_OLD_NAME -and $link.TargetPath -eq $env:GS_LINK_OLD_TARGET
+        $moved = $name -eq $env:GS_LINK_OLD_NAME -and $link.TargetPath -eq $env:GS_LINK_OLD_TARGET -and
+                 ($env:GS_LINK_HAS_OLD_ARGS -ne '1' -or $link.Arguments -eq [string]$env:GS_LINK_OLD_ARGS)
         if (-not ($ours -or $moved)) { continue }
     }
     $link.TargetPath = $env:GS_LINK_TARGET
@@ -72,7 +76,7 @@ def _saved_entry(marker):
     return {}
 
 
-def ensure_desktop_shortcut(data_dir):
+def ensure_desktop_shortcut(data_dir, *, build_id=None, force=False):
     if sys.platform != "win32":
         return None
     try:
@@ -80,27 +84,32 @@ def ensure_desktop_shortcut(data_dir):
         marker = profile / "desktop-shortcut.json"
         with file_lock(profile / "desktop-shortcut.lock", timeout=12):
             saved = _saved_entry(marker)
-            if saved and Path(saved["target"]).is_file():
-                return None
             desktop = _desktop_directory()
-            if saved and not (desktop / (saved["name"] + ".lnk")).exists():
-                return None  # Respect a shortcut the learner removed.
             launcher, icon = _assets()
             if not desktop.is_dir() or not launcher.is_file() or not icon.is_file():
                 raise OSError("缺少桌面目录、启动文件或图标")
             data = Path(data_dir).resolve()
             # Pin the actual data directory when the skill lives outside the course project.
             args = "" if data == launcher.parent / "data" else f'"{data}"'
+            desired = {"target": str(launcher), "icon": str(icon), "arguments": args,
+                       "build_id": build_id if build_id is not None else saved.get("build_id")}
+            if saved and not force:
+                if not (desktop / (saved["name"] + ".lnk")).exists():
+                    return None  # Respect a learner's removal until they explicitly request a shortcut.
+                if all(key in saved and saved[key] == value for key, value in desired.items()):
+                    return None
             powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
             result = subprocess.run(
                 [str(powershell), "-NoProfile", "-NonInteractive", "-Command", _SAVE_LINK],
                 env={**os.environ, "GS_LINK_DESKTOP": str(desktop), "GS_LINK_TARGET": str(launcher),
                      "GS_LINK_ICON": str(icon), "GS_LINK_ARGS": args, "GS_LINK_NAME": NAME,
-                     "GS_LINK_OLD_NAME": saved.get("name", ""), "GS_LINK_OLD_TARGET": saved.get("target", "")},
+                     "GS_LINK_OLD_NAME": saved.get("name", ""), "GS_LINK_OLD_TARGET": saved.get("target", ""),
+                     "GS_LINK_OLD_ARGS": saved.get("arguments", ""),
+                     "GS_LINK_HAS_OLD_ARGS": "1" if "arguments" in saved else "0"},
                 capture_output=True, timeout=10, check=True, encoding="utf-8",
                 creationflags=subprocess.CREATE_NO_WINDOW)
             notice = json.loads(result.stdout)
-            atomic_json(marker, {"target": str(launcher), "name": notice["name"]})
+            atomic_json(marker, {**desired, "name": notice["name"]})
             # Ask Explorer to refresh just this icon after updating an older shortcut.
             link_path = ctypes.c_wchar_p(str(desktop / (notice["name"] + ".lnk")))
             ctypes.windll.shell32.SHChangeNotify(0x2000, 0x0005, link_path, None)

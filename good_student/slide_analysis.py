@@ -40,8 +40,10 @@ def _cache_path(service, cid, sid):
     return service.store.contained(cid, f'processing/{sid}/slide_analysis.json')
 
 
-def guidance_path(service, cid, sid):
-    return service.store.contained(cid, f'processing/{sid}/slide_guidance.json')
+def guidance_path(service, cid, sid, exclusions='', *, draft=False):
+    suffix = '_' + sha256(exclusions.encode('utf-8')).hexdigest() if exclusions else ''
+    stem = 'slide_guidance_draft' if draft else 'slide_guidance'
+    return service.store.contained(cid, f'processing/{sid}/{stem}{suffix}.json')
 
 
 def _read_matching(path, source):
@@ -70,26 +72,26 @@ def has_cached_deck(service, cid, source):
     return _cached_deck(service, cid, source) is not None
 
 
-def _lesson_content(service, cid, source):
+def _lesson_content(service, cid, source, exclusions=''):
     from .slide_guidance import _read_guidance_draft, readable_lessons
 
-    saved = _read_matching(guidance_path(service, cid, source['id']), source)
+    saved = _read_matching(guidance_path(service, cid, source['id'], exclusions), source)
     lessons = readable_lessons(source, saved or {})
     if lessons['guidance_ready']:
         return lessons
-    draft = _read_guidance_draft(service, cid, source)
+    draft = _read_guidance_draft(service, cid, source, exclusions)
     return readable_lessons(source, draft) if draft else lessons
 
 
 def read_guided_deck(service, cid, sid):
     state = service.store.read(cid)
     source = state['sources'].get(sid)
-    return _lesson_content(service, cid, source)['guided'] if source and presentation_format(source, service.store, cid) else []
+    return _lesson_content(service, cid, source, state['course'].get('exam_exclusions', ''))['guided'] if source and presentation_format(source, service.store, cid) else []
 
 
-def _with_guidance(service, cid, source, deck):
+def _with_guidance(service, cid, source, deck, exclusions=''):
     return {**deck, 'format': presentation_format(source, service.store, cid),
-            **_lesson_content(service, cid, source)}
+            **_lesson_content(service, cid, source, exclusions)}
 
 
 def _lines(text):
@@ -256,7 +258,7 @@ def _fallback_summary(state, ids):
     return points, refs
 
 
-def _focus_summary(state, ids, plan, chapter, *, include_example):
+def _focus_summary(state, ids, plan, chapter, *, include_example, use_source_fallback=True):
     confirmed, refs = _confirmed_points(state, ids, plan, chapter)
     sections = [{'items': confirmed}] if confirmed else []
     if chapter and str(chapter.get('summary') or '').strip():
@@ -270,7 +272,7 @@ def _focus_summary(state, ids, plan, chapter, *, include_example):
         pitfalls = [f'- {_short(str(item), 150)}' for item in chapter.get('pitfalls', [])[:3]]
         if pitfalls:
             sections.append({'heading': '易混点', 'text': '\n'.join(pitfalls)})
-    else:
+    elif use_source_fallback:
         points, evidence = _fallback_summary(state, ids)
         if points:
             sections.append({'heading': '资料中的复习线索', 'text': '\n'.join(points)})
@@ -310,7 +312,12 @@ def chapter_insights(service, cid, package_id=None, chapter_id=None):
                 bound_sources[b['source_id']] = {**source, 'pages': [
                     p for p in source.get('pages', []) if b['start_page'] <= p['number'] <= b['end_page']]}
         summary_state = {**state, 'sources': bound_sources}
-    focus = _focus_summary(summary_state, scope, plan, chapter, include_example=mode == 'high')
+    exclusions = (manifest if manifest else state['course']).get('exam_exclusions', '')
+    if manifest and manifest.get('excluded_focus_ids'):
+        omitted = set(manifest['excluded_focus_ids'])
+        summary_state = {**summary_state, 'focus': {fid: item for fid, item in state['focus'].items() if fid not in omitted}}
+    focus = _focus_summary(summary_state, scope, plan, chapter, include_example=mode == 'high',
+                           use_source_fallback=not exclusions)
     slides = {'status': 'hidden', 'decks': []}
     if mode == 'high':
         deck_ids = scope if bindings is None else [b['source_id'] for b in bindings if b['format'] != 'book']
@@ -329,7 +336,7 @@ def chapter_insights(service, cid, package_id=None, chapter_id=None):
                     # the background page-index task finishes first.
                     cached = {'source_id': source['id'], 'filename': source['filename'],
                               'pages': [_card(source, page) for page in source['pages']]}
-                deck = _with_guidance(service, cid, source, cached)
+                deck = _with_guidance(service, cid, source, cached, exclusions)
                 bounds = next((b for b in bindings or [] if b['source_id'] == source['id']
                                and 'start_page' in b), None)
                 if bounds:

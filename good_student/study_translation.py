@@ -32,7 +32,7 @@ _LITERAL = re.compile(r"(```[^\n]*\n[\s\S]*?(?:```|\Z)|~~~[^\n]*\n[\s\S]*?(?:~~~
                       r"\$\$[\s\S]+?\$\$|\$[^\s$](?:[^$\n]*?[^\s$])?\$|"
                       r"\]\([^()\n]+\)|!?\[|\]|https?://[\x21-\x7e]+|"
                       r"(?:[A-Za-z]:\\|/)(?:[A-Za-z0-9_.~+-]+[\\/])*[A-Za-z0-9_.~+-]+|"
-                      r"(?m:^[ \t]*(?:#{1,6} |[>*+-] |\d+[.)] ))|\*\*|__|\|"
+                      r"(?m:^[ \t]*(?:#{1,6} |[>*+-] |\d+[.)] ))|\*\*|__|\||▶\ufe0f?"
                       r"|\r\n|\r|\n)")
 _CODE_LINE = re.compile(r"^(?:[$#>]\s+\S|(?:SELECT|INSERT INTO|UPDATE\s+\w+\s+SET|CREATE TABLE|"
                         r"DELETE FROM)\s+|(?:sudo\s+)?(?:ls|chmod|chown|grep|cat|cd|mv|cp|rm|mkdir|"

@@ -14,6 +14,7 @@
   <script src="/app.js" defer></script>
 </head>
 <body>
+  <a class="skip-link" href="#main">跳到主要内容</a>
   <div class="app-shell">
     <aside id="workbench-sidebar" class="sidebar" aria-label="工作台导航">
       <a class="brand" href="#overview" aria-label="好学生复习工作台首页">
@@ -31,7 +32,11 @@
       <header class="topbar">
         <button id="sidebar-toggle" class="icon-button" type="button" aria-controls="workbench-sidebar" aria-expanded="true" aria-label="收起功能区" title="收起功能区"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" aria-hidden="true"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="M9 4v16"/></svg></button>
         <div class="breadcrumb"><span>学习空间</span><span aria-hidden="true">/</span><strong id="breadcrumb-course">我的课程</strong></div>
-        <form id="search-form" class="global-search" role="search"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg><input id="global-search" type="search" placeholder="搜索知识点、章节、重点…" autocomplete="off" aria-label="搜索当前课程"><kbd>Enter</kbd></form>
+        <form id="search-form" class="global-search" role="search">
+          <input id="global-search" type="search" placeholder="搜索课程" autocomplete="off" enterkeyhint="search" aria-label="搜索当前课程">
+          <button type="submit" class="global-search-submit" aria-label="搜索" title="搜索"><svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5"/><path d="m16 16 5 5"/></svg></button>
+        </form>
+        <span id="search-status" class="sr-only" role="status"></span>
         <button id="language-toggle" class="button secondary small" type="button" lang="en" aria-label="Switch to English">English</button>
         <button id="refresh-button" class="icon-button refresh-button" title="刷新课程" aria-label="刷新课程">↻</button>
       </header>
@@ -47,36 +52,36 @@
       <main id="main" tabindex="-1">
         <div class="loading-screen"><div class="spinner"></div><p>正在打开学习空间…</p></div>
       </main>
-      <footer class="workspace-footer"><span id="connection-state">正在连接本地服务</span></footer>
+      <footer class="workspace-footer"><span id="connection-state">正在连接本地服务</span> <small id="build-id" translate="no"></small></footer>
     </div>
   </div>
   <dialog id="course-dialog" aria-labelledby="dialog-title">
     <form id="course-form" class="dialog-body">
       <div class="section-heading"><h2 id="dialog-title">新建课程</h2><button id="close-dialog" type="button" class="icon-button" aria-label="关闭">×</button></div>
-      <label class="field-label" for="new-course-name">课程名称</label><input id="new-course-name" name="name" placeholder="例如：数据结构与算法" maxlength="120" required autocomplete="off">
+      <label class="field-label" for="new-course-name">课程名称</label><input id="new-course-name" name="name" placeholder="例如：数据结构与算法" maxlength="120" required autocomplete="off" autofocus>
       <label class="field-label" for="new-course-mode">复习模式</label><select id="new-course-mode" name="mode"><option value="high">全面模式</option><option value="pass">速通模式</option></select>
       <div class="form-grid"><label>卷面满分<input name="score_max" type="number" min="1" step="any" value="100" required></label><label>卷面及格线<input name="passing_score" type="number" min="1" step="any" value="60" required></label></div>
       <p id="course-form-error" class="error-text" role="alert"></p>
       <div class="dialog-actions"><button type="button" id="cancel-course" class="button secondary">取消</button><button type="submit" class="button primary">创建课程</button></div>
     </form>
   </dialog>
-  <dialog id="consent-dialog" aria-labelledby="consent-title">
+  <dialog id="consent-dialog" aria-labelledby="consent-title" aria-describedby="consent-description">
     <div class="dialog-body">
       <h2 id="consent-title">允许 Codex 处理本课程资料？</h2>
-      <p class="consent-description">使用已登录 Codex（OpenAI）分析本课程选中资料及必要学习记录。</p>
+      <p id="consent-description" class="consent-description">使用已登录 Codex（OpenAI）分析本课程选中资料及必要学习记录。</p>
       <div id="consent-scope" class="consent-scope"></div>
       <p class="settings-description">仅记住本课程这些资料；新增资料或换课程需再次确认。</p>
       <p id="consent-error" class="error-text" role="alert"></p>
-      <div class="dialog-actions"><button id="consent-later" type="button" class="button secondary">暂不授权</button><button id="consent-allow" type="button" class="button primary">允许并开始</button></div>
+      <div class="dialog-actions"><button id="consent-later" type="button" class="button secondary" autofocus>暂不授权</button><button id="consent-allow" type="button" class="button primary">允许并开始</button></div>
     </div>
   </dialog>
-  <dialog id="revoke-consent-dialog" aria-labelledby="revoke-consent-title">
+  <dialog id="revoke-consent-dialog" aria-labelledby="revoke-consent-title" aria-describedby="revoke-consent-description">
     <div class="dialog-body">
       <h2 id="revoke-consent-title">撤销本课程授权？</h2>
       <p id="revoke-consent-description" class="consent-description"></p>
       <p class="settings-description">撤销后，后续 Codex 处理需要重新授权。</p>
       <p id="revoke-consent-error" class="error-text" role="alert"></p>
-      <div class="dialog-actions"><button id="revoke-consent-cancel" type="button" class="button secondary">保留授权</button><button id="revoke-consent-confirm" type="button" class="button danger">撤销授权</button></div>
+      <div class="dialog-actions"><button id="revoke-consent-cancel" type="button" class="button secondary" autofocus>保留授权</button><button id="revoke-consent-confirm" type="button" class="button danger">撤销授权</button></div>
     </div>
   </dialog>
   <dialog id="missing-slides-dialog" aria-labelledby="missing-slides-title">
@@ -87,5 +92,6 @@
     </div>
   </dialog>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+  <div id="job-updates" class="sr-only" role="status" aria-live="polite"></div>
 </body>
 </html>

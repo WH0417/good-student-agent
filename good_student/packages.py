@@ -32,11 +32,28 @@ def _strings(value, label, allow_empty=False):
     return result
 
 
+def excluded_ids(value, allowed, scope):
+    ids = _strings(value, '排除编号', allow_empty=True)
+    if ids and (not scope or not set(ids).issubset(allowed)):
+        raise DataError('排除编号须来自本轮资料，且任务已指定不考范围')
+    return ids
+
+
 def _mindmap(value, label):
     text = _text(value, label, 10)
     if not re.match(r"^(?:mindmap|flowchart|graph)\b", text):
         raise DataError(f"{label}应为Mermaid导图源码")
     return text
+
+
+def answer_basis_label(question, *, english=False):
+    if question.get('answer_basis') == 'insufficient_material' or question.get('answer_status') in ('needs_support', 'pending_generation'):
+        return 'Insufficient evidence' if english else '资料依据不足'
+    if question.get('answer_basis') == 'source_answer':
+        return 'Answer supplied by the source' if english else '资料原答案'
+    if question.get('answer_basis') == 'course_material':
+        return 'Derived from course materials' if english else '依据本课程资料整理'
+    return 'Evidence unverified' if english else '答案依据待核对'
 
 
 def _sources(item):
@@ -97,6 +114,25 @@ def _position(locator):
     return "，".join(parts) or "未提供细分位置"
 
 
+def _comparisons_markdown(items):
+    def table_row(cells):
+        return "| " + " | ".join(" ".join(cell.splitlines()).replace("|", "\\|") for cell in cells) + " |"
+
+    lines = ["# 重点对比总结"]
+    for item in items:
+        lines.extend(["", "## " + item["title"], "", item["summary"], "",
+                      table_row(["比较维度", *item["concepts"]]), table_row(["---"] * (1 + len(item["concepts"])))])
+        for row in item["rows"]:
+            dimension = " · ".join(filter(None, (row.get("group"), row["dimension"])))
+            lines.append(table_row([dimension, *row["values"]]))
+        for field, title in (("example", "例子"), ("pitfall", "易混点")):
+            if item.get(field):
+                lines.extend(["", "### " + title, "", item[field]])
+        lines.extend(["", "### 资料引用", ""])
+        lines.extend(f"- {ref['filename']} · {_position(ref['locator'])}" for ref in item["source_refs"])
+    return "\n".join(lines) + "\n"
+
+
 def _without_credentials(value):
     """Export learning content, never executor/session credential metadata."""
     if isinstance(value, dict):
@@ -118,7 +154,7 @@ class PackageManager:
         self.store = service.store
 
     def _root(self, course_id):
-        self.store.read(course_id)
+        self.store.course_header(course_id)
         return self.store.contained(course_id, "packages")
 
     def _directory(self, course_id, package_id):
@@ -147,14 +183,23 @@ class PackageManager:
         self._chapter_id(chapter_id)
         return self.store.contained(course_id, f"packages/{package_id}/chapters/{chapter_id}.{suffix}")
 
-    def create(self, course_id, job, chapters):
+    def create(self, course_id, job, chapters, *, excluded_chapter_ids=None, excluded_question_ids=None, excluded_focus_ids=None):
         state = self.store.read(course_id)
         if not isinstance(job, dict) or job.get("course_id") != course_id:
             raise DataError("任务不属于当前课程")
         source_ids = _strings(job.get("source_ids", []), "选定资料")
         if any(sid not in state["sources"] for sid in source_ids):
             raise DataError("选定资料不属于当前课程")
-        if not isinstance(chapters, list) or not chapters:
+        scope = job.get('settings', {}).get('exam_exclusions', '')
+        materials = material_chapters(self.store, course_id, state, source_ids)
+        original_ids = [qid for qid, q in state['questions'].items()
+                        if q.get('origin') != 'ai_generated' and q.get('source_id') in source_ids]
+        def checked(ids, allowed):
+            return excluded_ids([] if ids is None else ids, allowed, scope)
+        omitted_chapters = checked(excluded_chapter_ids, {m['id'] for m in materials})
+        omitted_questions = checked(excluded_question_ids, set(original_ids))
+        omitted_focus = checked(excluded_focus_ids, {f['id'] for f in self._current_focus(state, set(source_ids))})
+        if not isinstance(chapters, list) or (not chapters and not scope):
             raise DataError("请先列出本次需要生成的章节")
         plans, seen = [], set()
         for chapter in chapters:
@@ -172,7 +217,12 @@ class PackageManager:
                 raise DataError("每章练习数量应为1到100")
             plans.append({"id": identifier, "title": _text(chapter.get("title"), "章节标题"),
                           "source_ids": ids, "question_count": count, "status": "pending"})
-        bind_plan(plans, material_chapters(self.store, course_id, state, source_ids))
+        if seen.intersection(omitted_chapters):
+            raise DataError('章节不能同时列为备考和不考')
+        included = [m for m in materials if m['id'] not in omitted_chapters]
+        if materials and not included and plans:
+            raise DataError('所有材料章节已排除，请核对章节计划')
+        bind_plan(plans, included)
         package_id = "pkg_" + uuid.uuid4().hex[:12]
         snapshots = [{"id": sid, "sha256": state["sources"][sid].get("sha256"),
                       "filename": state["sources"][sid].get("filename"),
@@ -185,17 +235,25 @@ class PackageManager:
                     "course_name": state["course"]["name"], "mode": job.get("mode") or state["course"]["mode"],
                     "score_max": job.get("score_max", state["course"]["score_max"]),
                     "passing_score": job.get("passing_score", state["course"]["passing_score"]),
-                    "status": "building", "chapters": plans, "source_ids": source_ids,
+                    "status": "building", "chapters": plans, "source_ids": source_ids, "comparisons_ready": False,
                     "input_sources": snapshots, "created_at": now(), "updated_at": now(), "warnings": [],
-                    "original_question_ids": [qid for qid, q in state["questions"].items()
-                                              if q.get("origin") != "ai_generated" and q.get("source_id") in source_ids]}
+                    "original_question_ids": [qid for qid in original_ids if qid not in omitted_questions]}
+        if scope:
+            scoped_out = {sid for material in materials if material['id'] in omitted_chapters for sid in material['source_ids']}
+            scoped_out.update(q['source_id'] for qid, q in state['questions'].items() if qid in omitted_questions
+                              and state['sources'][q['source_id']].get('kind') in ('exam', 'exercise'))
+            scoped_out.difference_update(sid for material in included for sid in material['source_ids'])
+            scoped_out.difference_update(state['questions'][qid]['source_id'] for qid in manifest['original_question_ids'])
+            manifest.update(exam_exclusions=scope, excluded_chapter_ids=omitted_chapters,
+                            excluded_question_ids=omitted_questions, excluded_focus_ids=omitted_focus,
+                            excluded_source_ids=sorted(scoped_out))
         with file_lock(self._root(course_id) / ".packages.lock"):
             directory = self._directory(course_id, package_id)
             directory.mkdir(parents=True, exist_ok=False)
             atomic_json(directory / "manifest.json", manifest)
             atomic_json(self._root(course_id) / "latest.json", {"package_id": package_id, "updated_at": now()})
             atomic_json(directory / "focus.json", [deepcopy(f) for f in state["focus"].values()
-                                                   if f.get("status", "active") == "active"
+                                                   if f.get("status", "active") == "active" and f["id"] not in omitted_focus
                                                    and (f.get("source_type") == "user_designated"
                                                         or any(e.get("source_id") in source_ids for e in f.get("evidence", [])))])
         return manifest
@@ -290,6 +348,11 @@ class PackageManager:
         question = deepcopy(question)
         source_answer = question.get('answer_origin') == 'source'
         raw_refs = item.get('answer_source_refs') or item.get('source_refs')
+        allowed = manifest if source_answer else plan
+        # Older producers used answer_source_refs for all the material consulted.
+        # With a printed answer these references may support the explanation only.
+        explanation_refs = item.get('explanation_source_refs', raw_refs if source_answer else None)
+        supporting = self._check_refs(state, manifest, allowed, explanation_refs) if explanation_refs else []
         if source_answer:
             sid = question.get('answer_source_id') or question.get('source_id')
             position = question.get('answer_source') or question.get('source') or {}
@@ -300,17 +363,28 @@ class PackageManager:
                 locator[kind] = locator.pop('page')
             if sid and locator:
                 raw_refs = [{'source_id': sid, 'locator': locator}]
-            elif not raw_refs:
-                raw_refs = [r for r in chapter_refs if r['source_id'] == sid]
+                refs = self._check_refs(state, manifest, allowed, raw_refs)
+            else:
+                refs = [{'source_id': sid, 'filename': state['sources'][sid]['filename'],
+                         'locator': {}, 'position_pending': True}]
             question['answer_basis'] = 'source_answer'
+            question['answer_reference_precision'] = 'specific' if locator else 'file'
         else:
             question['answer_basis'] = ('insufficient_material'
                                         if not question.get('answer') or item.get('answer_basis') == 'insufficient_material'
                                         else 'course_material')
-        allowed = {'source_ids': manifest['source_ids']} if source_answer else plan
-        refs = self._check_refs(state, manifest, allowed, raw_refs or chapter_refs)
+            refs = self._check_refs(state, manifest, allowed, raw_refs or chapter_refs)
+            question['answer_reference_precision'] = 'specific' if raw_refs else 'chapter'
         question['answer_source_refs'] = refs
-        question['answer_reference_precision'] = 'specific' if raw_refs else 'chapter'
+        question.pop('explanation_source_refs', None)
+        if supporting and question.get('answer_status') != 'needs_review':
+            extra = []
+            precise_refs = refs if question['answer_reference_precision'] != 'chapter' else []
+            for ref in supporting:
+                if not any(r['source_id'] == ref['source_id'] and r['locator'] == ref['locator'] for r in precise_refs + extra):
+                    extra.append(ref)
+            if extra:
+                question['explanation_source_refs'] = extra
         if question['answer_reference_precision'] == 'chapter':
             question['answer_note'] = (question.get('answer_note', '') + ' 当前列出章节级资料出处，具体知识位置仍需核对。').strip()
         if question['answer_basis'] == 'insufficient_material':
@@ -327,6 +401,8 @@ class PackageManager:
                 raise DataError("重点方法必须是对象")
             title = _text(item.get("topic_title"), "方法知识点")
             ids = _strings(item.get("focus_ids", []), "方法重点关联", allow_empty=True)
+            if set(ids).intersection(manifest.get('excluded_focus_ids', [])):
+                raise DataError('例题方法引用了本轮排除的重点')
             refs = self._check_refs(state, manifest, plan, item.get("source_refs") or default_refs)
             focus = []
             for fid in ids:
@@ -399,13 +475,20 @@ class PackageManager:
             if not isinstance(raw_questions, list) or len(raw_questions) < plan["question_count"]:
                 raise DataError(f"本章需要至少{plan['question_count']}道含答案和解析的练习")
             prepared = []
+            excluded = set(manifest.get('excluded_question_ids', []))
             for item in raw_questions:
                 question, generated = self._prepare_question(state, manifest, plan, item)
+                if question['id'] in excluded or excluded.intersection(question.get('reference_ids', [])):
+                    raise DataError('本题或其变式原题已列入本轮不考范围')
                 if isinstance(item.get("focus_title"), str) and 1 < len(item["focus_title"].strip()) <= 48:
                     question["focus_title"] = item["focus_title"].strip()
                 question = self._answer_evidence(state, manifest, plan, question, item, chapter['source_refs'])
                 question['focus_ids'] = validate_question_links(item, question, state, manifest['source_ids'], plan['source_ids'])
+                excluded_focus = set(manifest.get('excluded_focus_ids', []))
+                if excluded_focus.intersection(item.get('focus_ids', [])):
+                    raise DataError('练习引用了本轮排除的重点')
                 question.update(question_evidence(question, state, manifest['source_ids']))
+                question['focus_ids'] = [fid for fid in question['focus_ids'] if fid not in excluded_focus]
                 prepared.append((_flag_visible_answer(question), generated))
             if len({q["id"] for q, _ in prepared}) != len(prepared):
                 raise DataError("本章存在重复练习")
@@ -428,13 +511,78 @@ class PackageManager:
             self._write_indexes(course_id, package_id, state=state)
             return chapter
 
-    def write_overview(self, course_id, package_id, overview, mindmap):
+    def validate_comparisons(self, course_id, manifest, items, *, state=None):
+        if not isinstance(items, list):
+            raise DataError("comparisons 应为重点对比列表")
+        if not items:
+            return []
+        state = self.store.read(course_id) if state is None else state
+        scope = set(manifest["source_ids"]).difference(manifest.get("excluded_source_ids", []))
+        excluded_ranges = {}
+        if manifest.get("excluded_chapter_ids"):
+            excluded = set(manifest["excluded_chapter_ids"])
+            for chapter in material_chapters(self.store, course_id, state, manifest["source_ids"]):
+                if chapter["id"] in excluded:
+                    for binding in chapter["material_bindings"]:
+                        if "start_page" in binding:
+                            excluded_ranges.setdefault(binding["source_id"], []).append((binding["start_page"], binding["end_page"]))
+        result, ids = [], set()
+        for item in items:
+            if not isinstance(item, dict):
+                raise DataError("每组重点对比应为对象")
+            identifier = _text(item.get("id"), "对比编号")
+            if identifier in ids or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,63}", identifier):
+                raise DataError("对比编号应唯一，由字母、数字、短横线或下划线组成")
+            ids.add(identifier)
+            concepts = _strings(item.get("concepts"), "对比对象")
+            if len(concepts) < 2 or len(concepts) != len(item["concepts"]):
+                raise DataError("每组对比至少需要两个名称不同的对象")
+            rows, dimensions = [], set()
+            if not isinstance(item.get("rows"), list) or not item["rows"]:
+                raise DataError("重点对比缺少维度行")
+            for row in item["rows"]:
+                if not isinstance(row, dict):
+                    raise DataError("对比维度行应为对象")
+                group = _text(row["group"], "对比视角") if row.get("group") else ""
+                dimension = _text(row.get("dimension"), "对比维度")
+                if (group, dimension) in dimensions:
+                    raise DataError("同一视角下的对比维度重复")
+                dimensions.add((group, dimension))
+                values = row.get("values")
+                if not isinstance(values, list) or len(values) != len(concepts):
+                    raise DataError("每个对比维度必须逐项对应全部对象")
+                rows.append({**({"group": group} if group else {}), "dimension": dimension,
+                             "values": [_text(value, "对比内容") for value in values]})
+            refs = self._check_refs(state, manifest, {"source_ids": scope}, item.get("source_refs"))
+            for ref in refs:
+                locator = ref["locator"]
+                page = locator.get("slide") or locator.get("page") or locator.get("text_block")
+                if page and any(start <= page <= end for start, end in excluded_ranges.get(ref["source_id"], ())):
+                    raise DataError("重点对比引用了已排除的章节页码")
+            comparison = {"id": identifier, "title": _text(item.get("title"), "对比标题"),
+                          "summary": _text(item.get("summary"), "对比结论"), "concepts": concepts,
+                          "rows": rows, "source_refs": refs}
+            for field, label in (("example", "对比例子"), ("pitfall", "易混点")):
+                if item.get(field):
+                    comparison[field] = _text(item[field], label)
+            result.append(comparison)
+        return result
+
+    def write_overview(self, course_id, package_id, overview, mindmap, *, comparisons=None, comparison_note=None):
         overview, mindmap = _text(overview, "全科概览", 20), _mindmap(mindmap, "全科导图")
         with file_lock(self._root(course_id) / ".packages.lock"):
             manifest = self._manifest(course_id, package_id)
             if manifest["status"] == "complete":
                 raise DataError("已发布的完整复习包不可修改，请创建新版本")
             directory = self._directory(course_id, package_id)
+            if comparisons is not None:
+                validated = self.validate_comparisons(course_id, manifest, comparisons)
+                if not validated:
+                    manifest["comparison_note"] = _text(comparison_note, "本轮资料缺少可比内容的原因")
+                else:
+                    manifest.pop("comparison_note", None)
+                atomic_json(directory / "comparisons.json", validated)
+                manifest["comparisons_ready"] = True
             _atomic_text(directory / "overview.md", overview + "\n")
             _atomic_text(directory / "mindmap.mmd", mindmap + "\n")
             manifest["overview_ready"] = True
@@ -449,7 +597,8 @@ class PackageManager:
                 raise DataError('已发布的完整复习包不可修改，请创建新版本')
             state = self.store.read(course_id)
             chapters = self._read_chapters(course_id, manifest, state=state)
-            exam = validate_mock_exam(content, state, manifest, chapters, self._check_refs)
+            exam = validate_mock_exam(content, state, manifest, chapters, self._check_refs,
+                                      excluded_originals=manifest.get('excluded_question_ids', []))
             directory = self._directory(course_id, package_id)
             atomic_json(directory / 'mock_exam.json', exam)
             manifest.update(mock_exam_ready=True, updated_at=now())
@@ -482,17 +631,24 @@ class PackageManager:
                         if plan['status'] == 'complete')
         return chapter_directory(self.store, course_id, state, manifest, chapters)
 
-    def _read_chapters(self, course_id, manifest, state=None):
+    def _read_chapters(self, course_id, manifest, state=None, *, question_ids=None):
         from .challenges import AnswerReviewManager
         state = self.store.read(course_id) if state is None else state
         canonical_questions = state['questions']
         live_focus = state['focus']
         reviews = AnswerReviewManager(self.service)
+        has_reviews = (self._directory(course_id, manifest['id']) / 'reviews').is_dir()
         chapters = []
         for plan in manifest["chapters"]:
             if plan["status"] != "complete":
                 continue
+            if question_ids is not None and plan.get('question_ids') and question_ids.isdisjoint(plan['question_ids']):
+                continue
             chapter = self._saved_chapter(course_id, manifest['id'], plan)
+            if question_ids is not None:
+                chapter['questions'] = [q for q in chapter['questions'] if q['id'] in question_ids]
+                if not chapter['questions']:
+                    continue
             for question in chapter['questions']:
                 canonical = canonical_questions.get(question['id'], {})
                 original_answer = canonical.get('answer')
@@ -503,7 +659,7 @@ class PackageManager:
                                     answer_origin='not_provided', answer_status='needs_support',
                                     answer_basis='insufficient_material', answer_source=None, answer_source_id=None,
                                     answer_source_refs=[], original_reference_answer=None)
-                    for key in ('candidate_answer', 'candidate_explanation', 'answer_note'):
+                    for key in ('candidate_answer', 'candidate_explanation', 'answer_note', 'explanation_source_refs'):
                         question.pop(key, None)
                 if (canonical.get('origin') != 'ai_generated' and original_answer is not None
                         and answer_sid in manifest['source_ids']
@@ -513,12 +669,19 @@ class PackageManager:
                                     original_reference_answer=deepcopy(original_answer), answer_origin='source',
                                     answer_status='needs_review', answer_basis='source_answer',
                                     explanation=canonical.get('explanation') or '旧版解析与资料答案存在分歧，保留资料原答案，等待质疑复核。')
-            chapter["questions"] = [reviews.overlay(course_id, manifest["id"], q) for q in chapter["questions"]]
+                    question.pop('explanation_source_refs', None)
+            chapter["questions"] = [reviews.overlay(course_id, manifest["id"], q) if has_reviews else _flag_visible_answer(q)
+                                    for q in chapter["questions"]]
             for question in chapter['questions']:
                 if question.get('answer_review'):
-                    question['answer_source_refs'] = question['answer_review']['source_refs']
-                    question['answer_basis'] = 'course_material'
-                    question['answer_reference_precision'] = 'specific'
+                    official = canonical_questions.get(question['id'], {})
+                    kept_source = (official.get('origin') != 'ai_generated' and official.get('answer') is not None
+                                   and (official.get('answer_source_id') or official.get('source_id')) in manifest['source_ids']
+                                   and question['answer'] == official['answer'])
+                    if not kept_source or not question.get('answer_source_refs'):
+                        question['answer_source_refs'] = question['answer_review']['source_refs']
+                        question['answer_reference_precision'] = 'specific'
+                    question['answer_basis'] = 'source_answer' if kept_source else 'course_material'
                 elif not question.get('answer_source_refs'):
                     question['answer_source_refs'] = deepcopy(chapter.get('source_refs', []))
                     question['answer_reference_precision'] = 'chapter'
@@ -539,6 +702,16 @@ class PackageManager:
             chapters.append(chapter)
         return chapters
 
+    def read_chapter(self, course_id, package_id, chapter_id):
+        manifest = self._manifest(course_id, package_id)
+        plan = next((p for p in manifest['chapters'] if p['id'] == chapter_id and p['status'] == 'complete'), None)
+        if plan is None:
+            raise DataError('该章尚未完成或不在本任务中')
+        state = self.store.read(course_id)
+        chapter, = self._read_chapters(course_id, {**manifest, 'chapters': [plan]}, state)
+        attach_review_notes(chapter, state['sources'])
+        return chapter
+
     def _write_indexes(self, course_id, package_id, state=None):
         manifest = self._manifest(course_id, package_id)
         chapters = self._read_chapters(course_id, manifest, state=state)
@@ -558,6 +731,8 @@ class PackageManager:
         caveats = []
         covered = {ref["source_id"] for c in chapters for ref in c["source_refs"]}
         for item in manifest["input_sources"]:
+            if item["id"] in manifest.get('excluded_source_ids', []):
+                continue
             source = state["sources"].get(item["id"])
             if not source or source.get("sha256") != item.get("sha256"):
                 gaps.append(f"资料版本已变化：{item.get('filename') or item['id']}")
@@ -580,6 +755,8 @@ class PackageManager:
             gaps.append(f"尚有{len(missing)}道原题未整理答案与解析")
         if not manifest.get("overview_ready"):
             gaps.append("全科概览或总导图未完成")
+        if manifest.get("comparisons_ready") is False:
+            gaps.append("重点对比总结未完成")
         for chapter in chapters:
             caveats.extend(f"{chapter['title']}：{w}" for w in chapter["warnings"])
             if any(q.get('answer_status') in ('needs_support', 'pending_generation') for q in chapter['questions']):
@@ -619,7 +796,7 @@ class PackageManager:
                 atomic_json(self._root(course_id) / "current.json", {"package_id": package_id, "updated_at": now()})
             return manifest
 
-    def read(self, course_id, package_id=None, preview=False):
+    def selected_manifest(self, course_id, package_id=None, preview=False):
         root = self.store.contained(course_id, 'packages')
         if package_id is None:
             if preview:
@@ -646,8 +823,15 @@ class PackageManager:
                     package_id = json.loads(pointer.read_text(encoding="utf-8"))["package_id"]
                 except (OSError, ValueError, KeyError) as exc:
                     raise DataError("当前复习包指向损坏，已保留文件") from exc
-        manifest = self._manifest(course_id, package_id)
-        state = self.store.read(course_id)
+        return self._manifest(course_id, package_id)
+
+    def read(self, course_id, package_id=None, preview=False, *, state=None):
+        manifest = self.selected_manifest(course_id, package_id, preview)
+        if manifest is None:
+            return None
+        package_id = manifest['id']
+        if state is None:
+            state = self.store.read(course_id)
         chapters = self._read_chapters(course_id, manifest, state=state)
         if manifest["status"] == "partial":
             manifest["review_only"] = self.review_only(course_id, manifest, chapters=chapters, state=state)
@@ -675,7 +859,9 @@ class PackageManager:
         else:
             exam_status = 'missing'
         manifest['chapters'] = self.chapter_directory(course_id, state, manifest, chapters)
+        from .comparison_requests import comparison_items
         return {"manifest": manifest, "chapters": chapters, "overview": read_text("overview.md"),
+                "comparisons": comparison_items(self, course_id, manifest),
                 "mindmap": read_text("mindmap.mmd"), "focus": focus, "practice": practice,
                 "mock_exam": exam, "mock_exam_status": exam_status,
                 "focus_methods": [dict(method, chapter_id=c["id"], chapter_title=c["title"])
@@ -844,7 +1030,8 @@ class PackageManager:
         exported_at = now()
         current_focus = self._current_focus(state, set(manifest["source_ids"]))
         current_focus = [f for f in focus_cards(state, package, current_focus).values()
-                         if listed_focus(f) and f.get("status", "active") == "active"]
+                         if listed_focus(f) and f.get("status", "active") == "active"
+                         and f.get('id') not in manifest.get('excluded_focus_ids', [])]
         export_id = "package_export_" + uuid.uuid4().hex[:12]
         directory = self.store.contained(course_id, f"exports/{export_id}")
         directory.mkdir(parents=True, exist_ok=False)
@@ -853,6 +1040,8 @@ class PackageManager:
             notice = "# 本次资料部分完成\n\n" + "\n".join(f"- {w}" for w in manifest["warnings"]) + "\n\n"
         _atomic_text(directory / "overview.md", notice + package["overview"])
         _atomic_text(directory / "mindmap.mmd", package["mindmap"])
+        if package["comparisons"]:
+            _atomic_text(directory / "comparisons.md", _comparisons_markdown(package["comparisons"]))
         for chapter in package["chapters"]:
             _atomic_text(directory / "chapters" / f"{chapter['id']}.md", self._chapter_markdown(chapter))
         focus_lines = ["# 重点清单", "", "按导出时的有效标记整理；已撤回的重点不再列入。", ""]
@@ -899,9 +1088,9 @@ class PackageManager:
                 practice_lines += [q["practice_note"], ""]
         practice_lines += ["# 参考答案与解析", ""]
         for i, q in enumerate(package["practice"], 1):
-            provenance = ("答案与解析已根据用户质疑重新核对。" if q.get("answer_origin") == "agent_rechecked" else
-                          "答案与解析由Agent生成。" if q.get("origin") == "ai_generated" or q.get("answer_origin") == "agent_generated"
-                          else "参考答案保留资料来源；解析由Agent整理。")
+            provenance = answer_basis_label(q)
+            if q.get("answer_origin") == "agent_rechecked":
+                provenance += " · 已按用户质疑复核"
             practice_lines += [f"## 第{i}题", "", provenance, "", str(q["answer"]), "", str(q["explanation"]), ""]
             if q.get("answer_status") == "needs_review":
                 practice_lines += [q["answer_note"], "", f"待核对候选答案：{q['candidate_answer']}", "",
@@ -914,12 +1103,14 @@ class PackageManager:
                     practice_lines += [f"复核出处：{ref.get('filename', '课程资料')}；{_position(ref['locator'])}", ""]
         practice_lines += ['## 答案依据', '']
         for index, question in enumerate(package['practice'], 1):
-            label = '资料原答案' if question.get('answer_basis') == 'source_answer' else '依据本课程资料整理'
+            label = answer_basis_label(question)
             practice_lines += [f'### 第{index}题 · {label}', '']
             for reference in question.get('answer_source_refs', []):
                 practice_lines += [f"- {reference.get('filename', '课程资料')}；{_position(reference.get('locator', {}))}"]
             if question.get('answer_reference_precision') == 'chapter':
                 practice_lines += ['章节级出处，具体知识位置仍需核对。']
+            for ref in question.get('explanation_source_refs', []):
+                practice_lines += [f"- 解析出处：{ref['filename']}；{_position(ref['locator'])}"]
             practice_lines.append('')
         _atomic_text(directory / "practice.md", "\n".join(practice_lines))
         atomic_json(directory / "practice.json", package["practice"])

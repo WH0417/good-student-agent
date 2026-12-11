@@ -4,6 +4,7 @@ from __future__ import annotations
 from copy import deepcopy
 from decimal import Decimal
 import math
+from pathlib import Path
 import re
 import unicodedata
 
@@ -76,7 +77,7 @@ def question_evidence(question, state, source_ids=None):
     if generated:
         label = 'Agent 变式' if referenced else 'Agent 编写'
         refs = [_question_ref(item, state['sources']) for _, item in referenced]
-        if not referenced:
+        if not referenced and question.get('answer_reference_precision') != 'chapter':
             refs = [ref for ref in question.get('answer_source_refs', []) if ref.get('source_id') in scope]
     else:
         kind = state['sources'].get(question.get('source_id'), {}).get('kind') or (question.get('source') or {}).get('kind')
@@ -113,6 +114,24 @@ def validate_question_links(item, question, state, source_ids, chapter_source_id
         if fid not in applicable and focus.get('topic_id') not in explicit_topics:
             raise DataError('练习重点需匹配题干、原题或明确关联的知识点')
     return list(dict.fromkeys(ids))
+
+
+def exam_filename_kind(filename):
+    """Suggest a file role without treating a mock, answer key, or 'example' as a past paper."""
+    name = unicodedata.normalize('NFKC', filename).casefold().replace('_', ' ')
+    answer = re.search(r'答案|题解|\b(?:solutions?|answer\s*key|answers?)\b', name)
+    combined = re.search(r'(?:含|附|带|及|与|和)\s*(?:参考|标准)?答案|(?:with|and)\s+(?:solutions?|answers?)\b', name)
+    exam = re.search(r'真题|往年|历年|试卷|考试题|(?:期末|期中)(?:.{0,8}(?:考试|[ab]\s*卷)|\s*(?:试题|卷))'
+                     r'|\b(?:exams?|examinations?|past papers?)\b', name)
+    if not exam and re.search(r'(?:19|20)\d{2}\s*(?:学年度?|年)', name):
+        exam = re.search(r'[ab]\s*卷(?=$|[\s.（(【\[，,]|含答案|附答案)', name)
+    if answer and not (exam and combined):
+        return 'solution'
+    if re.search(r'模拟|仿真|样题|样卷|练习|自测|习题|复习题|题库|\b(?:mock|sample|practice|exercises?)\b', name):
+        return 'exercise'
+    if re.search(r'讲解|讲评|复习|考试(?:大纲|范围|说明|安排)|试题分析|\b(?:study guide|review notes)\b', name):
+        return None
+    return 'exam' if exam else None
 
 
 def exam_blueprint(state, sid):
@@ -190,6 +209,66 @@ def exam_source_ids(state, source_ids):
     return [sid for sid in source_ids if exam_blueprint(state, sid)]
 
 
+_STUDY_DOCUMENT = re.compile(
+    r'教材|教程|讲义|课件|讲解|讲评|复习|题库|答案|模拟(?:题|卷|考)|仿真(?:题|卷)|样卷|样题|练习|习题|自测'
+    r'|\b(?:textbook|slides?|lecture|solutions?|answer key|mock|practice|sample|exercises?|study guide)\b', re.I)
+_NUMBERED_ITEM = re.compile(r'^(?:(?:第\s*[\d一二三四五六七八九十]+\s*题)|(?:\d{1,3}[.、)](?!\d))'
+                            r'|(?:\(\d{1,3}\))|(?:(?:question|problem|q)\s*[.#]?\s*\d+))\s*\S', re.I)
+
+
+def possible_exam(source, store, cid):
+    """Require two scored sections with actual question numbers before suggesting a paper."""
+    from .chapter_sources import presentation_format
+
+    name = source.get('filename') or ''
+    if (source.get('kind') != 'material' or source.get('status') not in ('complete', 'partial')
+            or Path(name).suffix.lower() not in ('.pdf', '.docx', '.txt', '.md', '.markdown')
+            or source.get('location_type') == 'slide' or _STUDY_DOCUMENT.search(name)
+            or exam_filename_kind(name) in ('exercise', 'solution')):
+        return None
+    evidence = {}
+    heading = None
+    seen_section = False
+    budget = 32_000
+    for page in (source.get('pages') or [])[:8]:
+        if budget <= 0:
+            break
+        text = (page.get('text') or '')[:budget]
+        budget -= len(text)
+        for raw in text.splitlines():
+            line = unicodedata.normalize('NFKC', raw.strip())
+            if _ANSWER_KEY.fullmatch(line):
+                return None
+            match = _SECTION.fullmatch(line)
+            if match:
+                seen_section = True
+                tail = match['tail']
+                heading = None
+                if _TOTAL_POINTS.search(tail) or _ITEM_POINTS.search(tail):
+                    heading = (match['zh'] or match['en'], {'page': page['number'], 'heading': raw.strip()[:100]})
+            elif not seen_section and _STUDY_DOCUMENT.search(line[:160]):
+                return None
+            elif heading and _NUMBERED_ITEM.match(line):
+                evidence.setdefault(*heading)
+                heading = None
+                if len(evidence) == 2:
+                    if presentation_format(source, store, cid):
+                        return None
+                    return {'id': source['id'], 'filename': name, 'evidence': list(evidence.values())}
+    return None
+
+
+def possible_exams(state, store):
+    archived = {source.get('sha256') for source in state['sources'].values() if source.get('kind') == 'exam'}
+    candidates = []
+    for source in state['sources'].values():
+        if source.get('sha256') not in archived:
+            candidate = possible_exam(source, store, state['course']['id'])
+            if candidate:
+                candidates.append(candidate)
+    return candidates
+
+
 def _points(value, label):
     if (isinstance(value, bool) or not isinstance(value, (int, float)) or value <= 0
             or isinstance(value, float) and not math.isfinite(value)):
@@ -223,7 +302,11 @@ def _is_structure_ref(ref, state):
 
 def _fits_question_type(title, question):
     if re.search(r'选择|multiple choice', title, re.I):
-        return len(question.get('options') or []) >= 2
+        options = question.get('options') or []
+        if not isinstance(options, list) or len(options) < 2 or any(not isinstance(option, str) for option in options):
+            return False
+        labels = [re.match(r'^([A-H])[.．、)）]', option) for option in options]
+        return not any(labels) or (all(labels) and ''.join(m[1] for m in labels) == 'ABCDEFGH'[:len(labels)])
     if re.search(r'判断|true or false', title, re.I):
         return question.get('type') == 'true_false'
     if re.search(r'填空|简答|问答|论述|计算|综合|应用|设计|证明|short answer', title, re.I):
@@ -281,9 +364,11 @@ def exam_originals(state, sid, layout):
                       not str(question.get('question') or '').strip() or
                       not _fits_question_type(title, question)]
         if incomplete:
-            gaps.append(f'{title}第 {"、".join(incomplete)} 题的题干、题型或选项未能完整识别')
+            locations = [f"第 {(q.get('source') or {}).get('page', '?')} 页第 {q['label']} 题"
+                         for q in questions if str(q['label']) in incomplete]
+            gaps.append(f'{title}{"、".join(locations)}的题干、题型或选项未能完整识别')
     if gaps:
-        raise DataError('所选往年卷有识别缺口，无法按原题成卷：' + '；'.join(gaps))
+        raise DataError(f'所选往年卷《{source["filename"]}》有识别缺口，无法按原题成卷：' + '；'.join(gaps))
     return found
 
 
@@ -303,7 +388,7 @@ def is_original_paper(result):
         return False
 
 
-def validate_mock_exam(payload, state, manifest, chapters, check_refs):
+def validate_mock_exam(payload, state, manifest, chapters, check_refs, *, excluded_originals=()):
     if not isinstance(payload, dict) or not isinstance(payload.get('title'), str) or not payload['title'].strip():
         raise DataError('全仿真卷必须提供标题')
     frozen = {record['id']: record.get('sha256') for record in manifest['input_sources']}
@@ -320,6 +405,9 @@ def validate_mock_exam(payload, state, manifest, chapters, check_refs):
         raise DataError('一套仿真卷只能使用一份所选往年卷的题目')
     layout = blueprints[primary]
     originals = exam_originals(state, primary, layout)
+    if excluded_originals:
+        layout = [section for section in layout if any(q['id'] not in excluded_originals
+                  for q in originals[section['title']])]
     available = {}
     for chapter in chapters:
         for question in chapter['questions']:
@@ -342,7 +430,7 @@ def validate_mock_exam(payload, state, manifest, chapters, check_refs):
             raise DataError('每个试卷分区必须引用已整理的题目')
         if section['title'].strip().casefold() != expected['title'].casefold():
             raise DataError(f"全仿真卷分区顺序和题型应与主样卷一致：{expected['title']}")
-        canonical = originals[expected['title']]
+        canonical = [q for q in originals[expected['title']] if q['id'] not in excluded_originals]
         if ids != [original['id'] for original in canonical]:
             raise DataError(f"{expected['title']}须按原顺序收录往年卷原题，不可换题或填入变式")
         for qid, original in zip(ids, canonical):
@@ -367,7 +455,7 @@ def validate_mock_exam(payload, state, manifest, chapters, check_refs):
         item = {'title': section['title'].strip(), 'question_ids': ids}
         if section.get('points') is not None:
             score = _points(section['points'], '分区分值')
-            if score != expected.get('points'):
+            if score != expected.get('points') or len(canonical) != len(originals[expected['title']]):
                 raise DataError(f"{expected['title']}所填分值缺少样卷证据或与原分值不一致")
             item['points'] = score
         result['sections'].append(item)

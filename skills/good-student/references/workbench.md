@@ -14,6 +14,7 @@
 ```text
 python WB --data-dir DATA job-create --course COURSE --file 文件1 --file 文件2
 python WB --data-dir DATA job-create --course COURSE --source 已归档来源1 --source 已归档来源2
+python WB --data-dir DATA job-create --course COURSE --source 已归档来源1 --exam-exclusions "第 8 章整章不考，第 5 章只排除分桶建表语法"
 python WB --data-dir DATA jobs --course COURSE
 python WB --data-dir DATA wait --course COURSE --timeout 40
 python WB --data-dir DATA claim --course COURSE --job JOB --worker 本次执行器名称
@@ -40,6 +41,8 @@ compact 提供 material_chapters 时，沿用其章节 ID、标题、主课件�
 {"chapters":[{"id":"ch01","title":"章节名称","source_ids":["本任务已有来源"],"question_count":3}]}
 ```
 
+如任务的 `exam_exclusions` 有值，先对照其条件和例外，把完全不考的章节、原题和重点编号分别列入计划顶层的 `excluded_chapter_ids`、`excluded_question_ids` 和 `excluded_focus_ids`。从 `chapters` 中移除整章排除项，混合章节只写仍可考的部分。PPT 中整页不考可计入 `skipped` 并注明原因，保留原页号。独立出卷用 `scope_questions` 核对具体题目，`paper-save` 的 JSON 顶层写 `excluded_question_ids`，核对后没有排除项则写空列表，只给其余原题补缺。
+
 ```text
 python WB --data-dir DATA package-create --course COURSE --job JOB --lease LEASE --file 章节计划.json
 python WB --data-dir DATA chapter-save --course COURSE --job JOB --lease LEASE --chapter ch01 --file 章节内容.json
@@ -61,7 +64,17 @@ python WB --data-dir DATA publish --course COURSE --job JOB --lease LEASE
 
 原题和变式核验题意、答案、计算与条件；不要把摘要预览充当讲解。资料中的参考答案也可能错，修正时保留区别。导图按章节分图，避免一个巨大节点图。
 
-全科概览 JSON 为 `{"overview":"复习安排、范围和实际缺口的完整Markdown","mindmap":"mindmap\n  root((课程))\n    章节"}`。
+**给解析配表或分步动画。** 文字能讲清的地方保留文字。比较容易混淆的条件、选项或结果时，用普通 Markdown 表格。需要学生跟着数据走一遍时，把以下格式写进 PPT 的 `guided[].text`、习题的 `explanation` 或例题的 `solution`。使用学习者选择的语言。先用一句话点明要观察的变化，另起一段写表。第一列表头以 `▶` 开头，每一行记录一个步骤，其余列持续追踪同一组变量。可标注“示例”并自拟简单数据，原题条件、答案、出处和课件页码须可核对。
+
+以一个空队列为例，先放入 A，再放入 B。出队时观察谁先离开。
+
+| ▶ 操作 | 队列（队首在左） | 本步取出 |
+| --- | --- | --- |
+| A 入队 | A | 无 |
+| B 入队 | A，B | 无 |
+| 出队一次 | B | A |
+
+全科概览用一次 `overview-save` 同时保存 `overview`、原有 `mindmap` 和 `comparisons`。用刚整理的章节，在本轮考试范围内选最容易混淆的对象，用相同维度说明判断方法。每组对比写稳定的 `id`、`title`、一句 `summary`、至少两个 `concepts` 和有依据的 `source_refs`。每行 `rows` 提供 `dimension` 和与对象顺序一致的 `values`，可用 `group` 把多个维度归在同一视角下。需要时添加 `example` 或 `pitfall`。例如对比栈与队列，可以按“从哪一端取出”“压入 A、B 后先取出谁”分别说明。引用本轮原件的真实页、段或时间位置。确实没有课程材料支持对比时，提交 `comparisons: []` 和说明原因的 `comparison_note`。
 
 整理流程会为本轮首份可识别的往年卷安排独立出卷。用户单独要求更换样卷或重新出卷时使用 `job-create --kind paper --course COURSE --source SOURCE --settings 出卷设置.json`。设置为 `{"exam_source_id":"本轮往年卷"}`。把试卷和本轮使用的已归档资料均作为 `--source` 传入；不传时用该课程所有归档资料。试卷题面、选项和顺序只来自选中的往年卷，原卷无法完整识别时先核对原页。
 
@@ -69,7 +82,13 @@ python WB --data-dir DATA publish --course COURSE --job JOB --lease LEASE
 
 每章的重点、知识讲解、例题、易错点、导图和练习由 chapter-save 保存。随附的 PPT 和演示 PDF 由独立课件模块展示。两种模式都为选中的课件准备**按主题讲解**。每个 `slide_explain` 处理一份课件。自动执行器会把需要的原页按批交给模型，由工作台校验页码并保存。当前对话手动接手时，用 `context --compact` 看页码和章节范围，再用 `context --slide-start 0 --slide-limit 8` 分批读原页。相邻页按教学主题组织。
 
-从学生读完能解释的问题出发，串起同章连续几页。比如几页都在讲采集，可以用一条视频评论贯穿：接口返回评论正文，程序保存到 CSV，第二天用它算均值。让学生指出数据在哪一步进入系统，再换个条件问：如果老师直接给了 CSV，现在还需要采集吗？讲机制时把中间发生的事说清楚，选型时给能改变答案的条件。例子可以新编，课件原话、数值和学员经历需要有依据。图示或抽取断行让含义不清时核对原页。
+用一个学生能回答的问题串起同章相邻页。先用一两句白话讲清核心概念，再让学生跟着一个具体例子判断或推演。只讲一个简单概念时，一段话就够。
+
+- **讲过程。** 有先后关系的操作用 Markdown 有序列表。每步点明动作、用意和看得见的结果。例如采集视频评论时，第 1 步请求接口，返回的正文进入程序。第 2 步保存到 CSV，关闭程序后仍能读到这批数据。第 3 步按视频统计评论数，得到每个视频的汇总行。课件若提供几条可选路径，先交代各自适用的条件，再分别写步骤。
+- **讲区别。** 用同一个例子和判断标准对照。判断推送与拉取时，先问“谁发起传输”。同一条评论由平台主动通知采集程序，是推送。改为采集程序定时询问平台，就是拉取。维度多时再用对照表，每行只比一件事。
+- **讲命令。** 先交代这条命令要完成什么，再另起带语言标记的围栏代码块展示长命令，按语法自然换行。接着用一句话说明哪个参数决定结果、执行后怎样核对。行内代码留给短名称。
+
+自拟例子标明是示例。保留课件命令、数据、前提及原页范围。图示或抽取断行让含义不清时，点明要回看哪一页的哪一处。
 
 每讲完一组相连主题，用 `slide-save --partial` 保存本批，例如 `{"guided":[{"start":4,"end":5,"title":"一条评论从哪一步进入系统？","text":"讲解正文"}],"skipped":[{"start":1,"end":3,"reason":"封面与目录"}]}`。从 `context --compact` 的 `remaining_pages` 续写，所有实际页都归入主题或略过范围后才算完成。封面、分隔页和重复目录可列在 skipped；图表或扫描页有教学内容时讲清能确认的部分，并标明需对照之处。旧课只缺 PPT 讲解时，可在工作台「后台任务」补齐，或为本轮选定的归档来源创建 `job-create --kind slide_batch`。
 
@@ -80,6 +99,8 @@ python WB --data-dir DATA publish --course COURSE --job JOB --lease LEASE
 部分发布后要继续原任务，执行 `resume --course COURSE --job JOB` 再领取，沿用原包和检查点。`context` 默认只返回已完成章节摘要，读某章的完整内容用 `chapter-context --course COURSE --job JOB --chapter ch01`，避免恢复时把整门课重复塞进上下文。
 
 ## 针对性答疑与开放题
+
+重点对比请求也是 `kind=question`，由 `settings.comparison_action` 区分。运行 `context --compact` 取得请求、原对比、已有条目和本包考试范围。需要更多证据时用 `context --query`。追问（`ask`）用 `respond` 提交 Markdown 答复，新增（`generate`）和修订（`revise`）则用 `respond` 提交 JSON 对象，其中 `text` 是结果说明，`comparisons` 是按 overview-save 格式写好的实际改动。修订只提交目标条目，沿用原 id 并附上从 context 得到的 `base_version`。若资料不足，可提交 `comparisons: []`、`insufficient_evidence: true`，在 `text` 中说明需要补充的依据。
 
 `kind=question/review` 的任务从 `context` 取问题与作答，只读相关章节和原文。将回答写成 Markdown 后：
 

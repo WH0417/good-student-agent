@@ -17,7 +17,7 @@ import statistics
 import time
 import uuid
 
-from .storage import DataError, Store, atomic_json, file_lock
+from .storage import DataError, Store, atomic_json, exam_exclusions_text, file_lock
 
 
 ACTIVE_STATUSES = frozenset({"queued", "running", "waiting_agent"})
@@ -52,11 +52,11 @@ class JobManager:
         return self.store.contained(course_id, f"jobs/{job_id}/job.json")
 
     def _root(self, course_id):
-        self.store.read(course_id)
+        self.store.course_header(course_id)
         return self.store.contained(course_id, "jobs")
 
     def _lock(self, course_id):
-        self.store.read(course_id)
+        self.store.course_header(course_id)
         return file_lock(self.store.contained(course_id, "jobs/.write.lock"))
 
     def _load(self, course_id, job_id):
@@ -64,9 +64,9 @@ class JobManager:
         try:
             job = json.loads(path.read_text(encoding="utf-8"))
         except FileNotFoundError as exc:
-            raise DataError("任务不存在或不属于当前课程") from exc
+            raise DataError(f"任务不存在或不属于当前课程：{job_id}") from exc
         except (OSError, ValueError) as exc:
-            raise DataError("任务记录无法读取，已保留原文件") from exc
+            raise DataError(f"任务记录无法读取，已保留原文件：{job_id}/job.json") from exc
         if (not isinstance(job, dict) or job.get("version") != 1
                 or job.get("id") != job_id or job.get("course_id") != course_id
                 or not isinstance(job.get("status"), str) or job["status"] not in STATUSES
@@ -79,7 +79,7 @@ class JobManager:
                 or not isinstance(job.get("source_ids"), list)
                 or not isinstance(job.get("input_sources"), list)
                 or not isinstance(job.get("settings"), dict)):
-            raise DataError("任务记录损坏或所属课程异常，已保留原文件")
+            raise DataError(f"任务记录损坏或所属课程异常，已保留原文件：{job_id}/job.json")
         return job
 
     def _all(self, course_id):
@@ -290,6 +290,17 @@ class JobManager:
         with self._lock(course_id):
             state = self.store.read(course_id)
             course = state["course"]
+            if kind in ("build", "paper", "slide_batch", "slide_explain"):
+                parent = frozen_settings.get("parent_build_id")
+                if parent:
+                    exclusions = self._load(course_id, parent)["settings"].get("exam_exclusions", "")
+                else:
+                    exclusions = frozen_settings.get("exam_exclusions", course.get("exam_exclusions", ""))
+                exclusions = exam_exclusions_text(exclusions)
+                if exclusions:
+                    frozen_settings["exam_exclusions"] = exclusions
+                else:
+                    frozen_settings.pop("exam_exclusions", None)
             if course.get("mode") not in ("pass", "high"):
                 raise DataError("请先选择高分或速通模式")
             if source_ids is None:
@@ -304,6 +315,8 @@ class JobManager:
             if kind == "build":
                 for existing in self._all(course_id):
                     if existing["kind"] == "build" and existing["status"] in ACTIVE_STATUSES:
+                        if existing["settings"].get("exam_exclusions", "") != exclusions:
+                            raise DataError("已有整理任务使用其他不考范围，请等待完成或取消后再提交")
                         return {**self._public(existing), "reused": True}
             stamp = self._stamp()
             job = {
@@ -335,7 +348,7 @@ class JobManager:
         return [self._public(job) for job in self._all(course_id)]
 
     def read(self, course_id, job_id):
-        self.store.read(course_id)
+        self.store.course_header(course_id)
         return self._public(self._load(course_id, job_id))
 
     def resume(self, course_id, job_id, *, retry_waiting=False):

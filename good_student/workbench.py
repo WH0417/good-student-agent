@@ -1,5 +1,6 @@
 """Loopback-only workbench. Model work is explicitly claimed by the host Agent."""
 from copy import deepcopy
+from functools import lru_cache
 from hashlib import sha256
 import json
 import os
@@ -16,7 +17,7 @@ import webbrowser
 
 from .packages import PackageManager
 from .service import StudentService
-from .storage import DataError, atomic_json, file_lock, now
+from .storage import DataError, atomic_json, exam_exclusions_text, file_lock, now
 
 SUPPORTED = {'.ppt', '.pptx', '.pdf', '.docx', '.txt', '.md', '.markdown',
              '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff',
@@ -25,17 +26,16 @@ AUDIO = {'.mp3', '.m4a', '.wav', '.aac', '.flac', '.ogg', '.mp4'}
 
 
 def material_kind(path):
+    from .exam import exam_filename_kind
+
     path = Path(path)
     if path.suffix.lower() in AUDIO:
         return 'audio'
     name = path.stem.lower()
-    for words, kind in ((('逐字稿', 'transcript'), 'transcript'),
-                        (('纪要',), 'summary'), (('答案', 'solution'), 'solution'),
-                        (('真题', '往年', '试卷', 'exam'), 'exam'),
-                        (('习题', '复习题', '自测', 'exercise'), 'exercise')):
+    for words, kind in ((('逐字稿', 'transcript'), 'transcript'), (('纪要',), 'summary')):
         if any(word in name for word in words):
             return kind
-    return 'material'
+    return exam_filename_kind(name) or 'material'
 
 
 def scan_directory(directory):
@@ -62,7 +62,7 @@ def scan_directory(directory):
 
 def create_job(service, jobs, payload):
     cid = str(payload.get('course_id', ''))
-    service.store.read(cid)
+    service.store.course_header(cid)
     with file_lock(service.store.contained(cid, 'jobs/.intake.lock'), timeout=15):
         return _create_job(service, jobs, payload)
 
@@ -82,7 +82,7 @@ def _review_only_build(packages, job):
 
 def _create_job(service, jobs, payload):
     cid = str(payload.get('course_id', ''))
-    service.store.read(cid)
+    course = service.store.course_header(cid)
     kind = str(payload.get('kind', 'build'))
     if kind not in ('build', 'paper', 'media', 'slides', 'slide_explain', 'slide_batch', 'question', 'review', 'challenge'):
         raise DataError('任务类型无效')
@@ -92,6 +92,11 @@ def _create_job(service, jobs, payload):
     locale = _study_locale(payload.get('study_locale', settings.get('study_locale')))
     if locale:
         settings = {**settings, 'study_locale': locale}
+    if 'comparison_action' in settings:
+        if kind != 'question':
+            raise DataError('对比总结请求的任务类型须为 question')
+        from .comparison_requests import queue_comparison
+        return queue_comparison(service, jobs, cid, payload, settings)
     if kind == 'paper':
         from .paper_workflow import queue_paper
         return queue_paper(service, jobs, cid, payload, settings)
@@ -131,9 +136,17 @@ def _create_job(service, jobs, payload):
         return resumed
     # Do not import new files into an already frozen active build.
     if kind == 'build':
+        explicit_scope = 'exam_exclusions' in payload or 'exam_exclusions' in settings
+        exclusions = exam_exclusions_text(payload.get('exam_exclusions',
+            settings.get('exam_exclusions', course.get('exam_exclusions', ''))))
+        settings = {**settings, 'exam_exclusions': exclusions}
         existing = next((j for j in jobs.list(cid) if j['kind'] == 'build' and
                          j['status'] in ('queued', 'running', 'waiting_agent')), None)
         if existing:
+            if existing['settings'].get('exam_exclusions', '') != exclusions:
+                raise DataError('已有整理任务使用其他不考范围，请等待完成或取消后再提交')
+            if explicit_scope:
+                service.set_exam_exclusions(cid, exclusions)
             from .build_workflow import plan_build
             plan_build(service, jobs, existing)
             return {**existing, 'reused': True}
@@ -156,9 +169,8 @@ def _create_job(service, jobs, payload):
     if ids is not None and (not isinstance(ids, list) or any(not isinstance(s, str) for s in ids)):
         raise DataError('资料选择无效')
     selected = list(ids or [])
-    for path, selected_kind in validated:
-        record = service.import_material(cid, path, selected_kind, auto_process=False)
-        selected.append(record['source']['id'])
+    if validated:
+        selected.extend(record['source']['id'] for record in service.import_materials(cid, validated))
     if not paths and ids is None:
         selected = list(service.store.read(cid)['sources'])
     exam_ids = settings.get('exam_source_ids', [])
@@ -168,13 +180,16 @@ def _create_job(service, jobs, payload):
     if exam_ids:
         replaced = service.exam_sources(cid, exam_ids)
         selected = [replaced.get(sid, sid) for sid in selected]
+        settings = {**settings, 'exam_source_ids': list(dict.fromkeys(replaced[sid] for sid in exam_ids))}
     if kind == 'build' and not selected:
         raise DataError('请先选择课程资料')
     if kind == 'media':
         from .media_jobs import queue_media
         return queue_media(service, jobs, cid, list(dict.fromkeys(selected)), settings)
-    if kind == 'build' and service.store.read(cid)['course'].get('mode') is None:
+    if kind == 'build' and service.store.course_header(cid).get('mode') is None:
         service.set_mode(cid, 'high')
+    if kind == 'build' and explicit_scope:
+        service.set_exam_exclusions(cid, exclusions)
     job = jobs.create(cid, list(dict.fromkeys(selected)), request=str(payload.get('request', '')),
                       kind=kind, settings=settings)
     if kind == 'build':
@@ -183,12 +198,26 @@ def _create_job(service, jobs, payload):
     return job
 
 
+def runtime_build_id(web=None):
+    from . import __version__
+    if web is None:
+        web = Path(__file__).resolve().parents[1] / 'web'
+    digest = sha256()
+    roots = [(Path(__file__).resolve().parent, 'good_student', '*.py'), (web, 'web', '*')]
+    for root, name, pattern in roots:
+        for path in sorted(root.rglob(pattern)):
+            if path.is_file() and '__pycache__' not in path.parts:
+                digest.update(f'{name}/{path.relative_to(root).as_posix()}\0'.encode())
+                digest.update(sha256(path.read_bytes()).digest())
+    return f'{__version__}+{digest.hexdigest()[:12]}'
+
+
 def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False):
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse, FileResponse
     from fastapi.staticfiles import StaticFiles
     from .jobs import JobManager
-    from .exam import exam_source_ids, question_evidence
+    from .exam import exam_source_ids, possible_exams, question_evidence
     from .paper_workflow import read_paper
     from .runner import AutoRunner
     from .consents import ConsentManager
@@ -215,21 +244,66 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     app.state.service, app.state.jobs, app.state.packages = service, jobs, packages
     app.state.defaults = defaults or {}
     app.state.identity = sha256(str(root).encode()).hexdigest()[:24]
+    app.state.build_id = runtime_build_id(web)
     app.state.runner = runner
 
     def ok(data):
         return {'ok': True, 'data': data}
 
-    def annotated_job(job):
-        response = consents.annotate(job)
+    def activity_versions(course_id, snapshot):
+        directory = service.store.course_dir(course_id)
+        content = sha256()
+        slides = sha256()
+
+        def stamp(digest, path):
+            try:
+                stat = path.stat()
+            except FileNotFoundError:
+                return
+            identity = (path.name, path.parent.name, stat.st_ino, stat.st_mtime_ns, stat.st_size)
+            digest.update(repr(identity).encode())
+
+        stamp(content, directory / 'state.json')
+        stamp(content, consents.path)
+        package_root = directory / 'packages'
+        for path in (package_root / 'current.json', package_root / 'latest.json',
+                     *sorted(package_root.glob('pkg_*/manifest.json')),
+                     *sorted(package_root.glob('pkg_*/comparison-updates.json'))):
+            stamp(content, path)
+        for job in snapshot:
+            job_dir = directory / 'jobs' / job['id']
+            stamp(content, job_dir / 'response.json')
+            if job['kind'] == 'paper' and job['status'] == 'completed':
+                stamp(content, job_dir / 'paper.json')
+            if job['kind'] == 'challenge' and job['status'] == 'completed':
+                content.update(repr((job['id'], job['updated_at'])).encode())
+            if job['kind'] in ('slide_batch', 'slide_explain'):
+                slides.update(repr((job['id'], job['status'], job.get('error'))).encode())
+        for folder in sorted((directory / 'processing').glob('src_*')):
+            for name in ('slide_analysis.json', 'slide_guidance.json'):
+                stamp(slides, folder / name)
+            for path in sorted(folder.glob('slide_guidance_*.json')):
+                stamp(slides, path)
+        return {'content_version': content.hexdigest(), 'slide_version': slides.hexdigest()}
+
+    @lru_cache(maxsize=64)
+    def legacy_review_only(course_id, package_id, version):
+        return packages.review_only(course_id, packages._manifest(course_id, package_id))
+
+    def annotated_job(job, *, course_name=None, snapshot=None, version=None):
+        response = consents.annotate(job, course_name=course_name)
         if job['kind'] in ('media', 'slides'):
             from .media_jobs import media_steps
             response['steps'] = media_steps(job)
         elif job['kind'] == 'build' and job.get('package_id'):
             manifest = packages._manifest(job['course_id'], job['package_id'])
-            if job['status'] == 'partial' and packages.review_only(job['course_id'], manifest):
+            if job['status'] == 'partial':
                 from .build_workflow import retryable_modules
-                if not retryable_modules(jobs, job):
+                review_only = manifest.get('review_only')
+                if review_only is None:
+                    review_only = (legacy_review_only(job['course_id'], job['package_id'], version) if version
+                                   else packages.review_only(job['course_id'], manifest))
+                if review_only and not retryable_modules(jobs, job, snapshot=snapshot):
                     response.update(review_only=True, stage='章节已整理 · 资料待核对')
             unfinished_status = {'cancelled': 'cancelled', 'partial': 'not_completed',
                                  'failed': 'not_completed'}.get(job['status'], 'queued')
@@ -281,7 +355,7 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
 
     @app.get('/api/health')
     def health():
-        return ok({'service': 'good-student-workbench', 'identity': app.state.identity})
+        return ok({'service': 'good-student-workbench', 'identity': app.state.identity, 'build_id': app.state.build_id})
 
     @app.get('/api/runner')
     def runner_status():
@@ -291,7 +365,7 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     def get_defaults():
         path = root / '.workbench/defaults.json'
         saved = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-        return ok({**saved, **app.state.defaults})
+        return ok({**saved, **app.state.defaults, 'build_id': app.state.build_id})
 
     @app.get('/api/courses')
     def courses():
@@ -309,6 +383,10 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         _study_locale(payload.get('study_locale'))
         course = service.set_mode(cid, payload['mode'], payload.get('score_max'), payload.get('passing_score'))
         return ok(course)
+
+    @app.post('/api/exam-scope')
+    def set_exam_scope(payload: dict):
+        return ok(service.set_exam_exclusions(payload.get('course_id', ''), payload.get('exam_exclusions')))
 
     @app.get('/api/study-translation/status')
     def study_translation_status():
@@ -365,6 +443,8 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
 
     @app.get('/api/course')
     def course(course_id: str):
+        course_jobs = jobs.list(course_id)
+        versions = activity_versions(course_id, course_jobs)
         state = service.store.read(course_id)
         response = {key: deepcopy(state.get(key, {})) for key in
                     ('course', 'progress', 'attempts', 'notes', 'focus', 'question_views', 'next_task', 'workbench')}
@@ -391,8 +471,9 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             question.update(question_evidence(question, state))
             originals.append(_flag_visible_answer(question))
         response['original_questions'] = originals
-        course_jobs = jobs.list(course_id)
-        response['jobs'] = [annotated_job(j) for j in course_jobs]
+        response.update(versions)
+        response['jobs'] = [annotated_job(j, course_name=state['course']['name'], snapshot=course_jobs,
+                                          version=versions['content_version']) for j in course_jobs]
         from .slide_guidance import slide_coverage
         response['slide_coverage'] = slide_coverage(service, state, course_jobs)
         from .handwriting import list_handwritten_candidates
@@ -409,10 +490,11 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             {'id': sid, 'filename': state['sources'][sid]['filename']}
             for sid in exam_source_ids(state, list(state['sources']))
         ]
+        response['exam_candidates'] = possible_exams(state, service.store)
         response['consent'] = consents.describe(course_id)
         response['runner'] = runner.snapshot() if runner else {'available': False, 'status': 'manual'}
-        response['package'] = packages.read(course_id)
-        response['preview'] = packages.read(course_id, preview=True)
+        response['package'] = packages.read(course_id, state=state)
+        response['preview'] = packages.read(course_id, preview=True, state=state)
         for bundle in (response['package'], response['preview']):
             if bundle:
                 bundle['focus'] = [item for item in bundle['focus']
@@ -435,7 +517,9 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             if path.exists():
                 responses.append(json.loads(path.read_text(encoding='utf-8')))
         response['responses'] = responses
-        return ok(response)
+        # Course state, packages and job projections already contain JSON values.
+        # Serialize once here instead of recursively copying the whole study pack again.
+        return JSONResponse(ok(response))
 
     @app.post('/api/scan')
     def scan(payload: dict):
@@ -451,7 +535,7 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
 
     @app.post('/api/upload')
     async def upload(request: Request, course_id: str, filename: str):
-        service.store.read(course_id)
+        service.store.course_header(course_id)
         safe_name = filename.replace('\\', '/').rsplit('/', 1)[-1]
         if not safe_name or Path(safe_name).suffix.lower() not in SUPPORTED or len(safe_name) > 220:
             raise DataError('文件名或资料格式暂不支持')
@@ -529,7 +613,25 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
 
     @app.get('/api/jobs')
     def get_jobs(course_id: str):
-        return ok([annotated_job(j) for j in jobs.list(course_id)])
+        snapshot = jobs.list(course_id)
+        name = service.store.course_header(course_id)['name']
+        version = activity_versions(course_id, snapshot)['content_version']
+        return ok([annotated_job(j, course_name=name, snapshot=snapshot, version=version) for j in snapshot])
+
+    @app.get('/api/activity')
+    def activity(course_id: str, slide_version: str = '', content_version: str = ''):
+        snapshot = jobs.list(course_id)
+        name = service.store.course_header(course_id)['name']
+        versions = activity_versions(course_id, snapshot)
+        result = {**versions, 'runner': runner.snapshot() if runner else {'available': False, 'status': 'manual'},
+                  'jobs': [annotated_job(j, course_name=name, snapshot=snapshot, version=versions['content_version'])
+                           for j in snapshot]}
+        # The caller reloads the full snapshot on a material/package/answer change.
+        # Only a slide checkpoint needs this separate, smaller update.
+        if content_version == versions['content_version'] and slide_version != versions['slide_version']:
+            from .slide_guidance import slide_coverage
+            result['slide_coverage'] = slide_coverage(service, service.store.read(course_id), snapshot)
+        return ok(result)
 
     @app.get('/api/package')
     def get_package(course_id: str, package_id: str | None = None, preview: bool = False):
@@ -577,8 +679,13 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     @app.post('/api/challenge')
     def challenge(payload: dict):
         from .challenges import AnswerReviewManager
-        return ok(consents.annotate(AnswerReviewManager(service).request(payload['course_id'], payload['package_id'],
+        paper, package = payload.get('paper_id'), payload.get('package_id')
+        if (bool(paper) == bool(package) or paper and not AnswerReviewManager._paper_id(paper)
+                or package and AnswerReviewManager._paper_id(package)):
+            raise DataError('请选择题目所属的复习包或仿真卷')
+        return ok(consents.annotate(AnswerReviewManager(service).request(payload['course_id'], paper or package,
                   payload['question_id'], payload.get('reason') or '用户请求重新核对答案与解题过程。',
+                  reference_version=payload.get('reference_version'),
                   study_locale=_study_locale(payload.get('study_locale')))))
 
     def package_reference(cid, qid, pid=None, expected_version=None):
@@ -601,13 +708,8 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         paper_id, version = payload.get('paper_id'), payload.get('reference_version')
         if not paper_id:
             return package_reference(cid, qid, payload.get('package_id'), version)
-        paper = read_paper(service, jobs, cid, paper_id)
-        question = next((q for q in paper['questions'] if q['id'] == qid), None)
-        if question is None:
-            raise DataError('题目不属于指定仿真卷')
-        if version and question['reference_version'] != version:
-            raise DataError('仿真卷答案版本不一致，请刷新后提交')
-        return {**question, 'reference_paper_id': paper_id}
+        from .paper_workflow import paper_reference
+        return paper_reference(service, jobs, cid, paper_id, qid, version)
 
     @app.post('/api/answer')
     def answer(payload: dict):
@@ -622,6 +724,16 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
                                                                         **({'study_locale': locale} if locale else {})})
             attempt['review_job'] = consents.annotate(attempt['review_job'])
         return ok(attempt)
+
+    @app.get('/api/paper-export')
+    def export_paper(course_id: str, paper_id: str, study_locale: str = 'zh-CN'):
+        from fastapi.responses import HTMLResponse
+        from .paper_export import printable_paper
+        if not paper_id:
+            raise DataError('请选择要导出的仿真卷')
+        paper = read_paper(service, jobs, course_id, paper_id)
+        return HTMLResponse(printable_paper(paper, _study_locale(study_locale)),
+                            headers={'Content-Disposition': f'attachment; filename="{paper["id"]}.html"'})
 
     @app.post('/api/export')
     def export(payload: dict):
@@ -719,7 +831,7 @@ def launch(data_dir, *, defaults=None, browser=True, study_locale=None):
             if record is None:
                 raise DataError('本地工作台启动超时，已保留日志')
     from .desktop_shortcut import ensure_desktop_shortcut
-    shortcut = ensure_desktop_shortcut(root)
+    shortcut = ensure_desktop_shortcut(root, build_id=runtime_build_id())
     fragment = {'token': record['token']}
     if shortcut:
         fragment.update(shortcut=shortcut['status'], shortcut_name=shortcut['name'])

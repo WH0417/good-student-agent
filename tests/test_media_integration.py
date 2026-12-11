@@ -70,6 +70,25 @@ class MediaFlowTest(unittest.TestCase):
         self.assertEqual(len(next(iter(state["focus"].values()))["evidence"]), 1)
         self.assertEqual(state["sources"][first["source"]["id"]]["status"], "complete")
 
+    def test_single_file_reimport_reuses_readable_ocr_and_retries_only_real_gaps(self):
+        path = self.binary("课程试卷.pdf")
+        partial = {**recognition("已识别文字需要核对", "partial"),
+                   "page_results": [{"page": 1, "status": "partial", "method": "ocr", "line_count": 1}]}
+        with patch("good_student.ocr.process_document", return_value=partial) as adapter:
+            first = self.service.import_material(self.course, path, "exam")
+            revision = self.service.store.read(self.course)["revision"]
+            second = self.service.import_material(self.course, path, "exam")
+            self.assertTrue(second["duplicate"])
+            self.assertEqual(adapter.call_count, 1)
+            self.assertEqual(self.service.store.read(self.course)["revision"], revision)
+            sid = first["source"]["id"]
+            with self.service.store.transaction(self.course) as state:
+                state["sources"][sid]["page_results"].append({"page": 2, "status": "failed"})
+            self.service.import_material(self.course, path, "exam")
+            self.assertTrue(adapter.call_args.kwargs["retry_missing_only"])
+            self.service.process_source(self.course, sid)
+            self.assertFalse(adapter.call_args.kwargs.get("retry_missing_only", False))
+
     def test_retry_cannot_read_other_courses_source(self):
         audio = self.binary("pending.wav")
         first = self.service.import_material(self.course, audio, "audio", auto_process=False)

@@ -119,7 +119,7 @@ class ProgressCallbackError(ValueError):
     """A reporting failure must not be mistaken for a broken document page."""
 
 
-def process_document(path: Path, work_dir: Path, *, engine=None, on_progress=None) -> dict:
+def process_document(path: Path, work_dir: Path, *, engine=None, on_progress=None, retry_missing_only=False) -> dict:
     """Read an image or PDF, retaining actual page numbers and OCR evidence.
 
     ``engine`` may be an already-configured callable. The optional local backend
@@ -169,22 +169,32 @@ def process_document(path: Path, work_dir: Path, *, engine=None, on_progress=Non
                 raise
         return normalize_result(holder["engine"](image))
 
+    def restore_page(number):
+        if not use_cache:
+            return False
+        try:
+            saved = json.loads((cache / f'{number:05d}.json').read_text(encoding='utf-8'))
+        except (OSError, ValueError):
+            return False
+        if not isinstance(saved, dict) or saved.get('sha256') != fingerprint:
+            return False
+        record, page, segments = saved.get('record'), saved.get('page'), saved.get('segments')
+        if (not isinstance(record, dict) or record.get('page') != number or not isinstance(page, dict)
+                or page.get('number') != number or not isinstance(segments, list)):
+            return False
+        # Automatic recovery fills real gaps. An explicit OCR retry may improve low confidence text.
+        reviewable = (retry_missing_only and record.get('status') == 'partial' and record.get('method') == 'ocr'
+                      and segments and isinstance(page.get('text'), str) and page['text'].strip())
+        if record.get('status') != 'complete' and not reviewable:
+            return False
+        result['pages'].append(page)
+        result['page_results'].append(record)
+        result['segments'].extend(segments)
+        result['warnings'].extend(f'第 {number} 页：{warning}' for warning in record.get('warnings', []))
+        report_progress(number)
+        return True
+
     def save_page(number, native="", image=None, render=None, input_error=None):
-        checkpoint = cache / f'{number:05d}.json'
-        saved = None
-        if use_cache and checkpoint.exists():
-            try:
-                saved = json.loads(checkpoint.read_text(encoding='utf-8'))
-            except (OSError, ValueError, KeyError, TypeError):
-                pass
-        if (isinstance(saved, dict) and saved.get('sha256') == fingerprint
-                and saved.get('record', {}).get('status') == 'complete'
-                and isinstance(saved.get('page'), dict) and isinstance(saved.get('segments'), list)):
-            result['pages'].append(saved['page'])
-            result['page_results'].append(saved['record'])
-            result['segments'].extend(saved['segments'])
-            report_progress(number)
-            return
         segment_start = len(result['segments'])
         record = {"page": number, "status": "complete", "method": "native_text", "warnings": []}
         lines = []
@@ -238,7 +248,7 @@ def process_document(path: Path, work_dir: Path, *, engine=None, on_progress=Non
                 locator["ocr_confidence"] = line["confidence"]
             result["segments"].append({"text": line["text"], "locator": locator, "speaker": "unknown"})
         result["warnings"].extend(f"第 {number} 页：{warning}" for warning in record["warnings"])
-        atomic_json(checkpoint, {'sha256': fingerprint, 'page': result['pages'][-1],
+        atomic_json(cache / f'{number:05d}.json', {'sha256': fingerprint, 'page': result['pages'][-1],
                                  'record': record, 'segments': result['segments'][segment_start:]})
         report_progress(number)
 
@@ -248,6 +258,8 @@ def process_document(path: Path, work_dir: Path, *, engine=None, on_progress=Non
             document = _open_pdf(path)
             total_pages = len(document)
             for index in range(len(document)):
+                if restore_page(index + 1):
+                    continue
                 page = None
                 try:
                     page = document[index]
@@ -274,6 +286,8 @@ def process_document(path: Path, work_dir: Path, *, engine=None, on_progress=Non
         try:
             with _image_pages(path) as frames:
                 for number, frame in enumerate(frames, 1):
+                    if restore_page(number):
+                        continue
                     image = frame.copy()
                     try:
                         save_page(number, image=image)

@@ -1,4 +1,4 @@
-"""First-use Windows desktop shortcuts, isolated from the user's real desktop."""
+"""Windows desktop shortcut creation and refresh, isolated from the user's real desktop."""
 from contextlib import redirect_stdout
 from hashlib import sha256
 from io import BytesIO, StringIO
@@ -119,6 +119,34 @@ if ($env:LINK_TEST_TARGET) {
         self.assertEqual(list(self.desktop.glob("*.lnk")), [self.link])
         self.assertIsNone(desktop_shortcut.ensure_desktop_shortcut(self.data))
 
+    def test_refreshes_once_per_build_and_force_restores_deleted_link(self):
+        ensure = desktop_shortcut.ensure_desktop_shortcut
+        self.assertEqual(ensure(self.data, build_id="one")["status"], "created")
+        self.assertEqual(ensure(self.data, build_id="two")["status"], "updated")
+        self.assertIsNone(ensure(self.data, build_id="two"))
+        self.assertEqual(ensure(self.data, build_id="two", force=True)["status"], "updated")
+        self.link.unlink()
+        self.assertIsNone(ensure(self.data, build_id="three"))
+        self.assertEqual(ensure(self.data, build_id="three", force=True)["status"], "created")
+        self.check_target_and_icon(self.link)
+        self.assertIsNone(ensure(self.data, build_id="three"))
+
+    def test_retargets_legacy_entry_while_old_install_is_still_present(self):
+        installed = self.root / "另一份安装" / LAUNCHER
+        installed.parent.mkdir()
+        shutil.copyfile(self.launcher, installed)
+        self.shell_link(self.link, installed)
+        marker = Path(os.environ["LOCALAPPDATA"]) / "GoodStudent/desktop-shortcut.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps({"name": NAME, "target": str(installed)}), encoding="utf-8")
+        external = self.root / "资料与进度"
+        external.mkdir()
+        notice = desktop_shortcut.ensure_desktop_shortcut(external, build_id="new")
+        self.assertEqual(notice, {"status": "updated", "name": NAME})
+        self.check_target_and_icon(self.link)
+        self.assertEqual(self.shell_link(self.link)["arguments"], f'"{external}"')
+        self.assertTrue(installed.exists())
+
     def test_same_name_used_by_another_application_is_preserved(self):
         other = self.root / "其他程序.cmd"
         other.write_bytes(b"@exit /b 0\r\n")
@@ -134,6 +162,12 @@ if ($env:LINK_TEST_TARGET) {
         self.check_target_and_icon(alternative)
         self.assertEqual(self.shell_link(alternative)["arguments"], f'"{external}"')
         self.assertIsNone(desktop_shortcut.ensure_desktop_shortcut(external))
+        # Keep the numbered entry when its original name becomes available again.
+        self.link.unlink()
+        updated = desktop_shortcut.ensure_desktop_shortcut(self.data)
+        self.assertEqual(updated, {"status": "updated", "name": created["name"]})
+        self.assertEqual(self.shell_link(alternative)["arguments"], "")
+        self.assertFalse(self.link.exists())
 
     def test_unavailable_desktop_can_be_retried(self):
         with patch.object(desktop_shortcut, "_desktop_directory", side_effect=OSError("Unavailable")):

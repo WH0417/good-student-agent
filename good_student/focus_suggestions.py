@@ -101,9 +101,10 @@ class _QuestionBank:
         self.records = {}
         self.frequency = Counter()
         originals = (q for q in state.get("questions", {}).values() if q.get("origin") != "ai_generated")
+        excluded = set(bundle.get('manifest', {}).get('excluded_question_ids', []))
         for q in [*bundle.get("practice", []), *originals]:
             qid = q.get("id")
-            if not qid or qid in self.records:
+            if not qid or qid in self.records or qid in excluded:
                 continue
             sources = set(q.get("source_ids") or []) | {q.get("source_id")}
             refs = q.get("answer_source_refs") or q.get("source_refs") or []
@@ -289,6 +290,7 @@ def _scope(state, bundle):
     scope = {sid for sid, source in state["sources"].items() if source.get("kind") in _SUPPORTED_SOURCE}
     if bundle:
         scope.intersection_update(bundle["manifest"]["source_ids"])
+        scope.difference_update(bundle["manifest"].get("excluded_source_ids", []))
     return scope
 
 
@@ -304,7 +306,7 @@ def infer_focus(state, bundle=None, bank=None):
     scope = _scope(state, bundle)
     bank = bank or _QuestionBank(state, bundle or {}, scope)
     rows = list(_chapter_candidates(state, bundle or {}, scope, bank))
-    if not rows:
+    if not rows and not (bundle or {}).get('manifest', {}).get('exam_exclusions'):
         rows = sorted(_material_candidates(state, scope, bank), key=lambda row: row[0])[:8]
     blocked = {_subject_key(title) for item in focus.values() if item.get("status", "active") != "active"
                and (title := _subject(item.get("topic_title")))}
@@ -331,6 +333,8 @@ def focus_cards(state, bundle, existing):
     bank = _QuestionBank(state, bundle or {}, _scope(state, bundle))
     cards = {}
     for source in existing:
+        if source['id'] in (bundle or {}).get('manifest', {}).get('excluded_focus_ids', []):
+            continue
         item = dict(source)
         cards[item["id"]] = item
         if not listed_focus(item) or item.get("status", "active") != "active":

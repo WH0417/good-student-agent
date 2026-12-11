@@ -6,7 +6,7 @@ import zipfile
 
 def _document_parts(text, diagram, filenames):
     literals = [r"`[^`\n]+`", r"<a\s+id=[^>]+></a>", r"\]\([^()\n]+\)",
-                r"\[", r"\*\*", r"__", r"\|", r"^\s*(?:#{1,6}\s+|[-*>]\s+|\d+[.)]\s+)"]
+                r"\[", r"\*\*", r"__", r"\|", r"▶\ufe0f?", r"^\s*(?:#{1,6}\s+|[-*>]\s+|\d+[.)]\s+)"]
     literals.extend(re.escape(name) for name in sorted(filter(None, filenames), key=len, reverse=True))
     markup = re.compile("(" + "|".join(literals) + ")")
     fenced = None

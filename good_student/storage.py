@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+from copy import deepcopy
 from datetime import datetime, timezone
 import json
 import math
@@ -35,6 +36,12 @@ def resolved_path(value):
 
 def now():
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def exam_exclusions_text(value):
+    if not isinstance(value, str):
+        raise DataError("不考范围应填写文字；留空可清除")
+    return value.strip()
 
 
 def score_settings(score_max=100, passing_score=60):
@@ -105,6 +112,7 @@ def file_lock(path: Path, timeout=5):
 class Store:
     def __init__(self, root):
         self.root = resolved_path(root)
+        self._headers = {}
 
     def course_dir(self, course_id):
         if not isinstance(course_id, str) or not re.fullmatch(r"course_[0-9a-f]{12}", course_id):
@@ -142,16 +150,26 @@ class Store:
                 raise DataError(f"课程记录字段 {key} 损坏，已保留原文件")
         if not isinstance(state.get("revision"), int) or state["revision"] < 1:
             raise DataError("课程记录版本号损坏，已保留原文件")
+        from .practice import restore_exam_choice
+        for qid, question in state["questions"].items():
+            if not isinstance(question, dict):
+                raise DataError(f"题目记录 {qid} 损坏，已保留原文件")
+            sid = question.get("source_id")
+            source = state["sources"].get(sid) if isinstance(sid, str) else None
+            if question.get("origin") == "original" and isinstance(source, dict) and source.get("kind") == "exam":
+                restore_exam_choice(question)
         return state
 
     @contextmanager
-    def transaction(self, course_id):
+    def transaction(self, course_id, *, commit_if=None):
         directory = self.course_dir(course_id)
         if not (directory / "state.json").exists():
             raise DataError("课程不存在")
         with file_lock(directory / ".write.lock"):
             state = self.read(course_id)
             yield state
+            if commit_if is not None and not commit_if():
+                return
             state["revision"] += 1
             state["updated_at"] = now()
             atomic_json(directory / "state.json", state)
@@ -176,6 +194,21 @@ class Store:
         atomic_json(directory / "state.json", state)
         return state
 
+    def course_header(self, course_id):
+        """Polling needs the course identity and revision, not its extracted lessons."""
+        path = self.course_dir(course_id) / "state.json"
+        try:
+            info = path.stat()
+        except OSError as exc:
+            raise DataError(f"课程记录无法读取：{path}") from exc
+        stamp = (info.st_dev, info.st_ino, info.st_mtime_ns, info.st_size)
+        cached = self._headers.get(course_id)
+        if not cached or cached[0] != stamp:
+            state = self.read(course_id)
+            cached = stamp, {**state["course"], "revision": state["revision"]}
+            self._headers[course_id] = cached
+        return deepcopy(cached[1])
+
     def list_courses(self):
         directory = self.root / "courses"
         if not directory.exists():
@@ -185,8 +218,7 @@ class Store:
             if not item.is_dir() or not re.fullmatch(r"course_[0-9a-f]{12}", item.name):
                 continue
             try:
-                state = self.read(item.name)
-                result.append({**state["course"], "revision": state["revision"]})
+                result.append(self.course_header(item.name))
             except DataError as exc:
                 result.append({"id": item.name, "error": str(exc)})
         return result

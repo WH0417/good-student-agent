@@ -15,7 +15,7 @@
     '.job-errors p', '.job-banner-body > p', '.file-reading-note p',
     '.record-body h4', '.record-body p', '.notes-list details > summary', '.chapter-responses details > summary',
     '.course-map-card > .section-heading h2',
-    '.search-result h3', '.search-result p',
+    '.search-result-title', '.search-result-excerpt',
   ].join(',');
   const excluded = 'code,pre,kbd,math,svg,input,textarea,[contenteditable=true],[translate=no],.source-refs,.file-name,.type-icon,.badge,.slide-original';
   const extensions = /(?:^|[\\/])[^\\/<>]+\.(?:pptx?|pdf|docx?|xls[xm]?|md|txt|jpg|jpeg|png|zip|wav|mp3|m4a)$/i;

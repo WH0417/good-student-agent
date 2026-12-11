@@ -56,7 +56,7 @@ class AnswerChallengeTest(unittest.TestCase):
         manifest = self.packages.create(self.cid, job, [{"id": "stack", "title": "栈", "source_ids": [self.sid], "question_count": 1}])
         self.packages.write_chapter(self.cid, manifest["id"], "stack", self.content(answer, **extra))
         self.packages.write_overview(self.cid, manifest["id"], "这个测试课程用于验证原题来源、答案质疑、版本留存与解题方法关联。",
-                                     "flowchart TD\n A[课程] --> B[栈]")
+                                     "flowchart TD\n A[课程] --> B[栈]", comparisons=[], comparison_note="本轮资料仅提供一道栈题。")
         self.packages.publish(self.cid, manifest["id"])
         return manifest["id"]
 
@@ -162,7 +162,9 @@ class AnswerChallengeTest(unittest.TestCase):
         record = self.reviews.resolve(self.cid, job, result)
         self.assertEqual(record["decision"], "keep")
         self.assertEqual(record["answer"], "A")
-        self.assertEqual(self.packages.read(self.cid, pid)["practice"][0]["answer"], "A")
+        visible = self.packages.read(self.cid, pid)["practice"][0]
+        self.assertEqual(visible["answer"], "A")
+        self.assertEqual(visible["answer_basis"], "source_answer")
 
     def test_reviewed_reference_does_not_inherit_independent_credit_from_old_answer(self):
         pid = self.package()

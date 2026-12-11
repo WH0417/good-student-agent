@@ -250,6 +250,94 @@ class StudyLanguageWebTest(unittest.TestCase):
         card.get_by_text(chapter_summary, exact=True).wait_for()
         self.assertEqual(card.locator(".source-ref:visible").count(), 23)
 
+    def test_question_and_answer_citations_open_readers_for_cited_decks(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        base = "http://127.0.0.1:9179/"
+        course = {"id": "test-course", "name": "大数据批处理", "mode": "pass"}
+        question = {"id": "q1", "question": "Hive 的作用是什么？", "origin": "provided",
+                    "question_source": {"label": "资料原题", "refs": [{"source_id": "only-file"}]}}
+        files = {"deck": "仓库.pptx", "pdf": "Hive.pdf", "doc": "答案.docx",
+                 "old": "旧课件.ppt", "only-file": "复习讲义.pptx",
+                 "dup1": "同名.ppt", "dup2": "同名.ppt"}
+        refs = [
+            {"source_id": "deck", "locator": {"slide": 3}},
+            {"source_id": "pdf", "locator": {"page": 45}},
+            {"source_id": "deck", "locator": {"slide": 7}},
+            {"source_id": "deck", "locator": {"slide": 3}},
+            {"filename": "旧课件.ppt", "locator": {"slide": 7}},
+            {"source_id": "doc", "locator": {"paragraph": 182}},
+            {"source_id": "deck", "locator": {}},
+            {"source_id": "retired", "filename": "仓库.pptx", "locator": {"slide": 4}},
+            {"filename": "同名.ppt", "locator": {"slide": 1}},
+        ]
+        detail = {"course": course, "original_questions": [question],
+                  "sources": [{"id": key, "filename": name, "status": "complete", "page_count": 70}
+                              for key, name in files.items()]}
+        answer = {"answer": "数据仓库。", "answer_basis": "course_material", "answer_source_refs": refs}
+        images = []
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aYqkAAAAASUVORK5CYII=")
+
+        def respond(route):
+            url = urlsplit(route.request.url)
+            if not url.path.startswith("/api/"):
+                return route.fulfill(path=str(web / (url.path.lstrip("/") or "index.html")))
+            if url.path in ("/api/slide-image", "/api/source-page-image"):
+                query = parse_qs(url.query)
+                images.append((url.path, query["course_id"][0], query["source_id"][0], query["page"][0]))
+                return route.fulfill(body=png, content_type="image/png")
+            data = {"/api/courses": [course], "/api/course": detail, "/api/reveal": answer}.get(url.path, {})
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route(base + "**", respond)
+        p.goto(base + "?page=practice&practice=provided&course=test-course#token=test")
+        question_refs = p.locator(".question-source .source-ref-group")
+        question_refs.locator(":scope > summary").click()
+        question_refs.get_by_role("button", name="下载 PPT 原件").wait_for()
+        self.assertIn("复习讲义.pptx", question_refs.inner_text())
+        self.assertRegex(question_refs.inner_text(), r"(页.{0,8}待定位|待定位.{0,6}页|页码待核对)")
+        self.assertTrue(question_refs.get_by_role("button", name="下载 PPT 原件").is_visible())
+        self.assertEqual(question_refs.get_by_role("img").count(), 0)
+        p.locator(".answer-dropdown > summary").click()
+        group = p.locator(".answer-panel .source-ref-group")
+        group.locator(":scope > summary").wait_for()
+        self.assertEqual(images, [])
+        group.locator(":scope > summary").press("Enter")
+        readers = group.locator("details.slide-details")
+        readers.first.wait_for()
+        self.assertEqual(readers.count(), 3)
+        deck = readers.filter(has=p.locator("summary", has_text="仓库.pptx"))
+        deck.get_by_role("img", name="仓库.pptx · 第 3 页", exact=True).wait_for()
+        self.assertEqual(images, [("/api/slide-image", "test-course", "deck", "3")])
+        self.assertTrue(deck.get_by_role("button", name="下载 PPT 原件").is_visible())
+        picker = deck.get_by_role("combobox", name="选择原页")
+        self.assertEqual(picker.locator("option").evaluate_all("options => options.map(o => o.value)"), ["3", "7"])
+        self.assertTrue(deck.get_by_role("button", name="上一页").is_disabled())
+        deck.get_by_role("button", name="下一页").click()
+        deck.get_by_role("img", name="仓库.pptx · 第 7 页").wait_for()
+        self.assertTrue(deck.get_by_role("button", name="下一页").is_disabled())
+        picker.select_option("3")
+        deck.get_by_role("img", name="仓库.pptx · 第 3 页").wait_for()
+        deck.get_by_role("button", name="上下模式").click()
+        self.assertEqual(deck.locator(".slide-reader-stack .slide-original").count(), 2)
+        deck.get_by_role("button", name="单页模式").click()
+        self.assertEqual(deck.locator(".slide-original").count(), 1)
+        for filename, ext, page in [("Hive.pdf", "PDF", 45), ("旧课件.ppt", "PPT", 7)]:
+            book = readers.filter(has=p.locator("summary", has_text=filename))
+            summary = book.locator(":scope > summary")
+            self.assertFalse(book.evaluate("el => el.open"))
+            summary.press("Enter")
+            book.get_by_role("img", name=f"{filename} · 第 {page} 页", exact=True).wait_for()
+            self.assertTrue(book.get_by_role("button", name=f"下载 {ext} 原件").is_visible())
+            summary.press("Enter")
+            self.assertEqual(book.get_by_role("img").count(), 0)
+        self.assertIn("答案.docx", group.inner_text())
+        self.assertIn("同名.ppt", group.inner_text())
+        self.assertEqual(images, [("/api/slide-image", "test-course", "deck", "3"),
+                                  ("/api/slide-image", "test-course", "deck", "7"),
+                                  ("/api/source-page-image", "test-course", "pdf", "45"),
+                                  ("/api/slide-image", "test-course", "old", "7")])
+
     def test_review_and_navigation_preferences_survive_refresh(self):
         web = Path(__file__).resolve().parents[1] / "web"
         course = {"id": "test-course", "name": "Linux", "mode": "high"}
@@ -317,6 +405,60 @@ class StudyLanguageWebTest(unittest.TestCase):
         body.get_by_text("Check disk size.", exact=True).wait_for()
         self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), 375)
 
+    def test_background_progress_keeps_open_focus_and_failed_authorization_can_retry(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        mime = {".html": "text/html", ".css": "text/css", ".js": "application/javascript", ".ico": "image/x-icon"}
+        course = {"id": "test-course", "name": "算法", "mode": "high"}
+        name = "BoundsAnalysisOnNestedLoopCounter0"
+        running = {"id": "live", "course_id": course["id"], "kind": "build", "status": "running", "progress": {"percent": 10}}
+        waiting = {"id": "waiting", "course_id": course["id"], "kind": "paper", "status": "waiting_agent",
+                   "authorization_required": True, "authorization": {"source_names": ["原卷.pdf"]}}
+        detail = {"course": course, "jobs": [running, waiting], "runner": {"available": True},
+                  "focus": [{"id": "loop", "source_type": "user_designated", "title": name,
+                             "method_steps": ["先列出每层循环的上界。"]}]}
+        consents = []
+
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if not path.startswith("/api/"):
+                file = web / (path.lstrip("/") or "index.html")
+                return route.fulfill(path=str(file), content_type=mime[file.suffix])
+            if path == "/api/consent":
+                consents.append(route.request.post_data_json)
+                if len(consents) == 1:
+                    return route.fulfill(status=409, json={"ok": False, "error": "请重新确认"})
+                waiting["authorization_required"] = False
+            data = {"/api/courses": [course], "/api/course": detail, "/api/defaults": {}}.get(path)
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        errors = []
+        p.on("pageerror", lambda error: errors.append(str(error)))
+        p.set_viewport_size({"width": 320, "height": 800})
+        p.route("http://127.0.0.1:9179/**", respond)
+        p.goto("http://127.0.0.1:9179/?page=focus&course=test-course#token=test")
+        p.get_by_text(name, exact=True).wait_for()
+        self.assertEqual(p.evaluate("document.documentElement.scrollWidth"), 320)
+        method = p.locator(".focus-method")
+        method.locator("summary").click()
+        p.evaluate("window.originalMethod = document.querySelector('.focus-method'); document.activeElement.blur()")
+        running["progress"]["percent"] = 60
+        p.evaluate("window.dispatchEvent(new Event('focus'))")
+        p.locator(".job-percent", has_text="60%").wait_for()
+        self.assertTrue(p.evaluate("window.originalMethod === document.querySelector('.focus-method') && window.originalMethod.open"))
+
+        p.locator("#navigation").get_by_role("button", name="资料与设置").click()
+        p.get_by_role("button", name="允许 Codex 处理", exact=True).click()
+        confirm = p.locator("#consent-allow")
+        confirm.click()
+        p.get_by_text("请重新确认", exact=True).wait_for()
+        self.assertTrue(confirm.is_enabled())
+        self.assertTrue(confirm.evaluate("button => button === document.activeElement"))
+        confirm.click()
+        p.locator("#consent-dialog").wait_for(state="hidden")
+        self.assertEqual(consents, [{"course_id": course["id"], "job_id": "waiting", "allow": True}] * 2)
+        self.assertEqual(errors, [])
+
     def test_material_directory_counts_and_resume_across_modes(self):
         web = Path(__file__).resolve().parents[1] / "web"
         course = {"id": "test-course", "name": "Linux", "mode": "high"}
@@ -350,7 +492,9 @@ class StudyLanguageWebTest(unittest.TestCase):
         p.goto("http://127.0.0.1:9179/?page=overview&course=test-course#token=test")
         p.get_by_role("button", name="继续旧专题").wait_for()
         self.assertEqual(p.locator(".stat-card").filter(has_text="复习章节").locator(".stat-value").inner_text(), "1章")
-        self.assertEqual(p.locator(".progress-ring strong").inner_text(), "0%")
+        progress = p.get_by_role("progressbar", name="章节阅读进度")
+        self.assertEqual(progress.get_attribute("value"), "0")
+        self.assertEqual(progress.get_attribute("max"), "1")
         row = p.locator(".chapter-row").filter(has_text=material["title"])
         row.get_by_text("课件", exact=True).wait_for()
         row.get_by_role("button", name="查看").click()
@@ -377,6 +521,157 @@ class StudyLanguageWebTest(unittest.TestCase):
         p.locator("#missing-slides-dialog").get_by_role("button").first.click()
         p.locator("#chapter-index .active").get_by_text("教材", exact=True).wait_for()
         p.locator(".chapter-focus-summary").get_by_text("本章重点。", exact=True).wait_for()
+
+    def test_course_exam_exclusions_can_be_submitted_saved_and_cleared(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        base = "http://127.0.0.1:9179/"
+        courses = {cid: {"id": cid, "name": name, "mode": "pass"}
+                   for cid, name in [("db", "数据库"), ("linux", "Linux")]}
+        writes = []
+
+        def respond(route):
+            url = urlsplit(route.request.url)
+            if not url.path.startswith("/api/"):
+                return route.fulfill(path=str(web / (url.path.lstrip("/") or "index.html")))
+            data = {}
+            if url.path == "/api/courses":
+                data = list(courses.values())
+            elif url.path == "/api/course":
+                course = courses[parse_qs(url.query)["course_id"][0]]
+                data = {"course": course, "sources": [{"id": "s1", "filename": "课件.pptx", "kind": "material"}]}
+                if course["id"] == "db":
+                    data["package"] = {"manifest": {"id": "pkg", "exam_exclusions": "不考分桶",
+                        "original_question_ids": ["in"], "excluded_question_ids": ["out"]}}
+                    data["original_questions"] = [{"id": key, "origin": "provided", "question": stem}
+                        for key, stem in [("in", "什么是分区？"), ("out", "什么是分桶？"), ("other", "其他资料中的题目")]]
+            elif url.path in {"/api/exam-scope", "/api/jobs"} and route.request.method == "POST":
+                payload = route.request.post_data_json
+                writes.append((url.path, payload["course_id"], payload.get("exam_exclusions")))
+                course = courses[payload["course_id"]]
+                course["exam_exclusions"] = payload["exam_exclusions"]
+                data = course if url.path == "/api/exam-scope" else {"id": "job1", "source_ids": ["s1"]}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route(base + "**", respond)
+        p.goto(base + "?page=materials&course=db#token=test")
+        scope = p.get_by_role("textbox", name="不考范围（可选）", exact=True)
+        scope.fill("第 8 章不考；第 5 章保留基础题")
+        with p.expect_response(lambda response: "/api/jobs" in response.url and response.request.method == "POST"):
+            p.get_by_role("button", name="提交整理任务").click()
+        self.assertEqual(writes, [("/api/jobs", "db", "第 8 章不考；第 5 章保留基础题")])
+        p.reload()
+        self.assertEqual(scope.input_value(), writes[0][2])
+        p.locator("#course-select").select_option("linux")
+        p.wait_for_function("document.querySelector('#exam-exclusions')?.value === ''")
+        p.locator("#course-select").select_option("db")
+        p.wait_for_function("document.querySelector('#exam-exclusions')?.value.includes('第 8 章')")
+        scope.fill("")
+        with p.expect_response(lambda response: "/api/exam-scope" in response.url):
+            p.get_by_role("button", name="保存不考范围").click()
+        self.assertEqual(writes[-1], ("/api/exam-scope", "db", ""))
+        p.reload()
+        self.assertEqual(scope.input_value(), "")
+        # A changed preference applies to the next build. This published package keeps its frozen scope.
+        p.goto(base + "?page=practice&practice=provided&course=db#token=test")
+        p.locator(".question-stem").get_by_text("什么是分区？").wait_for()
+        self.assertEqual(p.locator(".question-stem").count(), 1)
+
+    def test_comparison_followups_stay_with_their_item_and_legacy_packages_can_generate(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        base = "http://127.0.0.1:9179/"
+        course = {"id": "c1", "name": "存储", "mode": "pass"}
+        bundle = {"manifest": {"id": "pkg1"}, "mindmap": "mindmap\n  root((存储))"}
+        item = {"id": "io", "title": "读与写", "concepts": ["读取", "写入"],
+                "rows": [{"dimension": "结果", "values": ["返回内容", "保存内容"]}]}
+        detail = {"course": course, "package": bundle, "responses": [], "jobs": []}
+        submitted = []
+
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if not path.startswith("/api/"):
+                return route.fulfill(path=str(web / (path.lstrip("/") or "index.html")))
+            data = {"/api/defaults": {}, "/api/courses": [course], "/api/course": detail}.get(path, {})
+            if path == "/api/jobs" and route.request.method == "POST":
+                payload = route.request.post_data_json
+                submitted.append(payload)
+                settings = payload["settings"]
+                action = settings["comparison_action"]
+                job_id = f"job{len(submitted)}"
+                data = {"id": job_id, "kind": "question", "status": "completed",
+                        "settings": settings, "request": payload["request"]}
+                detail["jobs"].append(data)
+                if action == "generate":
+                    bundle["comparisons"] = [item]
+                elif action == "revise":
+                    item["example"] = "读取已有订单，写入订单更新。"
+                detail["responses"].append({**settings, "job_id": job_id, "request": payload["request"], "text": "答复：" + action})
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route(base + "**", respond)
+        p.goto(base + "?page=map&course=c1#token=test")
+        p.get_by_role("heading", name="知识总结", exact=True).wait_for()
+        p.get_by_role("tab", name="思维导图", exact=True).press("ArrowRight")
+        p.get_by_role("button", name="生成重点对比总结", exact=True).click()
+        card = p.locator("[data-comparison-id=io]")
+        card.get_by_text("读与写", exact=True).wait_for()
+        card.locator(".comparison-compose > summary").click()
+        form = card.locator(".comparison-prompt")
+        for action, request in [("ask", "为什么？"), ("revise", "请补一个订单例子")]:
+            form.get_by_role("combobox").select_option(action)
+            form.get_by_role("textbox").fill(request)
+            form.get_by_role("button", name="提交", exact=True).click()
+            card.get_by_text("答复：" + action, exact=True).wait_for()
+        card.get_by_text(item["example"], exact=True).wait_for()
+        self.assertEqual([s["settings"]["comparison_action"] for s in submitted], ["generate", "ask", "revise"])
+        self.assertTrue(all(s["settings"]["package_id"] == "pkg1" for s in submitted))
+        self.assertEqual([s["settings"].get("comparison_id") for s in submitted], [None, "io", "io"])
+        self.assertEqual(card.get_by_text("答复：generate", exact=True).count(), 0)
+
+    def test_comparison_card_changes_concepts_and_dimensions_and_stacks_on_mobile(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        base = "http://127.0.0.1:9179/"
+        course = {"id": "course-test", "name": "存储", "mode": "pass"}
+        item = {"id": "storage", "title": "三种存储的定位方式", "summary": "查找入口和保存位置。",
+                "concepts": ["HDFS", "HBase", "Kafka"], "rows": [
+                    {"group": "读取", "dimension": "入口", "values": ["NameNode", "RegionServer", "Leader"]},
+                    {"group": "写入", "dimension": "入口", "values": ["申请块", "定位行", "选择分区"]},
+                    {"group": "写入", "dimension": "步骤", "values": ["1. 建管线\n2. 发数据", "先写日志", "追加消息"]}],
+                "example": "对一个新订单查询写入位置。", "pitfall": "先区分定位和传输。",
+                "source_refs": [{"filename": "存储课件.pptx", "locator": {"slide": 8}}]}
+        detail = {"course": course, "package": {"manifest": {"id": "pkg"}, "comparisons": [item]}}
+
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if not path.startswith("/api/"):
+                return route.fulfill(path=str(web / (path.lstrip("/") or "index.html")))
+            data = {"/api/courses": [course], "/api/course": detail, "/api/defaults": {}}.get(path, {})
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.set_viewport_size({"width": 1440, "height": 900})
+        p.route(base + "**", respond)
+        p.goto(base + "?page=map&course=course-test#token=test")
+        p.get_by_role("tab", name="重点对比总结").click()
+        card = p.locator(".comparison-card")
+        lanes = card.locator(".comparison-lane")
+        self.assertEqual(lanes.locator("h4").all_text_contents(), ["HDFS", "HBase"])
+        self.assertAlmostEqual(lanes.first.bounding_box()["y"], lanes.last.bounding_box()["y"], delta=2)
+        self.assertEqual(lanes.first.locator("li").count(), 2)
+        card.get_by_role("button", name="读取", exact=True).press("Enter")
+        self.assertEqual(lanes.first.locator(".comparison-stage").count(), 1)
+        card.get_by_role("combobox", name="对比对象一").select_option(label="Kafka")
+        card.get_by_role("combobox", name="对比对象二").select_option(label="Kafka")
+        self.assertEqual(lanes.locator("h4").all_text_contents(), ["HBase", "Kafka"])
+        self.assertEqual(lanes.last.locator(".markdown").inner_text(), "Leader")
+        p.get_by_role("tab", name="思维导图").click()
+        p.get_by_role("tab", name="重点对比总结").click()
+        self.assertEqual(card.get_by_role("button", name="读取", exact=True).get_attribute("aria-pressed"), "true")
+        self.assertEqual(lanes.locator("h4").all_text_contents(), ["HBase", "Kafka"])
+        p.set_viewport_size({"width": 390, "height": 844})
+        self.assertGreater(lanes.last.bounding_box()["y"], lanes.first.bounding_box()["y"] + 20)
+        self.assertLessEqual(card.evaluate("e => e.scrollWidth - e.clientWidth"), 1)
 
     def test_missing_slide_lessons_can_be_queued_without_rebuilding_chapters(self):
         web = Path(__file__).resolve().parents[1] / "web"
@@ -484,7 +779,7 @@ class StudyLanguageWebTest(unittest.TestCase):
         self.assertIn(("high", "zk-deck"), calls)
         self.assertEqual(p.locator(".chapter-slide-insights").count(), 0)
         p.get_by_role("button", name="练习这一章 →").click()
-        self.assertEqual(p.get_by_role("combobox", name="按章节筛选当前来源的题目").input_value(), "ch04")
+        self.assertEqual(p.get_by_role("combobox", name="章节", exact=True).input_value(), "ch04")
         p.get_by_text("副本放在哪儿？", exact=True).wait_for()
         course["mode"] = "high"
         p.goto("http://127.0.0.1:9179/?page=chapters&course=test-course&chapter=ch05#token=test")
@@ -497,6 +792,216 @@ class StudyLanguageWebTest(unittest.TestCase):
         p.get_by_role("combobox", name="对应资料章").select_option("fs-deck")
         p.locator(".slide-lesson").get_by_text("从副本读取数据块。").wait_for()
         self.assertEqual(calls[-1], ("high", "fs-deck"))
+
+    def test_open_answer_accepts_ime_input_during_course_refresh(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        base = "http://127.0.0.1:9179/"
+        course = {"id": "test-course", "name": "大数据批处理", "mode": "high"}
+        question = {"id": "q2", "origin": "original", "type": "short_answer",
+                    "question": "批处理与流处理的区别是什么？", "reference_version": "v1"}
+        detail = {"course": course, "original_questions": [question], "content_version": "1",
+                  "question_views": {"q2": {"answer_viewed": True, "reference_version": "v1"}}}
+        pending_reads, submissions = [], []
+        hold_refresh = False
+
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if not path.startswith("/api/"):
+                return route.fulfill(path=str(web / (path.lstrip("/") or "index.html")))
+            if path == "/api/course" and hold_refresh:
+                pending_reads.append(route)
+                return
+            data = {"/api/courses": [course], "/api/course": detail}.get(path, {})
+            if path == "/api/answer":
+                submitted = route.request.post_data_json
+                submissions.append(submitted)
+                data = {"result": "unsure", "response": submitted["response"], "question_id": "q2",
+                        "reference": {"answer": "按批次处理和持续处理。"}}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route(base + "**", respond)
+        p.goto(base + "?page=practice&practice=provided&course=test-course#token=test")
+        area = p.locator(".question-card textarea.answer-area")
+        area.wait_for()
+        hold_refresh = True
+        with p.expect_request(lambda req: urlsplit(req.url).path == "/api/course"):
+            p.locator("#refresh-button").click()
+        area.click()
+        session = p.context.new_cdp_session(p)
+        session.send("Input.imeSetComposition", {"text": "pi", "selectionStart": 2, "selectionEnd": 2})
+        hold_refresh = False
+        detail["content_version"] = "2"
+        pending_reads[0].fulfill(json={"ok": True, "data": detail})
+        p.locator("#refresh-button:not(:disabled)").wait_for()
+        self.assertTrue(area.evaluate("node => document.activeElement === node"))
+        session.send("Input.insertText", {"text": "批处理"})
+        area.press("Enter")
+        p.keyboard.insert_text("流处理")
+        self.assertEqual(area.input_value(), "批处理\n流处理")
+        p.get_by_role("button", name="提交作答").click()
+        p.locator(".answer-panel").wait_for()
+        self.assertEqual([item["response"] for item in submissions], ["批处理\n流处理"])
+        self.assertTrue(submissions[0]["used_hint"])
+
+    def test_viewing_third_practice_answer_keeps_reading_position(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        base = "http://127.0.0.1:9179/"
+        course = {"id": "test-course", "name": "数据库", "mode": "pass"}
+        questions = [{"id": f"q{i}", "question": f"第 {i} 道题的题干。", "origin": "provided",
+                      "type": "short", "reference_version": "a"} for i in range(1, 13)]
+        explanation = "\n\n".join(f"第 {i} 步，根据资料分析题目。" for i in range(1, 15))
+        detail = {"course": course, "original_questions": questions, "attempts": [], "jobs": []}
+        revealed = []
+
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if not path.startswith("/api/"):
+                return route.fulfill(path=str(web / (path.lstrip("/") or "index.html")))
+            data = {"/api/courses": [course], "/api/defaults": {}, "/api/course": detail,
+                    "/api/activity": {"content_version": detail["content_version"], "jobs": []}}.get(path, {})
+            if path == "/api/reveal":
+                question_id = route.request.post_data_json["question_id"]
+                revealed.append(question_id)
+                detail["question_views"][question_id] = {"answer_viewed": True, "reference_version": "a"}
+                detail["content_version"] = str(len(revealed) + 1)
+                data = {"id": question_id, "answer": "课程参考答案", "explanation": explanation}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route(base + "**", respond)
+        for width in (1440, 390):
+            with self.subTest(width=width):
+                revealed.clear()
+                detail.update(content_version="1", question_views={})
+                p.set_viewport_size({"width": width, "height": 780})
+                p.goto(base + f"?page=practice&practice=provided&course=test-course&width={width}#token=test")
+                for i in (1, 2, 3):
+                    card = p.locator(f"#practice-question-{i}")
+                    summary = card.locator(".answer-dropdown > summary")
+                    summary.evaluate("n => n.scrollIntoView({block:'center', behavior:'instant'})")
+                    p.evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+                    y = summary.bounding_box()["y"]
+                    summary.click()
+                    card.get_by_text("课程参考答案", exact=True).wait_for()
+                    p.wait_for_load_state("networkidle")
+                self.assertAlmostEqual(summary.bounding_box()["y"], y, delta=4)
+                # Returning to the window also reconciles the newly saved view on the server.
+                # Wait for the updated course payload, which follows the activity version check.
+                with p.expect_response(lambda response: urlsplit(response.url).path == "/api/course"):
+                    p.evaluate("window.dispatchEvent(new Event('focus'))")
+                p.evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+                self.assertAlmostEqual(summary.bounding_box()["y"], y, delta=4)
+                for key in ("Space", "Enter"):
+                    summary.press(key)
+                    p.evaluate("new Promise(done => requestAnimationFrame(() => requestAnimationFrame(done)))")
+                    self.assertAlmostEqual(summary.bounding_box()["y"], y, delta=4)
+                self.assertEqual(revealed, ["q1", "q2", "q3"])
+
+    def test_optional_visuals_in_submitted_answers_and_slide_lessons(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        base = "http://127.0.0.1:9179/"
+        course = {"id": "test-course", "name": "大数据批处理", "mode": "high"}
+        chapter = {"id": "ch1", "title": "MapReduce 词频统计", "chapter_kind": "material", "status": "source"}
+        question = {"id": "q1", "question": "词频统计时，相同的词在哪一步汇合？", "origin": "provided"}
+        flow = ("| ▶ 步骤 | Map 输出 | Shuffle 分组 | Reduce 结果 |\n"
+                "| --- | --- | --- | --- |\n"
+                "| 拆成键值对 | 猫→1，狗→1，猫→1 | 等待输入 | 等待分组 |\n"
+                "| 汇集相同的词 | 已发出 | 猫：[1, 1]，狗：[1] | 等待分组 |\n"
+                "| 分组求和 | 已发出 | 分组完成 | 猫→2，狗→1 |")
+        comparison = "| 阶段 | 负责什么 |\n| --- | --- |\n| Shuffle | 把相同的词聚到一起 |\n| Reduce | 对同一个词的计数求和 |"
+        explanation = "假设原始记录只有三个词：猫、狗、猫。观察两次出现的猫如何合到一起。\n\n" + flow
+        reference = {"answer": "Shuffle 阶段。", "answer_origin": "source", "explanation": explanation}
+        detail = {"course": course, "package": {"manifest": {"id": "pkg", "chapters": [chapter]},
+                                                "practice": [question]}, "attempts": []}
+        deck = {"source_id": "map", "filename": "词频统计示例.pptx", "guidance_ready": True,
+                "pages": [{"number": n} for n in (1, 2, 3)],
+                "guided": [{"start": 1, "end": 1, "title": "三个词怎样汇总成两个计数？",
+                            "text": explanation + "\n\n" + comparison},
+                           {"start": 2, "end": 2, "title": "只有一个步骤", "text": "| ▶ 步骤 | 状态 |\n| --- | --- |\n| 结束 | 已保存 |"},
+                           {"start": 3, "end": 3, "title": "复习", "text": (
+                               "聚集之后再求和。\n\n### 查计数\n\n1. **读记录。**\n\n"
+                               "   ```sql\n   SELECT word, count FROM counts;\n   ```\n\n"
+                               "2. 核对输出。\n- 数据只有三个词。")}]}
+        answers = []
+
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if not path.startswith("/api/"):
+                return route.fulfill(path=str(web / (path.lstrip("/") or "index.html")))
+            data = {"/api/courses": [course], "/api/course": detail, "/api/defaults": {},
+                    "/api/chapter-insights": {"slides": {"status": "ready", "decks": [deck]}}}.get(path)
+            if path == "/api/answer":
+                response = route.request.post_data_json["response"]
+                answers.append(response)
+                data = {"question_id": question["id"], "package_id": "pkg", "result": "correct",
+                        "response": response, "reference": reference}
+                detail["attempts"].append(data)
+            if path == "/api/study-translation":
+                data = {"translations": route.request.post_data_json["texts"]}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route(base + "**", respond)
+        p.goto(base + "?page=practice&practice=provided&course=test-course#token=test")
+        p.get_by_text(question["question"], exact=True).wait_for()
+        self.assertEqual(p.locator(".study-flow").count(), 0)
+        self.assertEqual(p.get_by_text(reference["answer"], exact=True).count(), 0)
+        p.locator(".answer-area").fill("Shuffle")
+        p.locator(".question-actions button[type=submit]").click()
+        answer_panel = p.locator(".answer-panel")
+        answer_panel.locator(".study-flow").wait_for()
+        self.assertTrue(answer_panel.get_by_text(reference["answer"], exact=True).is_visible())
+        self.assertEqual(answers, ["Shuffle"])
+        p.locator(".answer-dropdown > summary").click()
+        self.assertTrue(answer_panel.locator(".study-flow").is_hidden())
+
+        p.goto(base + "?page=chapters&course=test-course&chapter=ch1#token=test")
+        p.get_by_role("navigation", name="本章导航").get_by_role("button", name="PPT 讲解").click()
+        lessons = p.locator(".slide-lesson")
+        lesson = lessons.first
+        diagram = lesson.locator(".study-flow")
+        diagram.wait_for()
+        self.assertEqual(lessons.nth(1).locator("table").count(), 1)
+        self.assertEqual(lessons.nth(1).locator(".study-flow").count(), 0)
+        self.assertEqual(lessons.nth(2).locator("table, .study-flow").count(), 0)
+        self.assertTrue(lessons.nth(2).get_by_text("聚集之后再求和。", exact=True).is_visible())
+        recap = lessons.nth(2)
+        self.assertTrue(recap.get_by_role("heading", level=4, name="查计数").is_visible())
+        self.assertEqual(recap.locator("ol > li").count(), 2)
+        self.assertEqual(recap.locator("ol > li:first-child pre code").text_content(), "SELECT word, count FROM counts;")
+        self.assertEqual(recap.locator("ul > li").count(), 1)
+        self.assertTrue(lesson.get_by_role("rowheader", name="Shuffle", exact=True).is_visible())
+        self.assertTrue(lesson.get_by_role("columnheader", name="负责什么").is_visible())
+        next_step = diagram.locator('[data-flow-action="next"]')
+        previous = diagram.locator('[data-flow-action="previous"]')
+        play = diagram.locator('[data-flow-action="play"]')
+        cells = diagram.locator(".study-flow-cell")
+        self.assertTrue(previous.is_disabled())
+        next_step.press("Enter")
+        self.assertIn("猫：[1, 1]", cells.all_inner_texts()[1])
+        previous.click()
+        play.click()
+        self.assertEqual(play.inner_text().strip(), "暂停")
+        play.click()
+        self.assertTrue(previous.is_disabled())
+        p.clock.install()
+        play.click()
+        p.clock.run_for(6600)
+        self.assertTrue(next_step.is_disabled())
+        self.assertEqual(play.inner_text().strip(), "重播")
+        self.assertIn("猫→2", cells.all_inner_texts()[-1])
+        diagram.locator("details > summary").click()
+        self.assertEqual(diagram.locator("details table tbody tr").count(), 3)
+        diagram.locator("details > summary").click()
+        p.set_viewport_size({"width": 360, "height": 780})
+        self.assertTrue(p.evaluate("document.documentElement.scrollWidth <= innerWidth"))
+        play.click()
+        self.assertTrue(previous.is_disabled())
+        self.assertEqual(play.inner_text().strip(), "暂停")
+        next_step.click()
+        self.assertEqual(play.inner_text().strip(), "播放")
+        self.assertIn("猫：[1, 1]", cells.all_inner_texts()[1])
 
     def test_topic_lessons_and_original_pages_are_separate(self):
         web = Path(__file__).resolve().parents[1] / "web"
@@ -602,6 +1107,176 @@ class StudyLanguageWebTest(unittest.TestCase):
         originals.get_by_role("combobox", name="Select a page").select_option("40")
         originals.get_by_role("img", name="ZooKeeper.pdf · Page 40").wait_for()
         self.assertNotIn("20", images)
+
+    def test_long_slide_topic_navigation(self):
+        web = Path(__file__).resolve().parents[1] / "web"
+        course = {"id": "course", "name": "课程", "mode": "high"}
+        chapter = {"id": "ch", "title": "资料", "chapter_kind": "material", "status": "source"}
+        detail = {"course": course, "package": {"manifest": {"id": "pkg", "chapters": [chapter]}}}
+
+        def deck(name, count):
+            return {"source_id": name, "filename": name + ".pdf", "format": "pdf", "guidance_ready": True,
+                    "pages": [{"number": n, "source_text": f"原页 {n}"} for n in range(1, 3 * count + 1)],
+                    "guided": [{"start": 3 * i + 1, "end": 3 * i + 3, "title": f"{name}主题{i + 1}",
+                                "text": "\n\n".join(f"第 {n} 段解释。" for n in range(1, 13))}
+                               for i in range(count)]}
+
+        decks = [deck("甲", 16), deck("乙", 16), deck("丙", 1)]
+        api = {"/api/courses": [course], "/api/course": detail, "/api/defaults": {},
+               "/api/chapter-insights": {"slides": {"status": "ready", "decks": decks}}}
+        png = b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aYqkAAAAASUVORK5CYII=")
+
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if not path.startswith("/api/"):
+                return route.fulfill(path=str(web / (path.lstrip("/") or "index.html")))
+            if path == "/api/source-page-image":
+                return route.fulfill(body=png, content_type="image/png")
+            return route.fulfill(json={"ok": True, "data": api.get(path, {})})
+
+        p = self.page
+        p.set_viewport_size({"width": 1760, "height": 960})
+        p.route("http://127.0.0.1:9179/**", respond)
+        p.goto("http://127.0.0.1:9179/?page=chapters&course=course#token=test")
+        # Cached decks often mount while the PPT section is still closed.
+        p.locator("slide-topic-guide").first.wait_for(state="attached")
+        self.assertFalse(p.locator(".chapter-slides").evaluate("section => section.open"))
+        p.get_by_role("navigation", name="本章导航").get_by_role("button", name="PPT 讲解").click()
+        articles = p.locator(".slide-deck")
+        articles.nth(2).wait_for()
+        self.assertEqual(articles.nth(2).locator(".slide-topic-nav").count(), 0)
+        nav = articles.first.locator(".slide-topic-nav")
+        links = nav.locator(".slide-topic-rail a")
+        choices = nav.get_by_role("combobox")
+        self.assertEqual(links.count(), 16)
+        self.assertIn("甲主题8", choices.locator("option").nth(7).inner_text())
+        self.assertNotEqual(links.nth(7).get_attribute("href"),
+                            articles.nth(1).locator(".slide-topic-rail a").nth(7).get_attribute("href"))
+
+        toggle = articles.first.locator(".slide-outline-toggle")
+        outline = articles.first.locator(".slide-outline-dock .slide-topic-outline")
+        outline.wait_for()
+        self.assertEqual(toggle.get_attribute("aria-expanded"), "true")
+        titles = outline.get_by_role("link")
+        self.assertEqual(titles.count(), 16)
+        self.assertIn("甲主题8", titles.nth(7).inner_text())
+        self.assertEqual(titles.nth(7).get_attribute("href"), links.nth(7).get_attribute("href"))
+        toggle.click()
+        outline.wait_for(state="hidden")
+        self.assertEqual(toggle.get_attribute("aria-expanded"), "false")
+        self.assertTrue(choices.is_visible())
+        toggle.click()
+        outline.wait_for()
+        titles.nth(4).focus()
+        titles.nth(4).press("Enter")
+        links.nth(4).and_(p.locator('[aria-current="location"]')).wait_for()
+        self.assertTrue(articles.first.locator(".slide-lesson").nth(4).evaluate("el => el === document.activeElement"))
+        self.assertEqual(choices.evaluate("el => el.selectedIndex"), 4)
+
+        p.emulate_media(reduced_motion="reduce")
+        links.nth(7).click()
+        links.nth(7).and_(p.locator('[aria-current="location"]')).wait_for()
+        middle = articles.first.locator(".slide-lesson").nth(7)
+        self.assertEqual(links.nth(7).get_attribute("href"), "#" + middle.get_attribute("id"))
+        self.assertTrue(middle.evaluate("el => el === document.activeElement"))
+        middle_heading = middle.get_by_role("heading", level=3)
+        heading_y = middle_heading.bounding_box()["y"]
+        self.assertGreaterEqual(heading_y + 1, nav.evaluate("el => el.getBoundingClientRect().bottom"))
+        self.assertLess(heading_y, p.viewport_size["height"])
+        original = middle.locator("details.slide-details")
+        original.locator("summary").click()
+        original.get_by_role("combobox").select_option("24")
+        original.get_by_role("img", name="甲.pdf · 第 24 页").wait_for()
+
+        # Simulate reading the next topics without clicking a navigation control.
+        articles.first.locator(".slide-lesson").nth(10).evaluate(
+            "node => window.scrollBy({top: node.getBoundingClientRect().top + 35, behavior: 'instant'})")
+        links.nth(10).and_(p.locator('[aria-current="location"]')).wait_for()
+        self.assertEqual(choices.evaluate("el => el.selectedIndex"), 10)
+        self.assertEqual(titles.nth(10).get_attribute("aria-current"), "location")
+
+        fold = nav.locator(".slide-nav-fold")
+        controls = nav.locator(".slide-nav-controls")
+        fold.focus()
+        fold.press("Space")
+        controls.wait_for(state="hidden")
+        self.assertEqual(fold.get_attribute("aria-expanded"), "false")
+        self.assertEqual(nav.get_by_role("button", name="展开导航").count(), 1)
+        self.assertTrue(fold.evaluate("el => document.activeElement === el"))
+        self.assertTrue(outline.is_visible())
+        self.assertFalse(links.nth(10).is_visible())
+        self.assertEqual(nav.get_by_role("combobox").count(), 0)
+        articles.first.locator(".slide-lesson").nth(12).evaluate(
+            "node => window.scrollBy({top: node.getBoundingClientRect().top + 35, behavior: 'instant'})")
+        titles.nth(12).and_(p.locator('[aria-current="location"]')).wait_for()
+        fold.press("Enter")
+        controls.wait_for()
+        self.assertEqual(fold.get_attribute("aria-expanded"), "true")
+        self.assertEqual(nav.get_by_role("button", name="收起导航").count(), 1)
+        self.assertEqual(choices.evaluate("el => el.selectedIndex"), 12)
+        chip = links.nth(12)
+        self.assertEqual(chip.get_attribute("aria-current"), "location")
+        self.assertTrue(chip.evaluate("""el => {const a=el.getBoundingClientRect();
+          const r=el.parentElement.getBoundingClientRect(); return a.left >= r.left-1 && a.right <= r.right+1;}"""))
+
+        fold.click()
+        p.reload()
+        p.get_by_role("navigation", name="本章导航").get_by_role("button", name="PPT 讲解").click()
+        fold.wait_for()
+        self.assertEqual(fold.get_attribute("aria-expanded"), "false")
+        self.assertFalse(controls.is_visible())
+        self.assertTrue(outline.is_visible())
+        p.set_viewport_size({"width": 320, "height": 760})
+        second_nav = articles.nth(1).locator(".slide-topic-nav")
+        second_fold = second_nav.locator(".slide-nav-fold")
+        self.assertEqual(second_fold.get_attribute("aria-expanded"), "true")
+        second_nav.scroll_into_view_if_needed()
+        self.assertTrue(second_nav.evaluate("""nav => {
+          const rail = nav.querySelector('.slide-topic-rail');
+          const chip = rail.querySelector('a[aria-current]') || rail.firstChild;
+          return rail.clientWidth >= chip.offsetWidth &&
+            ['.slide-outline-toggle', 'select', '.slide-nav-fold'].every(selector => {
+              const box = nav.querySelector(selector).getBoundingClientRect();
+              return box.width > 0 && box.left >= 0 && box.right <= innerWidth;
+            });
+        }"""))
+        second_fold.click()
+        self.assertEqual(second_nav.get_by_role("combobox").count(), 0)
+        self.assertTrue(second_fold.is_visible())
+        second_fold.click()
+        p.set_viewport_size({"width": 390, "height": 844})
+        second_nav.get_by_role("combobox").select_option(index=13)
+        second_location = articles.nth(1).locator(".slide-lesson").nth(13)
+        second_nav.locator(".slide-topic-rail a").nth(13).and_(p.locator('[aria-current="location"]')).wait_for()
+        self.assertEqual(second_nav.locator('[aria-current="location"]').get_attribute("href"),
+                         "#" + second_location.get_attribute("id"))
+        self.assertTrue(second_location.evaluate("el => el === document.activeElement"))
+        self.assertLess(second_location.bounding_box()["y"], p.viewport_size["height"])
+        mobile_toggle = articles.nth(1).locator(".slide-outline-toggle")
+        drawer = p.locator("dialog.slide-outline-dialog[open]")
+        self.assertEqual(mobile_toggle.get_attribute("aria-expanded"), "false")
+        mobile_toggle.click()
+        drawer.wait_for()
+        self.assertTrue(drawer.evaluate("el => el.matches(':modal')"))
+        drawer_titles = drawer.locator(".slide-topic-outline a")
+        self.assertEqual(drawer_titles.nth(13).get_attribute("aria-current"), "location")
+        drawer_titles.nth(13).focus()
+        p.keyboard.press("Escape")
+        drawer.wait_for(state="hidden")
+        self.assertTrue(mobile_toggle.evaluate("el => el === document.activeElement"))
+        mobile_toggle.click()
+        drawer_titles.nth(2).click()
+        drawer.wait_for(state="hidden")
+        self.assertEqual(mobile_toggle.get_attribute("aria-expanded"), "false")
+        self.assertTrue(articles.nth(1).locator(".slide-lesson").nth(2).evaluate("el => el === document.activeElement"))
+        self.assertEqual(second_nav.get_by_role("combobox").evaluate("el => el.selectedIndex"), 2)
+        self.assertTrue(p.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth"))
+        mobile_toggle.click()
+        drawer.wait_for()
+        p.set_viewport_size({"width": 1760, "height": 960})
+        drawer.wait_for(state="hidden")
+        articles.nth(1).locator(".slide-outline-dock .slide-topic-outline").wait_for()
+        self.assertEqual(p.locator(".slide-topic-outline").count(), 2)
 
     def test_source_passages_and_lazy_page_and_region_previews(self):
         web = Path(__file__).resolve().parents[1] / "web"

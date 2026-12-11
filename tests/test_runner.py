@@ -11,7 +11,7 @@ import unittest
 from unittest.mock import patch
 
 from good_student.jobs import JobManager
-from good_student.runner import AutoRunner
+from good_student.runner import AutoRunner, _find_codex_cli
 from good_student.service import StudentService
 from good_student.storage import atomic_json
 
@@ -84,13 +84,91 @@ class AutoRunnerTest(unittest.TestCase):
         return match[1]
 
     def test_missing_cli_never_starts_an_agent(self):
-        with patch("good_student.runner.shutil.which", return_value=None), patch("good_student.runner.subprocess.run") as run:
+        with patch("good_student.runner._find_codex_cli", return_value=None), patch("good_student.runner.subprocess.run") as run:
             runner = AutoRunner(self.service)
             self.assertFalse(runner.probe())
         run.assert_not_called()
         self.assertFalse(runner.snapshot()["available"])
         self.assertEqual(runner.snapshot()["status"], "unavailable")
         self.assertIn("未找到", runner.snapshot()["message"])
+
+    def test_unreadable_cancelled_job_is_isolated_for_both_queues_and_recovers(self):
+        second = self.service.store.create('另一门课', 'pass')['course']['id']
+        bad, healthy = sorted([self.cid, second])
+        manager = self.runner.jobs
+        broken = manager.create(bad, kind='question')
+        manager.cancel(bad, broken['id'])
+        path = self.service.store.contained(bad, f"jobs/{broken['id']}/job.json")
+        saved = path.read_bytes()
+        path.write_text('{', encoding='utf-8')
+        source = self.service.import_material(healthy, self.root / '自写材料.md', 'material')['source']['id']
+        queued = manager.create(healthy, [source], kind='question')
+        from good_student.consents import ConsentManager
+        ConsentManager(self.service).grant(healthy, queued['id'])
+        slides = manager.create(healthy, [source], kind='slides')
+        self.assertEqual(self.runner._pending()['id'], queued['id'])
+        self.assertEqual(self.runner._pending(media=True)['id'], slides['id'])
+        errors = self.runner.snapshot()['queue_errors']
+        self.assertEqual([problem['course_id'] for problem in errors], [bad])
+        self.assertIn(broken['id'], errors[0]['message'])
+        path.write_bytes(saved)
+        self.runner._pending()
+        self.runner._pending(media=True)
+        self.assertEqual(self.runner.snapshot()['queue_errors'], [])
+        self.assertEqual(manager.read(bad, broken['id'])['status'], 'cancelled')
+
+    def test_course_headers_reuse_reads_and_detect_another_writers_commit(self):
+        from good_student.storage import Store
+        store = Store(self.service.store.root)
+        with patch.object(store, 'read', wraps=store.read) as read:
+            first = store.course_header(self.cid)
+            first['name'] = '此修改不应影响缓存'
+            previous = store.course_header(self.cid)
+            self.assertNotEqual(first['name'], previous['name'])
+            self.assertEqual(read.call_count, 1)
+            with self.service.store.transaction(self.cid) as state:
+                state['course']['name'] = '新名称'
+            updated = store.course_header(self.cid)
+            self.assertEqual(updated['name'], '新名称')
+            self.assertEqual(updated['revision'], previous['revision'] + 1)
+            self.assertEqual(read.call_count, 2)
+
+    def test_new_probe_discovers_cli_after_initial_miss(self):
+        runner = AutoRunner(self.service)
+        output = subprocess.CompletedProcess([], 0, stdout="Logged in", stderr="")
+        with patch("good_student.runner._find_codex_cli", side_effect=[None, "new-cli"]), \
+             patch("good_student.runner.subprocess.run", return_value=output) as run:
+            self.assertFalse(runner.probe())
+            self.assertTrue(runner.probe())
+        self.assertEqual(run.call_args.args[0], ["new-cli", "login", "status"])
+
+    def test_windows_discovery_uses_desktop_or_npm_cli_and_skips_gui_and_shims(self):
+        def executable(path, subsystem):
+            path.parent.mkdir(exist_ok=True, parents=True)
+            image = bytearray(512)
+            image[:2] = b'MZ'
+            image[60:64] = (128).to_bytes(4, 'little')
+            image[128:132] = b'PE\x00\x00'
+            image[220:222] = subsystem.to_bytes(2, 'little')
+            path.write_bytes(image)
+            return path
+
+        gui = executable(self.root / 'app' / 'Codex.exe', 2)
+        runtime = executable(self.root / 'runtime' / 'codex.exe', 3)
+        versioned = executable(self.root / 'OpenAI/Codex/bin/current/codex.exe', 3)
+        shim = self.root / 'npm/codex.cmd'
+        native = executable(shim.parent / 'node_modules/@openai/codex/node_modules/@openai'
+                            / 'codex-win32-x64/vendor/x86_64-pc-windows-msvc/codex/codex.exe', 3)
+        with patch('good_student.runner.sys.platform', 'win32'), \
+             patch.dict('os.environ', {'CODEX_APP_RUNTIME_CLI_PATH': str(runtime), 'LOCALAPPDATA': str(self.root)}), \
+             patch('good_student.runner.shutil.which', side_effect=lambda name: str(gui if name == 'codex.exe' else shim)):
+            self.assertEqual(_find_codex_cli(), str(runtime))
+            runtime.unlink()
+            self.assertEqual(_find_codex_cli(), str(versioned))
+            versioned.unlink()
+            self.assertEqual(_find_codex_cli(), str(native))
+            native.unlink()
+            self.assertIsNone(_find_codex_cli())
 
     def test_not_logged_in_reports_unavailable_without_changing_credentials(self):
         output = subprocess.CompletedProcess([], 1, stdout="", stderr="Not logged in")
@@ -257,12 +335,13 @@ class AutoRunnerTest(unittest.TestCase):
             self.assertIn(requirement, prompt)
 
     def test_selected_study_language_applies_to_generation_and_existing_answer_rules(self):
-        for kind in ('build', 'paper', 'question', 'review'):
+        for kind in ('build', 'paper', 'question', 'review', 'challenge'):
             job = self.job(kind=kind)
             job['settings'] = {'study_locale': 'en'}
             prompt = self.runner._prompt(job, 'placeholder-lease')
             self.assertIn('English', prompt)
             self.assertIn('原答案', prompt)
+            self.assertIn('▶ 步骤', prompt)
 
     def slide_job(self):
         from good_student.consents import ConsentManager
@@ -301,7 +380,8 @@ class AutoRunnerTest(unittest.TestCase):
                 atomic_json(result_file, {
                     'guided': [{'start': pages[0][0], 'end': pages[-1][0],
                                 'title': 'A worked case',
-                                'text': 'Use a concrete problem to explain the causal steps and the common trap.'}],
+                                'text': 'The first value enqueued leaves first. Track the front at the left.\n\n'
+                                        '| ▶ Step | Queue |\n| --- | --- |\n| Enqueue A | A |\n| Dequeue | Empty |'}],
                     'skipped': [],
                 })
                 event = {'type': 'turn.completed', 'usage': {'input_tokens': 1200, 'output_tokens': 350,
@@ -320,11 +400,13 @@ class AutoRunnerTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         prompt, pages = calls[0]
         self.assertIn('English', prompt)
+        self.assertIn('▶ 步骤', prompt)
         self.assertEqual([page[0] for page in pages], [3, 4, 5, 6])
         saved = self.runner.jobs.read(self.cid, job['id'])
         self.assertEqual((saved['status'], saved['progress']['completed']), ('completed', 4))
         result, = read_guided_deck(self.service, self.cid, job['source_ids'][0])
         self.assertEqual((result['start'], result['end']), (3, 6))
+        self.assertIn('| ▶ Step | Queue |\n| --- | --- |', result['text'])
         log = self.service.store.contained(self.cid, f"jobs/{job['id']}/runner.log")
         self.assertEqual(json.loads(log.read_text('utf-8'))['usage']['input_tokens'], 1200)
 
@@ -355,6 +437,36 @@ class AutoRunnerTest(unittest.TestCase):
         run.assert_called_once()
         self.assertEqual(flags, ['-c', 'web_search="disabled"', '--disable', 'shell_tool',
                                  '--disable', 'apps', '--disable', 'view_image'])
+
+    def test_long_page_resumes_only_missing_parts_and_keeps_real_locator(self):
+        from good_student.slide_analysis import read_guided_deck
+        from good_student.slide_generation import batch_prompt, merge_fragments, page_batches
+
+        job = self._slide_case = self.slide_job()
+        sid = job['source_ids'][0]
+        long_text = 'A' * 24_000 + 'B' * 24_000 + 'C' * 22_006
+        with self.service.store.transaction(self.cid) as state:
+            source = state['sources'][sid]
+            source['pages'] = [{'number': 7, 'text': long_text}, {'number': 8, 'text': 'The next page'}]
+        batches = list(page_batches(source, set()))
+        self.assertEqual([(b[0][0], b.part, b.parts) for b in batches],
+                         [(7, 1, 3), (7, 2, 3), (7, 3, 3), (8, 1, 1)])
+        self.assertEqual(''.join(b[0][1] for b in batches[:3]), long_text)
+        self.assertLess(max(len(batch_prompt('sample.ppt', 'English', b)) for b in batches), 26_000)
+        calls = []
+        with patch('good_student.runner.subprocess.Popen', side_effect=self.model_response(calls, fail_on=2)):
+            self.runner.run_job(job)
+        saved = self.runner.jobs.read(self.cid, job['id'])
+        self.assertEqual((saved['status'], saved['progress']['completed']), ('failed', 0))
+        resumed = self.runner.jobs.resume(self.cid, job['id'])
+        with patch('good_student.runner.subprocess.Popen', side_effect=self.model_response(calls)):
+            self.runner.run_job(resumed)
+        self.assertEqual([p[0][1][0] for _, p in calls], ['A', 'B', 'B', 'C', 'T'])
+        self.assertEqual([(r['start'], r['end']) for r in read_guided_deck(self.service, self.cid, sid)], [(7, 7), (8, 8)])
+        self.assertEqual(self.runner.jobs.read(self.cid, job['id'])['status'], 'completed')
+        merged = merge_fragments(7, [{'title': 'First', 'text': 'main example'}, {'reason': 'footer'},
+                                     {'title': 'Next topic', 'text': 'next example'}])
+        self.assertEqual(merged['guided'][0]['text'], 'main example\n\n### Next topic\n\nnext example')
 
 
 if __name__ == "__main__":

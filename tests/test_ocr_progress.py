@@ -138,6 +138,21 @@ class OcrProgressTests(unittest.TestCase):
         self.assertEqual(engine.call_count, 1)
         self.assertEqual(engine.call_args.args[0].page_number, 2)
 
+    def test_automatic_gap_repair_opens_only_missing_pages_and_keeps_uncertainty(self):
+        self.run_pdf([TaggedPage(1), TaggedPage(2), TaggedPage(3, broken=True)],
+                     engine=fake_engine(low_confidence_pages={2}))
+        document = FakePdf([TaggedPage(1), TaggedPage(2), TaggedPage(3)])
+        engine = fake_engine()
+        with patch('good_student.ocr._open_pdf', return_value=document), \
+                patch('good_student.ocr._default_engine', return_value=engine), \
+                patch('good_student.ocr._text_from_pdf_page', return_value='') as read:
+            resumed = process_document(self.pdf, self.work, retry_missing_only=True)
+        self.assertEqual(read.call_count, 1)
+        self.assertEqual(engine.call_args.args[0].page_number, 3)
+        self.assertEqual([p['status'] for p in resumed['page_results']], ['complete', 'partial', 'complete'])
+        self.assertEqual(resumed['status'], 'partial')
+        self.assertTrue(any('第 2 页' in warning for warning in resumed['warnings']))
+
     def _interrupt_after_second_page(self, *, cached, exception_type):
         if cached:
             self.run_pdf([TaggedPage(1), TaggedPage(2), TaggedPage(3)])

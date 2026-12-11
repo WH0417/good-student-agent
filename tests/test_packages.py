@@ -41,8 +41,65 @@ class PackageTest(unittest.TestCase):
     def prepare(self):
         manifest = self.create()
         self.manager.write_chapter(self.cid, manifest["id"], "stack", self.content())
-        self.manager.write_overview(self.cid, manifest["id"], "本课程从栈的操作原则开始复习，理解后进先出后完成例题和练习。", "flowchart TD\n A[课程] --> B[栈]")
+        self.manager.write_overview(self.cid, manifest["id"], "本课程从栈的操作原则开始复习，理解后进先出后完成例题和练习。", "flowchart TD\n A[课程] --> B[栈]",
+                                    comparisons=[self.comparison()])
         return manifest["id"]
+
+    def comparison(self):
+        return {"id": "stack-operations", "title": "入栈和出栈", "summary": "两种操作都在栈顶进行。",
+                "concepts": ["入栈", "出栈"], "rows": [{"group": "操作", "dimension": "元素变化", "values": ["加入栈顶", "移除栈顶"]}],
+                "example": "入栈 A，再出栈会取走 A。", "pitfall": "空栈不能出栈。",
+                "source_refs": [{"source_id": self.sid, "locator": {"text_block": 1}}]}
+
+    def test_comparisons_are_validated_saved_and_exported_with_the_original_positions(self):
+        pid = self.prepare()
+        item = self.manager.read(self.cid, pid)["comparisons"][0]
+        self.assertEqual(item["rows"], self.comparison()["rows"])
+        self.assertEqual(item["source_refs"][0]["filename"], "栈.md")
+        overview, diagram = "本课程从栈的操作原则开始复习，理解后进先出后完成例题和练习。", "flowchart TD\n A[课程] --> B[栈]"
+        for bad in ({**item, "rows": [{"dimension": "作用", "values": ["进栈"]}]},
+                    {**item, "source_refs": [{"source_id": self.sid, "locator": {"text_block": 99}}]}):
+            with self.assertRaises(DataError):
+                self.manager.write_overview(self.cid, pid, overview, diagram, comparisons=[bad])
+        self.assertEqual(self.manager.read(self.cid, pid)["comparisons"], [item])
+        self.manager.publish(self.cid, pid)
+        exported = Path(self.manager.export(self.cid, pid)["directory"], "comparisons.md").read_text(encoding="utf-8")
+        self.assertIn("| 操作 · 元素变化 | 加入栈顶 | 移除栈顶 |", exported)
+        self.assertIn("栈.md · 文本块1", exported)
+
+    def test_new_packages_require_a_comparison_pass_and_legacy_ones_still_read(self):
+        pid = self.create()["id"]
+        self.manager.write_chapter(self.cid, pid, "stack", self.content())
+        overview, diagram = "本课程从栈的操作原则开始复习，理解后进先出后完成例题和练习。", "flowchart TD\n A[课程] --> B[栈]"
+        self.manager.write_overview(self.cid, pid, overview, diagram)
+        with self.assertRaisesRegex(DataError, "重点对比总结未完成"):
+            self.manager.publish(self.cid, pid)
+        with self.assertRaises(DataError):
+            self.manager.write_overview(self.cid, pid, overview, diagram, comparisons=[])
+        package_dir = self.service.store.contained(self.cid, f"packages/{pid}")
+        manifest = self.manager._manifest(self.cid, pid)
+        del manifest["comparisons_ready"]
+        atomic_json(package_dir / "manifest.json", manifest)
+        self.assertEqual(self.manager.read(self.cid, pid)["comparisons"], [])
+        self.assertEqual(self.manager.publish(self.cid, pid)["status"], "complete")
+
+    def test_excluded_originals_do_not_block_publication_or_change_the_course_bank(self):
+        with self.service.store.transaction(self.cid) as state:
+            state['questions']['old'] = {'id': 'old', 'origin': 'original', 'source_id': self.sid,
+                                         'question': '不考的题目', 'options': []}
+        plan = [{'id': 'stack', 'title': '栈', 'source_ids': [self.sid], 'question_count': 1}]
+        job = {'course_id': self.cid, 'source_ids': [self.sid], 'settings': {'exam_exclusions': '不考的题目'}}
+        with self.assertRaises(DataError):
+            self.manager.create(self.cid, job, plan, excluded_question_ids=['another-course'])
+        manifest = self.manager.create(self.cid, job, plan, excluded_question_ids=['old'])
+        self.assertEqual(manifest['original_question_ids'], [])
+        pid = manifest['id']
+        self.manager.write_chapter(self.cid, pid, 'stack', self.content())
+        self.manager.write_overview(self.cid, pid, '本次复习栈的数据结构和实际操作，并演练如何通过栈顶元素判断出栈顺序。', 'flowchart TD\n A[课程] --> B[栈]',
+                                    comparisons=[self.comparison()])
+        self.assertEqual(self.manager.publish(self.cid, pid)['status'], 'complete')
+        self.assertIn('old', self.service.store.read(self.cid)['questions'])
+        self.assertEqual(self.manager.search(self.cid, '不考的题目', pid), [])
 
     def test_complete_package_is_readable_after_restart_and_does_not_mark_answer_viewed(self):
         pid = self.prepare()
@@ -78,6 +135,32 @@ class PackageTest(unittest.TestCase):
         self.assertEqual(answer['answer_source_refs'][0]['filename'], '栈.md')
         self.assertEqual(answer['answer_source_refs'][0]['locator'], {'text_block': 1})
 
+    def test_printed_answer_and_explanation_keep_separate_cited_sources(self):
+        state = {'sources': {
+            'answer': {'filename': '答案.docx', 'segments': [{'locator': {'paragraph': 12}}]},
+            'deck': {'filename': '栈.pptx', 'pages': [{'number': 3}]},
+        }}
+        scope = {'source_ids': list(state['sources'])}
+        original = {'answer': '后进先出', 'answer_origin': 'source', 'answer_source_id': 'answer',
+                    'answer_source': {'paragraph': 12}}
+        slide = {'source_id': 'deck', 'locator': {'slide': 3}}
+        for field in ('explanation_source_refs', 'answer_source_refs'):
+            with self.subTest(field=field):
+                q = self.manager._answer_evidence(state, scope, scope, original, {field: [slide]}, [])
+                self.assertEqual(q['answer'], original['answer'])
+                self.assertEqual(q['answer_source_refs'], [{'source_id': 'answer', 'filename': '答案.docx',
+                                                            'locator': {'paragraph': 12}}])
+                self.assertEqual(q['explanation_source_refs'], [{**slide, 'filename': '栈.pptx'}])
+                bad = {field: [{**slide, 'locator': {'slide': 99}}]}
+                with self.assertRaises(DataError):
+                    self.manager._answer_evidence(state, scope, scope, original, bad, [])
+        q = self.manager._answer_evidence(state, scope, scope, original, {}, [slide])
+        self.assertNotIn('explanation_source_refs', q)
+        unlocated = {**original, 'answer_source': {}}
+        q = self.manager._answer_evidence(state, scope, scope, unlocated, {}, [slide])
+        self.assertEqual(q['answer_source_refs'][0]['filename'], '答案.docx')
+        self.assertEqual(q['answer_reference_precision'], 'file')
+
     def test_insufficient_material_is_not_published_as_confirmed_or_independent(self):
         pid = self.create()['id']
         content = self.content()
@@ -92,6 +175,16 @@ class PackageTest(unittest.TestCase):
         with self.assertRaises(DataError):
             self.manager.publish(self.cid, pid)
         self.assertEqual(self.manager.publish(self.cid, pid, partial=True)['status'], 'partial')
+        from good_student.localized_export import write_study_archive
+        import zipfile
+        directory = Path(self.manager.export(self.cid, pid)['directory'])
+        def english(parts, locale):
+            return [text.replace('资料依据不足', 'Insufficient evidence') for text in parts]
+        with zipfile.ZipFile(write_study_archive(directory, 'en', english, ['栈.md'])) as archive:
+            for path, label in [('original/practice.md', '资料依据不足'), ('practice.md', 'Insufficient evidence')]:
+                text = archive.read(path).decode()
+                self.assertIn(label, text)
+                self.assertNotIn('依据本课程资料整理', text)
 
     def test_directory_or_blank_content_cannot_be_published(self):
         pid = self.create()["id"]
@@ -179,7 +272,8 @@ class PackageTest(unittest.TestCase):
         chapter = self.manager.write_chapter(self.cid, pid, "stack", content)
         self.assertEqual(chapter["questions"][0]["origin"], "exercise")
         self.assertEqual(chapter["questions"][0]["answer_origin"], "agent_generated")
-        self.manager.write_overview(self.cid, pid, "先理解栈的后进先出原则，再完成原题并核对推理过程。", "mindmap\n root((数据结构))\n  栈")
+        self.manager.write_overview(self.cid, pid, "先理解栈的后进先出原则，再完成原题并核对推理过程。", "mindmap\n root((数据结构))\n  栈",
+                                    comparisons=[self.comparison()])
         self.assertEqual(self.manager.publish(self.cid, pid)["status"], "complete")
 
     def test_missing_original_questions_or_warnings_block_complete_package(self):

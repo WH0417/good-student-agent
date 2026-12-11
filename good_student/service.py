@@ -7,11 +7,12 @@ import hashlib
 import os
 from pathlib import Path
 import re
+import tempfile
 import uuid
 
 from . import focus as focus_tools
 from . import ingest
-from .storage import DataError, Store, file_lock, now, score_settings
+from .storage import DataError, Store, exam_exclusions_text, file_lock, now, score_settings
 from .vendor.coach import index as index_tools
 from .vendor.coach.text import pack
 
@@ -122,7 +123,7 @@ class StudentService:
                 "page_count": len(source.get("pages", [])), "segment_count": len(source.get("segments", [])),
                 "readable_page_count": sum(bool(str(page.get("text") or "").strip()) for page in source.get("pages", []))}
 
-    def _refresh(self, state):
+    def _refresh(self, state, *, rebuild_questions=True):
         from .knowledge import build_knowledge
         from .practice import build_bank
         topics = build_knowledge(state["sources"], state["focus"])
@@ -132,9 +133,15 @@ class StudentService:
             elif key in topics:
                 topics[key]["prerequisite_ids"] = old.get("prerequisite_ids", [])
         state["topics"] = topics
+        if not rebuild_questions:
+            return
         generated = {key: value for key, value in state["questions"].items()
                      if value.get("origin") == "ai_generated"}
-        state["questions"] = {**build_bank(state["sources"]), **generated}
+        can_supply_questions = any(source["kind"] in ("exam", "exercise") and source.get("pages")
+                                   and source["status"] in ("complete", "partial")
+                                   for source in state["sources"].values())
+        originals = build_bank(state["sources"]) if can_supply_questions else {}
+        state["questions"] = {**originals, **generated}
 
     def _merge_focus(self, state, item):
         key = item["id"]
@@ -172,81 +179,157 @@ class StudentService:
 
     def import_material(self, course_id, path, kind, *, speaker="unknown", lecture_id=None, lesson_name=None,
                         auto_process=True):
-        result = self._register_material(course_id, path, kind, speaker=speaker,
-                                         lecture_id=lecture_id, lesson_name=lesson_name)
+        result = self.import_materials(course_id, [(path, kind)], speaker=speaker,
+                                       lecture_id=lecture_id, lesson_name=lesson_name)[0]
         source = result["source"]
-        if auto_process and source.get("media_task") and source["status"] != "complete":
-            processed = self.process_source(course_id, source["id"])
+        from .media_jobs import needs_recognition
+        if auto_process and source.get("media_task") and needs_recognition(source):
+            processed = self.process_source(course_id, source["id"], retry_missing_only=result["duplicate"])
             result.update(processed)
         return result
 
-    def _register_material(self, course_id, path, kind, *, speaker="unknown", lecture_id=None, lesson_name=None):
+    def import_materials(self, course_id, entries, *, speaker="unknown", lecture_id=None, lesson_name=None):
+        """Register files in bounded groups. OCR/ASR is scheduled separately by the caller."""
         if speaker not in ("teacher", "student", "unknown"):
             raise DataError("说话人应为 teacher、student 或 unknown")
-        self.store.read(course_id)  # reject bad course before reading input
-        source, raw = ingest.prepare(path, kind)
-        with self.store.transaction(course_id) as state:
-            if lecture_id and lecture_id not in state["lectures"]:
-                raise DataError("指定课次不存在或不属于当前课程")
-            if source["id"] in state["sources"]:
-                existing = state["sources"][source["id"]]
-                if lecture_id and existing.get("lecture_id") != lecture_id:
-                    raise DataError("该资料已归属另一个课次，未重复创建或变更归属")
-                if source.get("media_task"):
-                    existing.setdefault("media_task", source["media_task"])
-                    existing.setdefault("location_type", source["location_type"])
-                return {"duplicate": True, "source": self._source_metadata(existing),
-                        "lecture_id": existing.get("lecture_id")}
-            if kind in ("audio", "transcript", "summary") and lecture_id is None:
-                lecture_id = ingest.stable_id("lec_", source["id"])
-                state["lectures"][lecture_id] = {
-                    "id": lecture_id, "name": lesson_name or source["filename"],
-                    "source_ids": [], "status": source["status"], "summary": "",
-                    "summary_kind": "extractive_preview", "created_at": now(),
-                }
-            source.update(imported_at=now(), declared_speaker=speaker, lecture_id=lecture_id)
-            original = self.store.contained(course_id, source["stored_path"])
-            original.parent.mkdir(parents=True, exist_ok=True)
-            if original.exists() and hashlib.sha256(original.read_bytes()).hexdigest() != source["sha256"]:
-                raise DataError("原始资料归档存在内容冲突，未覆盖")
-            if not original.exists():
-                original.write_bytes(raw)
-            state["sources"][source["id"]] = source
-            if lecture_id:
-                lecture = state["lectures"][lecture_id]
-                lecture["source_ids"].append(source["id"])
-                statuses = [state["sources"][sid]["status"] for sid in lecture["source_ids"]]
-                lecture["status"] = "complete" if all(s == "complete" for s in statuses) else "partial"
-                if lecture["summary_kind"] == "extractive_preview":
-                    lecture["summary"] = "\n\n".join(
-                        ingest.extractive_summary(state["sources"][sid]) for sid in lecture["source_ids"])
-                else:
-                    lecture["summary_stale"] = True
-            formal, candidates = focus_tools.extract_focus(source["id"], source["segments"], kind, speaker)
-            added = 0
-            for item in formal:
-                added += int(item["id"] not in state["focus"])
-                self._merge_focus(state, item)
-            for item in candidates:
-                state["candidates"].setdefault(item["id"], item)
-            # Negative scope updates are evidence about an existing claim,
-            # never a new positive exam priority or a change to user priorities.
-            for change in focus_tools.extract_scope_updates(source["id"], source["segments"], kind, speaker):
-                for item in state["focus"].values():
-                    if item["topic_id"] == change["topic_id"] and item["source_type"] == "teacher_explicit":
-                        item["status"] = "retracted" if change["action"] == "retract" else "conflicted"
-                        item.setdefault("scope_changes", []).append(change)
-                        item["updated_at"] = now()
-                        self._event(state, "teacher_scope_updated", focus_id=item["id"], source_id=source["id"])
-            self._refresh(state)
-            state["next_task"] = "复核候选重点，分段阅读课堂记录并保存知识总结"
-            self._event(state, "source_imported", source_id=source["id"], lecture_id=lecture_id)
-            result = {"duplicate": False, "source": self._source_metadata(source), "lecture_id": lecture_id,
-                      "new_focus": added, "new_candidates": len(candidates),
-                      "summary_kind": "extractive_preview" if lecture_id else None}
-        return result
+        snapshot = self.store.read(course_id)
+        if lecture_id and lecture_id not in snapshot["lectures"]:
+            raise DataError("指定课次不存在或不属于当前课程")
+        pending, new_ids, results = [], set(), []
+        pending_bytes = 0
 
-    def process_source(self, course_id, source_id, on_progress=None):
+        def flush():
+            nonlocal snapshot, pending_bytes
+            if not pending:
+                return
+            # Archived sources are content-addressed. Nothing to migrate or write on a cache hit.
+            if all((old := snapshot["sources"].get(source["id"])) is not None
+                   and not self._media_defaults(old, source) for source, _ in pending):
+                results.extend(self._duplicate(snapshot["sources"][source["id"]], lecture_id)
+                               for source, _ in pending)
+            else:
+                changed = False
+                file_error = None
+                with self.store.transaction(course_id, commit_if=lambda: changed) as state:
+                    added = False
+                    for source, raw in pending:
+                        existing = state["sources"].get(source["id"])
+                        try:
+                            if existing is not None:
+                                result = self._duplicate(existing, lecture_id)
+                                defaults = self._media_defaults(existing, source)
+                                existing.update(defaults)
+                                result['source'].update(defaults)
+                                changed |= bool(defaults)
+                            else:
+                                self._archive_source(course_id, source, raw)
+                        except (OSError, DataError) as exc:
+                            file_error = exc
+                            break
+                        if existing is None:
+                            result = self._add_source(state, source, speaker, lecture_id, lesson_name)
+                            added = changed = True
+                        results.append(result)
+                    if added:
+                        self._refresh(state)
+                snapshot = state
+                if file_error:
+                    raise file_error
+            pending.clear()
+            new_ids.clear()
+            pending_bytes = 0
+
+        for path, kind in entries:
+            try:
+                source, raw = ingest.identify(path, kind)
+                sid = source["id"]
+                if sid not in snapshot["sources"] and sid not in new_ids:
+                    ingest.extract_content(path, source, raw)
+                    new_ids.add(sid)
+                    pending_bytes += len(raw)
+                else:
+                    raw = None
+                pending.append((source, raw))
+            except Exception:
+                flush()  # Previously valid files remain available if a later file cannot be read.
+                raise
+            if pending_bytes >= 32 * 1024 * 1024 or len(pending) >= 64:
+                flush()
+        flush()
+        return results
+
+    @staticmethod
+    def _media_defaults(existing, source):
+        if not source.get("media_task"):
+            return {}
+        return {key: source[key] for key in ("media_task", "location_type") if key not in existing}
+
+    def _duplicate(self, existing, lecture_id):
+        if lecture_id and existing.get("lecture_id") != lecture_id:
+            raise DataError("该资料已归属另一个课次，未重复创建或变更归属")
+        return {"duplicate": True, "source": self._source_metadata(existing),
+                "lecture_id": existing.get("lecture_id")}
+
+    def _archive_source(self, course_id, source, raw):
+        original = self.store.contained(course_id, source["stored_path"])
+        if original.exists():
+            if hashlib.sha256(original.read_bytes()).hexdigest() != source["sha256"]:
+                raise DataError(f"原始资料归档存在内容冲突：{source['filename']}")
+            return
+        original.parent.mkdir(parents=True, exist_ok=True)
+        fd, name = tempfile.mkstemp(dir=original.parent)
+        temporary = Path(name)
+        try:
+            with os.fdopen(fd, 'wb') as stream:
+                stream.write(raw)
+            os.replace(temporary, original)
+        finally:
+            temporary.unlink(missing_ok=True)
+
+    def _add_source(self, state, source, speaker, lecture_id, lesson_name):
+        kind = source["kind"]
+        if kind in ("audio", "transcript", "summary") and lecture_id is None:
+            lecture_id = ingest.stable_id("lec_", source["id"])
+            state["lectures"][lecture_id] = {
+                "id": lecture_id, "name": lesson_name or source["filename"],
+                "source_ids": [], "status": source["status"], "summary": "",
+                "summary_kind": "extractive_preview", "created_at": now(),
+            }
+        source.update(imported_at=now(), declared_speaker=speaker, lecture_id=lecture_id)
+        state["sources"][source["id"]] = source
+        if lecture_id:
+            lecture = state["lectures"][lecture_id]
+            lecture["source_ids"].append(source["id"])
+            statuses = [state["sources"][sid]["status"] for sid in lecture["source_ids"]]
+            lecture["status"] = "complete" if all(s == "complete" for s in statuses) else "partial"
+            if lecture["summary_kind"] == "extractive_preview":
+                lecture["summary"] = "\n\n".join(
+                    ingest.extractive_summary(state["sources"][sid]) for sid in lecture["source_ids"])
+            else:
+                lecture["summary_stale"] = True
+        formal, candidates = focus_tools.extract_focus(source["id"], source["segments"], kind, speaker)
+        added = 0
+        for item in formal:
+            added += int(item["id"] not in state["focus"])
+            self._merge_focus(state, item)
+        for item in candidates:
+            state["candidates"].setdefault(item["id"], item)
+        # Negative scope updates are evidence about an existing claim,
+        # never a new positive exam priority or a change to user priorities.
+        for change in focus_tools.extract_scope_updates(source["id"], source["segments"], kind, speaker):
+            for item in state["focus"].values():
+                if item["topic_id"] == change["topic_id"] and item["source_type"] == "teacher_explicit":
+                    item["status"] = "retracted" if change["action"] == "retract" else "conflicted"
+                    item.setdefault("scope_changes", []).append(change)
+                    item["updated_at"] = now()
+                    self._event(state, "teacher_scope_updated", focus_id=item["id"], source_id=source["id"])
+        state["next_task"] = "复核候选重点，分段阅读课堂记录并保存知识总结"
+        self._event(state, "source_imported", source_id=source["id"], lecture_id=lecture_id)
+        return {"duplicate": False, "source": self._source_metadata(source), "lecture_id": lecture_id,
+                  "new_focus": added, "new_candidates": len(candidates),
+                  "summary_kind": "extractive_preview" if lecture_id else None}
+
+    def process_source(self, course_id, source_id, on_progress=None, *, retry_missing_only=False):
         """Run a long media operation outside the short course-state transaction."""
         snapshot = self.store.read(course_id)
         source = snapshot["sources"].get(source_id)
@@ -276,7 +359,10 @@ class StudentService:
                           if on_progress else transcribe_audio(original, work, language=language))
             else:
                 from .ocr import process_document
-                output = process_document(original, work, on_progress=report) if on_progress else process_document(original, work)
+                options = {'retry_missing_only': True} if retry_missing_only else {}
+                if on_progress:
+                    options['on_progress'] = report
+                output = process_document(original, work, **options)
         if output.get("status") not in ("complete", "partial", "pending", "failed"):
             raise DataError("媒体处理器返回了无效状态，原资料仍已保存")
         if on_progress:
@@ -324,13 +410,15 @@ class StudentService:
 
     def exam_sources(self, course_id, source_ids):
         """Create equivalent exam archives and reuse prior media recognition."""
+        from .exam import exam_filename_kind
+
         if not isinstance(source_ids, list) or any(not isinstance(sid, str) for sid in source_ids):
             raise DataError('指定试卷应为已选资料的编号列表')
         if not source_ids:
             return {}
         mapping = {}
-        with self.store.transaction(course_id) as state:
-            changed = False
+        changed = False
+        with self.store.transaction(course_id, commit_if=lambda: changed) as state:
             for sid in dict.fromkeys(source_ids):
                 source = state['sources'].get(sid)
                 if not source:
@@ -339,7 +427,8 @@ class StudentService:
                     mapping[sid] = sid
                     continue
                 suffix = Path(source['stored_path']).suffix.lower()
-                if (source['kind'] in ('audio', 'transcript', 'summary', 'solution')
+                if (source['kind'] in ('audio', 'transcript', 'summary')
+                        or source['kind'] == 'solution' and exam_filename_kind(source['filename']) != 'exam'
                         or suffix in ingest.AUDIO or suffix in ('.srt', '.vtt')):
                     raise DataError(f'该资料不能作为试卷：{source["filename"]}')
                 original = self.store.contained(course_id, source['stored_path'])
@@ -362,7 +451,7 @@ class StudentService:
         item = focus_tools.make_user_focus(title, note)
         with self.store.transaction(course_id) as state:
             item = self._merge_focus(state, item)
-            self._refresh(state)
+            self._refresh(state, rebuild_questions=False)
             self._event(state, "user_focus_added", focus_id=item["id"])
         return item
 
@@ -374,7 +463,7 @@ class StudentService:
             item = focus_tools.make_user_focus(title, note, candidate)
             item = self._merge_focus(state, item)
             candidate.update(status="confirmed", confirmed_focus_id=item["id"])
-            self._refresh(state)
+            self._refresh(state, rebuild_questions=False)
             self._event(state, "candidate_confirmed_as_user_focus", candidate_id=candidate_id)
         return item
 
@@ -413,8 +502,9 @@ class StudentService:
             self._event(state, "summary_saved", lecture_id=lecture_id)
         return lecture
 
-    def source_slice(self, course_id, source_id, start=0, limit=30):
-        state = self.store.read(course_id)
+    def source_slice(self, course_id, source_id, start=0, limit=30, *, state=None):
+        if state is None:
+            state = self.store.read(course_id)
         source = state["sources"].get(source_id)
         if not source:
             raise DataError("资料不存在或不属于当前课程")
@@ -470,7 +560,7 @@ class StudentService:
         with self.store.transaction(course_id) as state:
             for question in questions:
                 item = state['questions'].setdefault(question['id'], {**deepcopy(question), 'created_at': now()})
-                for key in ('answer_basis', 'answer_source_refs', 'answer_reference_precision', 'answer_note',
+                for key in ('answer_basis', 'answer_source_refs', 'explanation_source_refs', 'answer_reference_precision', 'answer_note',
                             'answer_status', 'independent_eligible', 'focus_ids', 'question_source'):
                     if key in question:
                         item[key] = deepcopy(question[key])
@@ -491,7 +581,7 @@ class StudentService:
                     "reference_package_id", "reference_paper_id", "reference_version", "answer_visible_in_stem",
                     "independent_eligible", "practice_note", "answer_status", "answer_note",
                     "candidate_answer", "candidate_explanation", "answer_review", "answer_reviews",
-                    "answer_source", "answer_source_id", "answer_source_refs", "answer_basis",
+                    "answer_source", "answer_source_id", "answer_source_refs", "explanation_source_refs", "answer_basis",
                     "answer_reference_precision", "answer_provenance", "question_source", "focus_ids"):
             if key in reference:
                 result[key] = deepcopy(reference[key])
@@ -606,6 +696,17 @@ class StudentService:
                 "attempts": len(state["attempts"]), "progress": state["progress"],
                 "coverage": compute_coverage(state),
                 "next_task": state["next_task"], "updated_at": state["updated_at"]}
+
+    def set_exam_exclusions(self, course_id, value):
+        text = exam_exclusions_text(value)
+        changed = False
+        with self.store.transaction(course_id, commit_if=lambda: changed) as state:
+            course = state["course"]
+            changed = course.get("exam_exclusions", "") != text
+            course["exam_exclusions"] = text
+            if changed:
+                self._event(state, "exam_exclusions_saved")
+        return course
 
     def set_scope(self, course_id, scope):
         if not isinstance(scope, (str, list, dict)):

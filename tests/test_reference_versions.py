@@ -59,7 +59,7 @@ class ReferenceVersionTest(unittest.TestCase):
                            "explanation": f"当前测试参考选择{answer}，用于检验版本隔离。"}],
         })
         self.packages.write_overview(self.cid, pid, "这是一个自写的引用版本测试复习包，检查参考更新后学习记录的投影。",
-                                     "flowchart TD\n A[测试课程] --> B[引用版本]")
+                                     "flowchart TD\n A[测试课程] --> B[引用版本]", comparisons=[], comparison_note="样例只提供一题。")
         self.packages.publish(self.cid, pid)
         question = self.packages.read(self.cid, pid)["practice"][0]
         return pid, {**question, "reference_package_id": pid}

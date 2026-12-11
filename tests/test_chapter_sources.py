@@ -121,6 +121,21 @@ class ChapterSourcesTest(unittest.TestCase):
         self.assertEqual(result['related_chapter_ids'], first['related_chapter_ids'])
         self.assertEqual(before, {p: p.read_bytes() for p in saved_paths})
 
+    def test_scoped_package_keeps_only_included_material_chapters_with_original_pages(self):
+        self.add('book', '教材.pdf', ['第1章 文件系统', '存储示例', '第2章 网络', '路由示例'])
+        state = self.svc.store.read(self.cid)
+        materials = material_chapters(self.svc.store, self.cid, state, ['book'])
+        keep, omit = materials
+        manager = PackageManager(self.svc)
+        job = {'course_id': self.cid, 'source_ids': ['book'], 'settings': {'exam_exclusions': '第2章不考'}}
+        scope = manager.create(self.cid, job, [keep], excluded_chapter_ids=[omit['id']])
+        directory = manager.chapter_directory(self.cid, state, scope)
+        self.assertEqual([ch['id'] for ch in directory], [keep['id']])
+        self.assertEqual(directory[0]['material_bindings'], keep['material_bindings'])
+        self.assertEqual(scope['excluded_source_ids'], [])  # The same original also contains the retained chapter.
+        with self.assertRaises(DataError):
+            manager.create(self.cid, job, [keep, omit], excluded_chapter_ids=[omit['id']])
+
     def test_combined_deck_uses_original_slide_ranges(self):
         self.add('src_all', '课程合订课件.pptx', ['课程封面', '第1章 原理', '原理示例',
                                        '第2章 实践', '实践示例'])

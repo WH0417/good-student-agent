@@ -30,6 +30,14 @@ class WorkbenchBridgeTest(unittest.TestCase):
     def tearDown(self):
         self.temp.cleanup()
 
+    def test_exclusions_from_host_request_reach_compact_and_full_context(self):
+        job = self.run_cli("job-create", "--course", self.cid, "--file", self.source,
+                           "--exam-exclusions", "队列的实现过程")
+        self.service.set_exam_exclusions(self.cid, "栈的应用")
+        args = ("context", "--course", self.cid, "--job", job["id"])
+        self.assertEqual(self.run_cli(*args, "--compact")["exam_exclusions"], "队列的实现过程")
+        self.assertEqual(self.run_cli(*args)["job"]["settings"]["exam_exclusions"], "队列的实现过程")
+
     def run_cli(self, *args, expect_ok=True):
         result = subprocess.run([sys.executable, "-X", "utf8", "-B", str(ENTRY),
                                  "--data-dir", str(self.data), *map(str, args)],
@@ -115,16 +123,20 @@ class WorkbenchBridgeTest(unittest.TestCase):
                     expect_ok=False)
         self.assertEqual(len(PackageManager(self.service).read(self.cid, pid)["chapters"]), 1)
         self.owned("chapter-save", jid, second_token, "--chapter", "queue", "--file", queue_file)
-        self.assertEqual(jobs.read(self.cid, jid)["stage"], "正在整理总览和知识脉络")
+        self.assertEqual(jobs.read(self.cid, jid)["stage"], "正在整理总览和知识总结")
         overview = self.save_json("概览.json", {
             "overview": "本课程比较栈与队列的操作端和元素次序。先掌握各自的操作规则，再完成例题和独立练习。",
             "mindmap": "flowchart TD\n A[线性结构] --> B[栈]\n A --> C[队列]",
+            "comparisons": [{"id": "stack-queue", "title": "栈与队列", "summary": "取出元素的顺序不同。",
+                             "concepts": ["栈", "队列"], "rows": [{"dimension": "取出顺序", "values": ["后进先出", "先进先出"]}],
+                             "source_refs": [{"source_id": sid, "locator": {"text_block": 1}}]}],
         })
         self.owned("overview-save", jid, second_token, "--file", overview)
         published = self.owned("publish", jid, second_token)
         self.assertEqual(published["status"], "complete")
         package = PackageManager(StudentService(self.data)).read(self.cid)
         self.assertEqual(package["manifest"]["id"], pid)
+        self.assertEqual(package["comparisons"][0]["rows"][0]["values"], ["后进先出", "先进先出"])
         self.assertEqual(len(package["chapters"]), 2)
         self.assertEqual(len(package["practice"]), 2)
         self.assertTrue(all(q["answer"] and q["explanation"] for q in package["practice"]))
@@ -179,7 +191,8 @@ class WorkbenchBridgeTest(unittest.TestCase):
         self.assertEqual(reused["id"], pid)
         self.assertEqual(reused["chapters"][0]["status"], "complete")
         overview = self.save_json("补齐概览.json", {"overview": "本课程先理解栈的操作端和后进先出原则，再通过例题核对元素次序，最后完成独立练习。",
-                                                    "mindmap": "flowchart TD\n A[课程] --> B[栈]"})
+                                                    "mindmap": "flowchart TD\n A[课程] --> B[栈]", "comparisons": [],
+                                                    "comparison_note": "本轮只选入栈的定义。"})
         self.owned("overview-save", jid, new_token, "--file", overview)
         published = self.owned("publish", jid, new_token)
         self.assertEqual(published["status"], "complete")

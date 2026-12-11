@@ -165,7 +165,7 @@ def _match_solution(sol_blocks, blk):
     return None
 
 
-def extract_questions(sources, chapters):
+def extract_questions(sources, chapters, *, keep_short_exam=None):
     q_sources = [s for s in sources if s.kind in QUESTION_KINDS and not s.error and s.pages]
     solutions = {}
     for s in q_sources:
@@ -191,7 +191,7 @@ def extract_questions(sources, chapters):
                 if a is None:
                     _, a = _split_answer(stext)
                 sol_ref = {"file": sol.rel, "page": sb["page"], "head": sb["head"]}
-            if len(q) < 8 and not a:
+            if len(q) < 8 and not a and not (src.kind == "exam" and keep_short_exam and keep_short_exam(q, blk)):
                 continue
             options, q_body = _options(q)
             m = _POINTS.search(q_body)

@@ -3,7 +3,9 @@ import json
 from pathlib import Path
 import tempfile
 import unittest
+from unittest.mock import patch
 
+from good_student import ingest
 from good_student.service import StudentService
 from good_student.storage import DataError, Store
 
@@ -87,6 +89,65 @@ class CourseFlowTest(unittest.TestCase):
                 state["course"]["name"] = "should not persist"
                 raise RuntimeError("simulated interrupted processing")
         self.assertEqual(self.service.store.read(self.cid), before)
+
+    def test_batch_reuses_content_and_kind_without_reparsing_or_writing(self):
+        first = self.material("课件.md", "# 队列\n先进先出。")
+        renamed = self.material("改名.md", first.read_text(encoding="utf-8"))
+        new_kind = (renamed, "course_focus")
+        entries = [(first, "material"), (renamed, "material"), new_kind]
+        with patch.object(ingest, "extract_content", wraps=ingest.extract_content) as parse, \
+                patch.object(self.service, "_refresh", wraps=self.service._refresh) as refresh:
+            initial = self.service.import_materials(self.cid, entries)
+            self.assertEqual((parse.call_count, refresh.call_count), (2, 1))
+            self.assertEqual([item["duplicate"] for item in initial], [False, True, False])
+            self.assertEqual(initial[0]["source"], initial[1]["source"])
+            self.assertNotEqual(initial[0]["source"]["id"], initial[2]["source"]["id"])
+            before = self.service.store.read(self.cid)
+            with patch("good_student.storage.atomic_json") as write:
+                self.assertTrue(all(item["duplicate"] for item in self.service.import_materials(self.cid, entries)))
+                write.assert_not_called()
+            self.assertEqual(self.service.store.read(self.cid), before)
+            self.assertEqual((parse.call_count, refresh.call_count), (2, 1))
+            first.write_text("# 已换内容", encoding="utf-8")
+            changed = self.service.import_materials(self.cid, [(first, "material")])[0]
+            self.assertNotEqual(changed["source"]["id"], initial[0]["source"]["id"])
+
+    def test_batch_keeps_preceding_files_on_read_or_archive_failure(self):
+        first = self.material("好资料.md", "第一份内容")
+        empty = self.material("空文件.md", "")
+        with self.assertRaises(DataError):
+            self.service.import_materials(self.cid, [(first, "material"), (empty, "material")])
+        self.assertEqual([r["filename"] for r in self.service.store.read(self.cid)["sources"].values()], [first.name])
+        second = self.material("第二份.md", "第二份内容")
+        conflict = self.material("冲突.md", "第三份内容")
+        record, _ = ingest.identify(conflict, "material")
+        dest = self.service.store.contained(self.cid, record["stored_path"])
+        dest.write_bytes(b"pre-existing conflicting archive")
+        with self.assertRaisesRegex(DataError, conflict.name):
+            self.service.import_materials(self.cid, [(second, "material"), (conflict, "material")])
+        state = self.service.store.read(self.cid)
+        self.assertEqual([r["filename"] for r in state["sources"].values()], [first.name, second.name])
+        self.assertEqual(dest.read_bytes(), b"pre-existing conflicting archive")
+
+    def test_updating_focus_reuses_the_existing_question_bank(self):
+        exam = self.material("往年题.md", "1. 请说明先进先出队列的入队操作。\n答案：在队尾加入。")
+        self.service.import_material(self.cid, exam, "exam")
+        bank = self.service.store.read(self.cid)["questions"]
+        self.assertTrue(bank)
+        with patch("good_student.practice.build_bank") as rebuild:
+            self.service.add_focus(self.cid, "队列的入队顺序", "我指定的重点")
+        rebuild.assert_not_called()
+        self.assertEqual(self.service.store.read(self.cid)["questions"], bank)
+
+    def test_simultaneous_overlapping_imports_publish_once(self):
+        path = self.material("相同.md", "# 定义\n先进先出。")
+        def submit(_):
+            return StudentService(self.service.store.root).import_materials(self.cid, [(path, "material")])[0]
+        with ThreadPoolExecutor(max_workers=4) as executor:
+            rows = list(executor.map(submit, range(8)))
+        self.assertEqual(sum(not row["duplicate"] for row in rows), 1)
+        state = self.service.store.read(self.cid)
+        self.assertEqual((len(state["sources"]), state["revision"]), (1, 2))
 
     def test_concurrent_course_updates_do_not_lose_designations(self):
         def add(index):
