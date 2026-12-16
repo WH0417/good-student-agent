@@ -97,13 +97,16 @@
         : failure ? ui('部分内容翻译失败，暂时显示原文。', 'Some text could not be translated. Showing originals for those passages.')
         : work ? ui('正在翻译学习内容…', 'Translating study material…') : ui('中文学习内容', 'English study material');
       status.title = failure?.message || '';
+      if (window.goodStudentOffline && !viewOriginal) status.textContent = ui(
+        '离线译文 · 未收录的部分保留原文', 'Saved translations · Untranslated passages retain the original text');
     }
     function refresh() {
       const course = getCourse(); const locale = window.workbenchI18n.locale;
       if (!context || context.course !== course || context.locale !== locale) {
         pending?.abort(); pending = null; clearTimeout(setupTimer);
         if (context?.course !== course) cache.clear();
-        context = { course, locale, viewOriginal: false, unavailable: new Set() };
+        // Translate only after a request in this course and interface language.
+        context = { course, locale, viewOriginal: true, unavailable: new Set() };
       }
       if (!course) { bar.hidden = true; return; }
       const active = context; const queue = new Set(); const seen = new Set(); let hasStudyText = false, missing = false;
@@ -142,6 +145,7 @@
       pending = controller;
       api('/api/study-translation', { course_id: course, locale, texts }, controller.signal)
         .then(result => {
+          if (context !== active || controller.signal.aborted) return;
           const values = result?.translations;
           if (!Array.isArray(values) || values.length !== texts.length || values.some(value => typeof value !== 'string' || !value.trim())) {
             throw new Error(ui('翻译结果不完整。', 'The translation response is incomplete.'));

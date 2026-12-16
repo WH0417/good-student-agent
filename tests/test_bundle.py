@@ -19,6 +19,8 @@ class BundleTest(unittest.TestCase):
                 zipped.extractall(root / "clean-install")
             folder = root / "clean-install" / "good-student"
             self.assertTrue((folder / "LICENSE").is_file())
+            self.assertTrue((folder / 'docs' / '功能说明.md').is_file())
+            self.assertIn('docs/功能说明.md', (folder / '使用说明.md').read_text(encoding='utf-8'))
             self.assertTrue((folder / "scripts/good_student/vendor/coach/LICENSE").exists())
             self.assertTrue((folder / "scripts/web/app.js").is_file())
             self.assertTrue((folder / "scripts/web/i18n.js").is_file())

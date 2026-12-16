@@ -110,6 +110,9 @@ class JobManager:
         result = deepcopy(job)
         expired = self._expired(job)
         if expired:
+            # Keep the last observation visible without exposing a live lease.
+            result.update(heartbeat_expired=True, last_heartbeat_at=job.get("heartbeat_at"),
+                          last_stage=job.get("stage"))
             result.update(status="waiting_agent", stage="等待 Agent 继续", worker_id=None,
                           heartbeat_at=None, active_chapter_id=None,
                           error=job.get("error") or "执行器已失联，可从检查点继续")
@@ -385,17 +388,34 @@ class JobManager:
                 return self._public(job)
             if job['status'] not in ACTIVE_STATUSES:
                 raise DataError('该任务已结束')
-            stamp = self._stamp()
-            ended = job.get('heartbeat_at') if self._expired(job) else job.get('attempt_ended_at')
-            job.update(status='cancelled', stage='已取消', updated_at=stamp, cancelled_at=stamp,
-                       finished_at=stamp, attempt_ended_at=ended or stamp,
-                       worker_id=None, lease_token=None, heartbeat_at=None, active_chapter_id=None,
-                       error=None, error_details=None)
-            for step in job.get('steps', []):
-                if step.get('status') in ACTIVE_STATUSES:
-                    step['status'] = 'cancelled'
-            self._save(job)
+            self._cancel_locked(job, self._stamp())
             return self._public(job)
+
+    def _cancel_locked(self, job, stamp):
+        ended = job.get('heartbeat_at') if self._expired(job) else job.get('attempt_ended_at')
+        job.update(status='cancelled', stage='已取消', updated_at=stamp, cancelled_at=stamp,
+                   finished_at=stamp, attempt_ended_at=ended or stamp,
+                   worker_id=None, lease_token=None, heartbeat_at=None, active_chapter_id=None,
+                   error=None, error_details=None)
+        for step in job.get('steps', []):
+            if step.get('status') in ACTIVE_STATUSES:
+                step['status'] = 'cancelled'
+        self._save(job)
+
+    def cancel_all(self, course_id):
+        """Stop the current course queue, including modules waiting for recognition."""
+        from .build_workflow import stop_pending_modules
+        self.store.course_header(course_id)
+        with file_lock(self.store.contained(course_id, 'jobs/.intake.lock'), timeout=15), self._lock(course_id):
+            snapshot = self._all(course_id)
+            active = [job for job in snapshot if job['status'] in ACTIVE_STATUSES]
+            # A media worker can still finish after its lease is revoked. Fence
+            # the planner before changing any statuses visible to that worker.
+            stop_pending_modules(self.store, course_id, snapshot)
+            stamp = self._stamp()
+            for job in active:
+                self._cancel_locked(job, stamp)
+            return len(active)
 
     def claim(self, course_id, job_id, worker_id):
         if not isinstance(worker_id, str) or not worker_id.strip() or len(worker_id) > 160:

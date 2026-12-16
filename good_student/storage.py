@@ -18,6 +18,10 @@ class DataError(ValueError):
     """An actionable input or saved-data error."""
 
 
+class CourseDeleted(DataError):
+    """The course is recoverable but unavailable to readers and workers."""
+
+
 def resolved_path(value):
     """Normalize Windows' optional device prefix after resolving symlinks.
 
@@ -114,13 +118,20 @@ class Store:
         self.root = resolved_path(root)
         self._headers = {}
 
-    def course_dir(self, course_id):
+    def _course_path(self, course_id):
         if not isinstance(course_id, str) or not re.fullmatch(r"course_[0-9a-f]{12}", course_id):
             raise DataError("无效课程编号，请使用 course-list 查看明确的课程编号")
-        target = resolved_path(self.root / "courses" / course_id)
-        if not target.is_relative_to(self.root):
+        expected = self.root / "courses" / course_id
+        target = resolved_path(expected)
+        if target != expected:
             raise DataError("课程路径超出项目数据目录")
         return target
+
+    def course_dir(self, course_id):
+        directory = self._course_path(course_id)
+        if (directory / ".deleted.json").exists():
+            raise CourseDeleted("课程已删除，可从「已删除课程」恢复。")
+        return directory
 
     def contained(self, course_id, relative):
         base = self.course_dir(course_id)
@@ -130,7 +141,10 @@ class Store:
         return path
 
     def read(self, course_id):
-        path = self.course_dir(course_id) / "state.json"
+        return self._read_state(self.course_dir(course_id), course_id)
+
+    def _read_state(self, directory, course_id):
+        path = directory / "state.json"
         if not path.exists():
             raise DataError("课程不存在，不会回退到其他科目")
         try:
@@ -219,6 +233,59 @@ class Store:
                 continue
             try:
                 result.append(self.course_header(item.name))
+            except CourseDeleted:
+                continue
             except DataError as exc:
                 result.append({"id": item.name, "error": str(exc)})
         return result
+
+    def mark_deleted(self, course_id, name):
+        """Caller holds intake, job, state and consent locks, in that order."""
+        directory = self.course_dir(course_id)
+        # The dialog must not confirm an earlier delete/restore cycle in the same second.
+        record = {"id": course_id, "name": name, "deleted_at": datetime.now(timezone.utc).isoformat()}
+        atomic_json(directory / ".deleted.json", record)
+        self._headers.pop(course_id, None)
+        return record
+
+    def lifecycle_lock(self):
+        # A course folder cannot be renamed on Windows with a lock open inside it.
+        return file_lock(self.root / ".workbench/course-lifecycle.lock", timeout=15)
+
+    def deletion_record(self, course_id):
+        directory = self._course_path(course_id)
+        pending = self.root / ".workbench" / f"purge-{course_id}.json"
+        purging = pending.exists()
+        path = pending if purging else directory / ".deleted.json"
+        if not path.is_file() or path.is_symlink() or resolved_path(path) != path:
+            raise DataError("未找到已删除的课程，请刷新列表。")
+        item = json.loads(path.read_text(encoding="utf-8"))
+        if not (isinstance(item, dict) and item.get("id") == course_id and
+                all(isinstance(item.get(k), str) and item[k] for k in ("name", "deleted_at"))):
+            raise DataError("删除记录异常，未清理课程。")
+        record = {k: item[k] for k in ("id", "name", "deleted_at")}
+        if purging:
+            record["purging"] = True
+        return record
+
+    def deleted_courses(self):
+        rows = []
+        ids = {p.parent.name for p in (self.root / "courses").glob("course_*/.deleted.json")}
+        ids.update(p.stem.removeprefix("purge-") for p in (self.root / ".workbench").glob("purge-course_*.json"))
+        for cid in ids:
+            try:
+                rows.append(self.deletion_record(cid))
+            except (OSError, ValueError):
+                continue
+        return sorted(rows, key=lambda item: item["deleted_at"], reverse=True)
+
+    def restore_course(self, course_id):
+        with self.lifecycle_lock():
+            if self.deletion_record(course_id).get("purging"):
+                raise DataError("课程正在彻底删除，无法恢复。")
+            directory = self._course_path(course_id)
+            with file_lock(directory / ".write.lock"):
+                state = self._read_state(directory, course_id)
+                (directory / ".deleted.json").unlink()
+                self._headers.pop(course_id, None)
+                return state["course"]

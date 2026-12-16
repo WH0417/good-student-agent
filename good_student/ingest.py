@@ -8,9 +8,10 @@ from pathlib import Path
 import re
 
 from .storage import DataError
+from .code_sources import CODE_EXTENSIONS, extract_code, file_key, upload_name
 from .vendor.coach import extract
 
-KINDS = ("transcript", "summary", "material", "course_focus", "scope", "exam", "exercise", "solution", "audio")
+KINDS = ("transcript", "summary", "classroom", "code", "material", "course_focus", "scope", "exam", "exercise", "solution", "audio")
 AUDIO = {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".webm", ".mp4"}
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
 TEXT = {".txt", ".md", ".markdown", ".srt", ".vtt"}
@@ -96,6 +97,13 @@ def split_segments(text, suffix=".txt"):
 
 def identify(path, kind):
     path = Path(path).expanduser().resolve()
+    suffix = path.suffix.lower()
+    if kind == 'classroom' and suffix in AUDIO:
+        kind = 'audio'
+    if suffix in CODE_EXTENSIONS and kind == 'material':
+        kind = 'code'
+    if (kind == 'code') != (suffix in CODE_EXTENSIONS):
+        raise DataError(f'请选择支持的代码文件并按代码类型导入：{path.name}')
     if kind not in KINDS:
         raise DataError("未知资料类型")
     if not path.is_file():
@@ -110,13 +118,19 @@ def identify(path, kind):
     if not raw:
         raise DataError("资料为空文件")
     digest = hashlib.sha256(raw).hexdigest()
-    source_id = stable_id("src_", kind, digest)
+    code_key = file_key(path) if kind == "code" else None
+    source_id = (stable_id("src_", kind, code_key, digest) if code_key else stable_id("src_", kind, digest))
     source = {"id": source_id, "filename": path.name, "kind": kind, "sha256": digest,
               "status": "complete", "pages": [], "segments": [], "warnings": [],
               "stored_path": "sources/" + source_id + path.suffix.lower(),
               "location_type": "page" if path.suffix.lower() == ".pdf" else
                                "slide" if path.suffix.lower() == ".pptx" else "text_block"}
-    if kind == "audio":
+    if kind == 'classroom':
+        from .classroom import record_type
+        source['record_type'] = record_type(source)
+    if kind == "code":
+        source.update(code_key=code_key, location_type='code', relative_path=upload_name(path) or path.name)
+    elif kind == "audio":
         if path.suffix.lower() not in AUDIO:
             raise DataError("不支持该录音格式")
         source["status"] = "pending"
@@ -136,7 +150,9 @@ def extract_content(path, source, raw):
     path = Path(path).expanduser().resolve()
     if source.get("media_task"):
         return
-    if path.suffix.lower() in TEXT:
+    if source['kind'] == 'code':
+        extract_code(source, decode_text(raw))
+    elif path.suffix.lower() in TEXT:
         text = decode_text(raw)
         source["segments"] = split_segments(text, path.suffix.lower())
         source["pages"] = [{"number": 1, "text": text}]
@@ -164,6 +180,9 @@ def extract_content(path, source, raw):
             source["warnings"] = list(result.warnings)
             if any(not page.text.strip() for page in result.pages) or "no_text" in result.warnings:
                 source["status"] = "partial"
+    if source['kind'] == 'classroom':
+        from .classroom import record_type
+        source['record_type'] = record_type(source)
     if source["status"] == "complete" and not source["segments"]:
         source["status"] = "partial"
         source["warnings"].append("未提取到有效文本，需要查看原始页面")

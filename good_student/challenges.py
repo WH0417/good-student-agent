@@ -46,8 +46,11 @@ class AnswerReviewManager:
         question = next((q for q in pool if q["id"] == question_id), None)
         if question is None:
             raise DataError("题目不属于指定复习包或仿真卷")
-        plan = manifest if self._paper_id(scope) else next(
-            c for c in manifest["chapters"] if c["id"] == question["chapter_id"])
+        if question.get("item_id") and not self._paper_id(scope):
+            plan = {"source_ids": list(set(question["source_ids"]).intersection(manifest["source_ids"]))}
+        else:
+            plan = manifest if self._paper_id(scope) else next(
+                c for c in manifest["chapters"] if c["id"] == question["chapter_id"])
         return question, manifest, plan
 
     def _record(self, course_id, package_id, question_id, review_id):

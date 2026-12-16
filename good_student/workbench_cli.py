@@ -37,10 +37,12 @@ def parser():
     create.add_argument('--source', action='append')
     create.add_argument('--request', default='')
     create.add_argument('--exam-exclusions', help='本课程不考的范围；留空清除，未指定则沿用已有偏好')
-    create.add_argument('--kind', default='build', choices=('build', 'paper', 'media', 'slides', 'slide_explain', 'slide_batch', 'question', 'review', 'challenge'))
+    create.add_argument('--kind', default='build', choices=('build', 'code_lesson', 'paper', 'media', 'slides', 'slide_explain', 'slide_batch', 'question', 'review', 'challenge'))
+    create.add_argument('--code-mode', choices=('reference', 'on_demand', 'full'))
+    create.add_argument('--code-key')
     create.add_argument('--settings', type=Path)
     for name in ('claim', 'resume', 'heartbeat', 'release', 'context', 'chapter-context', 'prepare-source', 'checkpoint',
-                 'package-create', 'chapter-save', 'overview-save', 'exam-save', 'paper-save', 'slide-save', 'publish', 'respond', 'challenge-resolve'):
+                 'classroom-save', 'package-create', 'chapter-save', 'overview-save', 'exam-save', 'paper-save', 'slide-save', 'publish', 'respond', 'challenge-resolve'):
         cmd = commands.add_parser(name)
         cmd.add_argument('--course', required=True)
         cmd.add_argument('--job', required=True)
@@ -48,7 +50,7 @@ def parser():
             cmd.add_argument('--worker', required=True)
         elif name not in ('context', 'chapter-context', 'resume'):
             cmd.add_argument('--lease', required=True)
-        if name in ('package-create', 'chapter-save', 'overview-save', 'exam-save', 'paper-save', 'slide-save', 'respond', 'challenge-resolve'):
+        if name in ('classroom-save', 'package-create', 'chapter-save', 'overview-save', 'exam-save', 'paper-save', 'slide-save', 'respond', 'challenge-resolve'):
             cmd.add_argument('--file', required=True, type=Path)
         if name in ('chapter-save', 'chapter-context'):
             cmd.add_argument('--chapter', required=True)
@@ -188,7 +190,9 @@ def dispatch(args):
         job = create_job(service, jobs, {'course_id': args.course, 'files': args.file,
                          **({'exam_exclusions': args.exam_exclusions} if args.exam_exclusions is not None else {}),
                          'source_ids': args.source, 'request': args.request, 'kind': args.kind,
-                         'settings': _json(args.settings) if args.settings else {}})
+                         'settings': {**(_json(args.settings) if args.settings else {}),
+                                      **({'code_mode': args.code_mode} if args.code_mode else {}),
+                                      **({'code_key': args.code_key} if args.code_key else {})}})
         if job['kind'] == 'slide_batch' and job['status'] == 'queued':
             # The current Agent may claim the individual jobs without a browser.
             # This schedules only local job files. AutoRunner still checks consent.
@@ -203,12 +207,24 @@ def dispatch(args):
         if job['kind'] == 'build':
             from .build_workflow import prepare_headless_build
             prepare_headless_build(service, jobs, job)
-        return jobs.claim(cid, jid, args.worker)
+        owned = jobs.claim(cid, jid, args.worker)
+        if not owned['settings'].get('classroom_enabled'):
+            return owned
+        from .classroom_flow import prepare
+        try:
+            with live_step(jobs, cid, jid, owned['lease_token']):
+                return prepare(service, jobs, owned)
+        except (OSError, ValueError) as error:
+            jobs.update(cid, jid, owned['lease_token'], stage='课堂或代码识别失败', error=str(error), status='failed')
+            raise
     if args.command == 'resume':
         if jobs.read(cid, jid)['kind'] == 'build':
             return create_job(service, jobs, {'course_id': cid, 'settings': {'resume_job_id': jid}})
         return jobs.resume(cid, jid)
     job = jobs.read(cid, jid)
+    if ((job['kind'] == 'code_lesson' or job['settings'].get('classroom_base_id')) and args.command not in
+            ('context', 'heartbeat', 'release', 'checkpoint', 'classroom-save')):
+        raise DataError('增量任务仅通过 classroom-save 更新，不重建章节或试卷')
     comparison = job['kind'] == 'question' and 'comparison_action' in job['settings']
     if comparison and args.command not in ('context', 'heartbeat', 'release', 'checkpoint', 'respond'):
         raise DataError('重点对比任务请使用 context 读取资料、respond 提交结果')
@@ -225,6 +241,16 @@ def dispatch(args):
             from .slide_guidance import deck_context
             return deck_context(service, job, args.slide_start, args.slide_limit, args.slide_offset)
         state = service.store.read(cid)
+        if job['settings'].get('classroom_enabled'):
+            from .classroom_flow import clean_view, review_context
+            if not args.query and not args.question_id and not args.source:
+                review = review_context(service, job, state)
+                if review['incremental']:
+                    return {'classroom': review}
+                full = compact_context(service, packages, cid, state, job)
+                full['classroom'] = review
+                return full
+            state = clean_view(service, job, state)
         if args.query is not None:
             from .material_context import retrieve_context
             if args.source and args.source not in job['source_ids']:
@@ -266,6 +292,9 @@ def dispatch(args):
         if comparison:
             from .comparison_requests import comparison_context
             return comparison_context(packages, cid, job, state)
+        if job['settings'].get('code_id'):
+            from .classroom_flow import question_item
+            return {'request': job['request'], 'code': question_item(packages, cid, job['settings'], job['source_ids'])}
         package = packages.read(cid, job['package_id'], preview=True) if job.get('package_id') else None
         review_attempt = next((a for a in state['attempts'] if a['id'] == job['settings'].get('attempt_id')), None)
         review_question = state['questions'].get(job['settings'].get('question_id'))
@@ -318,9 +347,14 @@ def dispatch(args):
             return service.process_source(cid, args.source, on_progress=report_media_progress)
     if args.command == 'publish' and job.get('package_id'):
         jobs.update(cid, jid, args.lease, stage='正在校验并发布复习包')
+    if args.command == 'classroom-save':
+        jobs.update(cid, jid, args.lease, stage='校验课堂补充与代码讲解')
     with jobs.owned_commit(cid, jid, args.lease) as owned:
         owned['error'] = None
         owned['error_details'] = None
+        if args.command == 'classroom-save':
+            from .classroom_flow import commit_reviews
+            return commit_reviews(service, packages, owned, _json(args.file))
         if args.command == 'slide-save':
             from .slide_guidance import commit_slide_guidance
             return commit_slide_guidance(service, owned, _json(args.file), partial=args.partial)
@@ -355,7 +389,9 @@ def dispatch(args):
                 plan = _json(args.file)
                 scope = {key: plan[key] for key in ('excluded_chapter_ids', 'excluded_question_ids', 'excluded_focus_ids')
                          if isinstance(plan, dict) and key in plan}
-                manifest = packages.create(cid, owned, plan['chapters'] if isinstance(plan, dict) else plan, **scope)
+                from .classroom_flow import teacher_scope
+                build = dict(owned, teacher_exclusions=teacher_scope(service, owned))
+                manifest = packages.create(cid, build, plan['chapters'] if isinstance(plan, dict) else plan, **scope)
                 owned['package_id'] = manifest['id']
             _record_chapter_progress(owned, manifest)
             return manifest
@@ -381,6 +417,8 @@ def dispatch(args):
                 result = packages.write_mock_exam(cid, pid, _json(args.file))
                 owned['stage'] = '全仿真卷已保存'
                 return result
+            from .classroom_flow import publish_supplements
+            publish_supplements(service, packages, owned)
             manifest = packages.publish(cid, pid, partial=args.partial)
             owned.update(status='completed' if manifest['status'] == 'complete' else 'partial',
                          stage='复习资料已完成' if manifest['status'] == 'complete' else '部分完成，请查看资料说明')
@@ -394,6 +432,8 @@ def dispatch(args):
             response = {'job_id': jid, 'kind': job['kind'], 'request': job['request'],
                         'text': text, 'at': now(), 'chapter_id': job['settings'].get('chapter_id'),
                         'package_id': job['settings'].get('package_id')}
+            if job['settings'].get('code_id'):
+                response['code_id'] = job['settings']['code_id']
             if comparison:
                 from .comparison_requests import save_comparison_response
                 response = save_comparison_response(packages, cid, owned, text)

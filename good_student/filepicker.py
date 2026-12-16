@@ -3,14 +3,30 @@ from __future__ import annotations
 
 import base64
 import json
+import os
 import shutil
 import subprocess
 import sys
 import traceback
 
+if __package__:
+    from .code_sources import CODE_EXTENSIONS
+else:  # The native picker can also be started as a standalone helper process.
+    from pathlib import Path
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from good_student.code_sources import CODE_EXTENSIONS
+
+STUDY_FILTER = '*.ppt *.pptx *.pdf *.docx *.txt *.md *.markdown *.srt *.vtt *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff ' + ' '.join(
+    '*' + ext for ext in sorted(CODE_EXTENSIONS))
+
 
 WINDOWS = sys.platform == "win32"
-KINDS = frozenset({"directory", "workspace", "files", "audio"})
+FOLDER_TITLES = {
+    "directory": "选择课程资料文件夹",
+    "workspace": "选择好学生项目文件夹（包含 data 的文件夹，也可新建）",
+    "download": "选择压缩包下载文件夹",
+}
+KINDS = frozenset({*FOLDER_TITLES, "files", "audio"})
 
 
 class PickerError(ValueError):
@@ -29,7 +45,7 @@ def _windows_script(kind):
     if ($dialog.ShowDialog($owner) -eq [System.Windows.Forms.DialogResult]::OK) {
         $paths = @($dialog.SelectedPath)
     }
-""" if kind in ("directory", "workspace") else """
+""" if kind in FOLDER_TITLES else """
     $dialog = New-Object System.Windows.Forms.OpenFileDialog
     $dialog.Multiselect = $true
     $dialog.CheckFileExists = $true
@@ -40,13 +56,19 @@ def _windows_script(kind):
         $paths = @($dialog.FileNames)
     }
 """
-    if kind == "workspace":
-        selection = selection.replace("选择课程资料文件夹", "选择好学生项目文件夹（包含 data 的文件夹，也可新建）").replace(
+    if kind in ("workspace", "download"):
+        selection = selection.replace("选择课程资料文件夹", FOLDER_TITLES[kind]).replace(
             "ShowNewFolderButton = $false", "ShowNewFolderButton = $true")
+    if kind == "download":
+        selection = selection.replace("$dialog.ShowNewFolderButton = $true", """
+    $dialog.ShowNewFolderButton = $true
+    if ($env:GOOD_STUDENT_PICKER_START) {
+        $dialog.SelectedPath = $env:GOOD_STUDENT_PICKER_START
+    }""")
     if kind == "files":
         selection = selection.replace("选择录音文件", "选择学习资料").replace(
             "录音文件|*.mp3;*.m4a;*.wav;*.aac;*.flac;*.ogg;*.mp4|所有文件|*.*",
-            "学习资料|*.ppt;*.pptx;*.pdf;*.docx;*.txt;*.md;*.markdown;*.png;*.jpg;*.jpeg;*.webp;*.bmp;*.tif;*.tiff|所有文件|*.*")
+            "学习资料|" + STUDY_FILTER.replace(' ', ';') + "|所有文件|*.*")
     return """
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
@@ -77,7 +99,7 @@ try {
 """
 
 
-def _windows_choose(kind):
+def _windows_choose(kind, *, initial=None):
     executable = shutil.which("powershell.exe")
     if executable is None:
         raise PickerError("找不到 Windows 系统文件选择器", backend="windows-forms",
@@ -87,6 +109,7 @@ def _windows_choose(kind):
         process = subprocess.run(
             [executable, "-NoProfile", "-NonInteractive", "-STA", "-WindowStyle", "Hidden",
              "-EncodedCommand", encoded], capture_output=True,
+            env={**os.environ, 'GOOD_STUDENT_PICKER_START': initial or ''} if kind == 'download' else None,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, UnicodeError) as exc:
         raise PickerError("Windows 文件选择器未能启动", backend="windows-forms", detail=str(exc)) from exc
@@ -125,7 +148,7 @@ def _windows_choose(kind):
     return paths
 
 
-def _tk_choose(kind):
+def _tk_choose(kind, *, initial=None):
     window = None
     try:
         import tkinter as tk
@@ -133,12 +156,12 @@ def _tk_choose(kind):
         window = tk.Tk()
         window.withdraw()
         window.attributes("-topmost", True)
-        if kind in ("directory", "workspace"):
-            title = "选择好学生项目文件夹（包含 data 的文件夹，也可新建）" if kind == "workspace" else "选择课程资料文件夹"
-            path = filedialog.askdirectory(parent=window, title=title, mustexist=True)
+        if kind in FOLDER_TITLES:
+            path = filedialog.askdirectory(parent=window, title=FOLDER_TITLES[kind], mustexist=kind != "download",
+                                           initialdir=initial)
             return [path] if path else []
         filters = ([("录音文件", "*.mp3 *.m4a *.wav *.aac *.flac *.ogg *.mp4")]
-                   if kind == "audio" else [("学习资料", "*.ppt *.pptx *.pdf *.docx *.txt *.md *.markdown *.png *.jpg *.jpeg *.webp *.bmp *.tif *.tiff"),
+                   if kind == "audio" else [("学习资料", STUDY_FILTER),
                                             ("所有文件", "*.*")])
         return list(filedialog.askopenfilenames(parent=window,
                     title="选择录音" if kind == "audio" else "选择学习资料", filetypes=filters))
@@ -149,7 +172,7 @@ def _tk_choose(kind):
             window.destroy()
 
 
-def choose(kind):
+def choose(kind, *, initial=None):
     """Return selected absolute paths, or [] on cancellation.
 
     The Windows implementation runs a hidden PowerShell STA helper. The console
@@ -158,7 +181,8 @@ def choose(kind):
     """
     if not isinstance(kind, str) or kind not in KINDS:
         raise PickerError("选择类型无效", backend="input", detail=f"unsupported selection kind: {kind!r}")
-    return _windows_choose(kind) if WINDOWS else _tk_choose(kind)
+    picker = _windows_choose if WINDOWS else _tk_choose
+    return picker(kind, initial=initial) if initial else picker(kind)
 
 
 def main(argv=None):

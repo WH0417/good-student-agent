@@ -16,7 +16,8 @@ def _blocks(source):
         return [(p['text'], {location: p['number']}) for p in pages if p.get('text', '').strip()]
     if segments:
         return [(s['text'], {k: v for k, v in s.get('locator', {}).items()
-                            if k in ('page', 'slide', 'text_block', 'paragraph', 'timestamp', 'start')})
+                            if k in ('page', 'slide', 'text_block', 'paragraph', 'timestamp', 'start',
+                                     'end', 'line', 'line_end', 'cell')})
                 for s in segments if s.get('text', '').strip()]
     return [(p['text'], {'page': p['number']}) for p in pages if p.get('text', '').strip()]
 
@@ -33,6 +34,21 @@ def _chunks(store, cid, source):
         pass
     chunks = []
     for original, locator in blocks:
+        if source.get('kind') == 'code':
+            # Preserve indentation, line boundaries and the exact cell. A line is
+            # indivisible, even if it must be inspected through the source viewer.
+            line = locator['line']
+            group = ''
+            for part in original.splitlines(keepends=True):
+                if group and len(group) + len(part) > 650:
+                    end = line + len(group.splitlines()) - 1
+                    chunks.append({'text': group, 'locator': {**locator, 'line': line, 'line_end': end},
+                                   'tokens': tokenize(group)})
+                    line, group = end + 1, ''
+                group += part
+            if group.strip():
+                chunks.append({'text': group, 'locator': {**locator, 'line': line}, 'tokens': tokenize(group)})
+            continue
         for piece in pack(original, 650):
             for start in range(0, len(piece), 950):
                 text = piece[start:start + 950]

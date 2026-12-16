@@ -14,12 +14,13 @@ def _document_parts(text, diagram, filenames):
     for line in text.splitlines(keepends=True):
         bare = line.rstrip('\r\n')
         trimmed = bare.strip()
-        if trimmed.startswith(('```', '~~~')):
+        fence = re.match(r"`{3,}|~{3,}", trimmed)
+        if fence:
             if fenced is None:
-                fenced = trimmed[:3]
-                diagram = trimmed[3:].strip().lower() == 'mermaid'
+                fenced = fence[0]
+                diagram = trimmed[len(fenced):].strip().lower() == 'mermaid'
                 mindmap = False
-            elif trimmed.startswith(fenced):
+            elif trimmed.startswith(fenced) and trimmed == fence[0]:
                 fenced = None
                 diagram = False
             yield False, line

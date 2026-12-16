@@ -50,6 +50,7 @@ _CONDITIONAL = re.compile(
 _HISTORY = re.compile(r"去年|往年|前年|上一届|上届|上次|曾经|以前|过去(?:考|的考试)")
 _REPORTED = re.compile(
     r"(?:有人|听说|据说|转述|引用|传言)|不是说|并不是说|"
+    r"(?:不要|不能|别)(?:以为|认为|猜|说)|(?:老师|教师)(?:说|强调|表示|提醒|指出)(?![：:])|"
     r"(?:同学|学生|教材|课本|网上|资料|文章).{0,8}(?:说|写|标|认为)|"
     r"(?:比如|例如|举例).{0,40}(?:重点|必考)|(?:这种|那种|这类).{0,4}(?:说法|表述)"
 )
@@ -57,6 +58,19 @@ _QUESTION = re.compile(
     r"(?:必考|会考|重点)(?:的)?(?:吗|么|呢|吧|什么|哪些|哪一|哪里)|"
     r"(?:什么|哪些|哪里|哪一).{0,12}(?:必考|会考|重点)"
 )
+_ADMINISTRATIVE = re.compile(
+    r"签到码|签到|考勤|点名册|课前点名|班会|班费|团建|调休通知|活动报名|值日|开会通知|上课打卡|交作业|收作业|"
+    r"(?:下周|今天|明天|现在|大家|上课|下课).{0,7}(?:点名|请假|调课|上交|发通知|交表|收表)|"
+    r"(?:食堂|午饭|晚饭|吃饭|点外卖|奶茶|聚餐|天气如何|麦克风有声音|听得见吗|听得到吗|看得到吗|关一下门)"
+)
+
+
+def administrative(text):
+    """Recognize administrative remarks while retaining a technical example about attendance."""
+    return bool(_ADMINISTRATIVE.search(text)) and not re.search(
+        r"例如|比如|举例|为例|假设|示例|数据表|数据集|统计.{0,6}(?:人数|次数)|日志|算法|查询语句", text)
+
+
 _META = re.compile(r"(?:重点|必考|一定会考)(?:这个词|一词|二字|两个字|的含义|的意思)")
 _CLAUSE_SPLIT = re.compile(r"[。！？!?；;，,\n]")
 _STUDENT_LABEL = re.compile(
@@ -74,7 +88,7 @@ _LEAD = re.compile(
 _VAGUE = re.compile(
     r"^(?:(?:这|那|该|上述|前面|这里|那里|本)(?:一|些|个|道|部分|章|节)?"
     r"(?:内容|知识点|题目|题|证明题|证明|公式|概念|方法|部分|一点)?|"
-    r"它|这一点|那一点|本题|重点|考试|期末|老师|大家|是|为|的|要|会|考|吗|吧|啊|嘛|呀)$"
+    r"它|这一点|那一点|[这那]一?块(?:内容)?|本题|重点|考试|期末|老师|大家|是|为|的|要|会|考|吗|吧|啊|嘛|呀)$"
 )
 
 
@@ -89,7 +103,8 @@ def _clean_topic(text: str) -> str:
     value = re.sub(r"(?:是|属于|作为|列为)(?:(?:本章|本节|考试|期末考试)(?:的)?)?$", "", value)
     value = _title(value)
     # A dangling connective is not evidence of the missing object.
-    if not value or _VAGUE.fullmatch(value):
+    if (not value or _VAGUE.fullmatch(value) or administrative(value)
+            or re.fullmatch(r'(?:这|那|本|该)(?:里|个|一块|块|部分|节)?(?:重点|重点内容|题|内容|知识)?', value)):
         return ""
     if len(value) > 100:
         return ""
@@ -113,6 +128,8 @@ def _guess_topics(text: str, summary=False) -> list[str]:
     titles = []
     for clause in clauses:
         if not (_SUMMARY_SIGNAL if summary else _SIGNAL).search(clause):
+            continue
+        if administrative(clause):
             continue
         for pattern in patterns:
             match = re.search(pattern, clause)
@@ -185,6 +202,10 @@ def extract_focus(
             raise ValueError("课堂片段正文必须是文本")
         if not (_SUMMARY_SIGNAL if kind == "summary" else _SIGNAL).search(text):
             continue
+        if administrative(text) and not any(
+                _SIGNAL.search(clause) and not administrative(clause)
+                for clause in _CLAUSE_SPLIT.split(text)):
+            continue
         locator = deepcopy(segment.get("locator") or {})
         role = segment.get("speaker", "unknown")
         if role not in {"teacher", "student"}:
@@ -239,6 +260,10 @@ _SCOPE_EXCLUSION = re.compile(
     r"^(.+?)\s*(?:(?:本次|这次|本学期|今年)?(?:期末|考试)(?:中)?|本学期|今年)?"
     r"(?:不考|不再考|不会考|不列入考试范围|不在考试范围内|不纳入考试范围)(?:了)?\s*$"
 )
+_SCOPE_PREFIX = re.compile(
+    r"^(?:(?:本次|这次|本学期|今年)?(?:期末|考试)?(?:中)?)"
+    r"(?:不考|不再考|不会考|不考查|不考察)\s*[:：]?\s*(.+?)\s*$"
+)
 _SCOPE_CANCEL_PREFIX = re.compile(
     r"^(?:取消|撤回)\s*(?:之前|原先|原来)?\s*(.+?)(?:的)?"
     r"(?:必考|一定(?:会|要)?考|会考)(?:(?:的|这一)?(?:说法|要求|安排))?\s*$"
@@ -284,7 +309,7 @@ def extract_scope_updates(
         body = _SPEAKER_PREFIX.sub("", text).strip()
         for clause in _CLAUSE_SPLIT.split(body):
             clause = clause.strip()
-            for pattern in (_SCOPE_EXCLUSION, _SCOPE_CANCEL_PREFIX, _SCOPE_CANCEL_SUFFIX):
+            for pattern in (_SCOPE_EXCLUSION, _SCOPE_PREFIX, _SCOPE_CANCEL_PREFIX, _SCOPE_CANCEL_SUFFIX):
                 match = pattern.fullmatch(clause)
                 if not match:
                     continue

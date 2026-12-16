@@ -203,6 +203,9 @@ def grade_answer(question: dict, answer: str, tolerance=None) -> dict:
     if not isinstance(answer, str) or not answer.strip():
         return {"result": "unsure", "reference_answer": question.get("answer"), "reason": "尚未提供有效作答"}
     reference = question.get("answer")
+    if question.get("code_type") in ("program", "debug", "fill") and not question.get("options"):
+        return {"result": "unsure", "reference_answer": reference,
+                "reason": "编程作答需按实现过程和评分要点评阅，未执行用户代码。"}
     if reference is not None and not isinstance(reference, str):
         reference = str(reference)
     normalized_question = dict(question, answer=reference)
@@ -316,8 +319,22 @@ def validate_generated(question: dict, state: dict) -> dict:
     if "tolerance" in question:
         _validated_tolerance(question["tolerance"])
         result["tolerance"] = question["tolerance"]
+    code = any(state["sources"][sid].get("kind") == "code" for sid in source_ids)
+    if question.get("code_type") is not None:
+        if question["code_type"] not in ("read", "output", "fill", "debug", "program", "principle"):
+            raise ValueError("代码题型无效")
+        result["code_type"] = question["code_type"]
+    elif code and not options:
+        result["code_type"] = "program"
+    # Python indentation, line breaks and whitespace inside literals affect meaning.
+    if code or result.get("code_type"):
+        for key in values:
+            result[key] = question[key].strip("\r\n")
+        canonical = lambda text: text.replace("\r\n", "\n")
+    else:
+        canonical = _canonical
     result["id"] = _identifier(
         "qg_", sorted(source_ids), sorted(references), sorted(topics),
-        _canonical(values["question"]), options, _canonical(values["answer"]),
+        canonical(result["question"]), options, canonical(result["answer"]),
     )
     return result

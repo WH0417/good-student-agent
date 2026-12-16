@@ -11,6 +11,8 @@
   <script src="/i18n.js" defer></script>
   <script src="/study-language.js" defer></script>
   <script src="/dictation.js" defer></script>
+  <script src="/supplements.js" defer></script>
+  <script src="/code-library.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -22,8 +24,20 @@
         <strong>好学生</strong>
       </a>
       <div class="course-switcher">
-        <label class="eyebrow" for="course-select">我的课程</label>
-        <div class="course-select-row"><select id="course-select" aria-label="选择课程"><option>正在加载课程…</option></select><button id="new-course" class="icon-button" title="新建课程" aria-label="新建课程">+</button></div>
+        <div class="course-switcher-heading">
+          <label class="eyebrow" for="course-select">我的课程</label>
+          <div class="course-tools">
+            <button id="storage-manager" class="course-bin" type="button" aria-haspopup="dialog" disabled>存储管理</button>
+            <button id="deleted-courses" class="course-bin" type="button" aria-haspopup="dialog" disabled>已删除课程</button>
+          </div>
+        </div>
+        <div class="course-select-row">
+          <select id="course-select" aria-label="选择课程"><option>正在加载课程…</option></select>
+          <button id="new-course" class="icon-button" title="新建课程" aria-label="新建课程">+</button>
+          <button id="delete-course" type="button" class="icon-button" title="删除课程" aria-label="删除课程" aria-haspopup="dialog" disabled>
+            <svg aria-hidden="true" viewBox="0 0 24 24" width="19" height="19" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6h18M9 6V3h6v3M5.5 6l1 14a1 1 0 0 0 1 1h9a1 1 0 0 0 1-1l1-14M10 10v7m4-7v7"/></svg>
+          </button>
+        </div>
       </div>
       <nav id="navigation" class="navigation" aria-label="课程模块"></nav>
       <div class="sidebar-bottom"><span class="local-indicator"></span><span>本地工作台</span></div>
@@ -65,10 +79,62 @@
       <div class="dialog-actions"><button type="button" id="cancel-course" class="button secondary">取消</button><button type="submit" class="button primary">创建课程</button></div>
     </form>
   </dialog>
+  <dialog id="delete-course-dialog" aria-labelledby="delete-course-title" aria-describedby="delete-course-name delete-course-description delete-course-error">
+    <div class="dialog-body">
+      <h2 id="delete-course-title">删除这门课程？</h2>
+      <strong id="delete-course-name" class="course-item-name" translate="no"></strong>
+      <p id="delete-course-description" class="settings-description">课程资料、复习包和学习记录会保留在本机，可从「已删除课程」恢复。后台处理授权将撤销。</p>
+      <p id="delete-course-error" class="error-text" role="alert"></p>
+      <div class="dialog-actions">
+        <button id="cancel-delete-course" type="button" class="button secondary" autofocus>取消</button>
+        <button id="confirm-delete-course" type="button" class="button danger">删除课程</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="deleted-courses-dialog" aria-labelledby="deleted-courses-title">
+    <div class="dialog-body">
+      <div class="section-heading"><h2 id="deleted-courses-title">已删除课程</h2><button id="close-deleted-courses" type="button" class="icon-button" aria-label="关闭" autofocus>×</button></div>
+      <div id="deleted-course-list" aria-live="polite"></div>
+      <p id="restore-course-error" class="error-text" role="alert"></p>
+    </div>
+  </dialog>
+  <dialog id="purge-course-dialog" aria-labelledby="purge-course-title" aria-describedby="purge-course-name purge-description purge-course-error">
+    <div class="dialog-body">
+      <h2 id="purge-course-title">彻底删除这门课程？</h2>
+      <strong id="purge-course-name" class="course-item-name" translate="no"></strong>
+      <p id="purge-description">将永久删除工作台内这门课的资料副本、复习包、学习记录、缓存、导入暂存和历史备份。删除后无法恢复。电脑上原位置的文件不受影响。</p>
+      <p id="purge-course-error" class="error-text" role="alert"></p>
+      <div class="dialog-actions">
+        <button id="cancel-purge-course" type="button" class="button secondary" autofocus>取消</button>
+        <button id="confirm-purge-course" type="button" class="button danger">确认彻底删除</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="storage-dialog" aria-labelledby="storage-title">
+    <div class="dialog-body">
+      <div class="section-heading"><h2 id="storage-title">存储管理</h2><button id="close-storage" type="button" class="icon-button" aria-label="关闭" autofocus>×</button></div>
+      <p class="storage-guide">按课程选择清理项。保留原始资料、复习包和学习记录。</p>
+      <div id="storage-status" role="status"></div>
+      <div id="storage-list"></div>
+    </div>
+  </dialog>
+  <dialog id="storage-confirm-dialog" aria-labelledby="storage-confirm-title" aria-describedby="storage-target storage-items storage-notice">
+    <div class="dialog-body">
+      <h2 id="storage-confirm-title">确认清理所选项目？</h2>
+      <strong id="storage-target" class="course-item-name" translate="no"></strong>
+      <p id="storage-items"></p>
+      <p id="storage-notice">只清理可重新生成的缓存和已核实的冗余数据。保留原始资料、复习包和学习记录。</p>
+      <p id="storage-clean-error" class="error-text" role="alert"></p>
+      <div class="dialog-actions">
+        <button id="cancel-storage-clean" type="button" class="button secondary" autofocus>取消</button>
+        <button id="confirm-storage-clean" type="button" class="button primary">确认清理</button>
+      </div>
+    </div>
+  </dialog>
   <dialog id="consent-dialog" aria-labelledby="consent-title" aria-describedby="consent-description">
     <div class="dialog-body">
-      <h2 id="consent-title">允许 Codex 处理本课程资料？</h2>
-      <p id="consent-description" class="consent-description">使用已登录 Codex（OpenAI）分析本课程选中资料及必要学习记录。</p>
+      <h2 id="consent-title"></h2>
+      <p id="consent-description" class="consent-description"></p>
       <div id="consent-scope" class="consent-scope"></div>
       <p class="settings-description">仅记住本课程这些资料；新增资料或换课程需再次确认。</p>
       <p id="consent-error" class="error-text" role="alert"></p>
@@ -79,7 +145,7 @@
     <div class="dialog-body">
       <h2 id="revoke-consent-title">撤销本课程授权？</h2>
       <p id="revoke-consent-description" class="consent-description"></p>
-      <p class="settings-description">撤销后，后续 Codex 处理需要重新授权。</p>
+      <p class="settings-description">撤销后，后续自动处理需要重新授权。</p>
       <p id="revoke-consent-error" class="error-text" role="alert"></p>
       <div class="dialog-actions"><button id="revoke-consent-cancel" type="button" class="button secondary" autofocus>保留授权</button><button id="revoke-consent-confirm" type="button" class="button danger">撤销授权</button></div>
     </div>

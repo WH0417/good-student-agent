@@ -222,7 +222,7 @@ class StudentService:
                                 result['source'].update(defaults)
                                 changed |= bool(defaults)
                             else:
-                                self._archive_source(course_id, source, raw)
+                                self._archive_source(course_id, source, raw, state["sources"].values())
                         except (OSError, DataError) as exc:
                             file_error = exc
                             break
@@ -270,13 +270,16 @@ class StudentService:
         return {"duplicate": True, "source": self._source_metadata(existing),
                 "lecture_id": existing.get("lecture_id")}
 
-    def _archive_source(self, course_id, source, raw):
+    def _archive_source(self, course_id, source, raw, previous=()):
+        from .archive_dedup import link_existing
         original = self.store.contained(course_id, source["stored_path"])
         if original.exists():
             if hashlib.sha256(original.read_bytes()).hexdigest() != source["sha256"]:
                 raise DataError(f"原始资料归档存在内容冲突：{source['filename']}")
             return
         original.parent.mkdir(parents=True, exist_ok=True)
+        if link_existing(self.store.course_dir(course_id), source, previous, original):
+            return
         fd, name = tempfile.mkstemp(dir=original.parent)
         temporary = Path(name)
         try:
@@ -288,13 +291,14 @@ class StudentService:
 
     def _add_source(self, state, source, speaker, lecture_id, lesson_name):
         kind = source["kind"]
-        if kind in ("audio", "transcript", "summary") and lecture_id is None:
-            lecture_id = ingest.stable_id("lec_", source["id"])
-            state["lectures"][lecture_id] = {
+        if kind in ("audio", "transcript", "summary", "classroom") and lecture_id is None:
+            from .classroom import lecture_key
+            lecture_id = ingest.stable_id("lec_", lecture_key(source) or source["id"])
+            state["lectures"].setdefault(lecture_id, {
                 "id": lecture_id, "name": lesson_name or source["filename"],
                 "source_ids": [], "status": source["status"], "summary": "",
                 "summary_kind": "extractive_preview", "created_at": now(),
-            }
+            })
         source.update(imported_at=now(), declared_speaker=speaker, lecture_id=lecture_id)
         state["sources"][source["id"]] = source
         if lecture_id:
@@ -427,7 +431,7 @@ class StudentService:
                     mapping[sid] = sid
                     continue
                 suffix = Path(source['stored_path']).suffix.lower()
-                if (source['kind'] in ('audio', 'transcript', 'summary')
+                if (source['kind'] in ('audio', 'transcript', 'summary', 'classroom', 'code')
                         or source['kind'] == 'solution' and exam_filename_kind(source['filename']) != 'exam'
                         or suffix in ingest.AUDIO or suffix in ('.srt', '.vtt')):
                     raise DataError(f'该资料不能作为试卷：{source["filename"]}')
@@ -475,8 +479,10 @@ class StudentService:
         with self.store.transaction(course_id) as state:
             item = state["focus"].get(focus_id)
             if not item and allow_inferred:
-                from .focus_suggestions import infer_focus
-                item = infer_focus(state, bundle).get(focus_id)
+                from .focus_suggestions import focus_cards
+                from .classroom_package import filter_focus
+                cards = focus_cards(state, bundle, state["focus"].values())
+                item = filter_focus(cards, bundle).get(focus_id)
                 if item:
                     state["focus"][focus_id] = item
             if not item:
@@ -520,6 +526,11 @@ class StudentService:
         state = self.store.read(course_id)
         chunks = []
         for source in state["sources"].values():
+            if source['kind'] == 'code':
+                chunks.extend({'source_id': source['id'], 'file': source['filename'],
+                               'page': None, 'chapter': segment['symbol'], 'text': segment['text'],
+                               'locator': segment['locator']} for segment in source['segments'])
+                continue
             for page in source["pages"]:
                 for piece in pack(page["text"], 600):
                     chunks.append({"source_id": source["id"], "file": source["filename"],

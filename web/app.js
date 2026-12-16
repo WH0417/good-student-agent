@@ -3,11 +3,14 @@
   'use strict';
 
   const { t, msg, ui, systemText } = window.workbenchI18n;
+  const offline = window.goodStudentOffline;
   let connectionKey = '正在连接本地服务';
   function setConnection(key) {
     connectionKey = key;
     const node = document.getElementById('connection-state');
-    const label = t(key);
+    const label = offline ? offline.progress.persistent
+      ? ui('离线阅读 · 学习记录保存在此浏览器', 'Offline · Progress saved in this browser')
+      : ui('离线阅读 · 浏览器不允许保存，进度仅本次有效', 'Offline · Storage unavailable, session only') : t(key);
     if (node.textContent !== label) node.textContent = label;
   }
 
@@ -15,8 +18,9 @@
   const list = value => Array.isArray(value) ? value : value && typeof value === 'object'
     ? Object.entries(value).map(([id, item]) => typeof item === 'object' && item !== null ? { id, ...item } : { id, title: String(item) }) : [];
   const plain = value => value == null ? '' : typeof value === 'string' ? value : typeof value === 'object' ? JSON.stringify(value, null, 2) : String(value);
-  const stored = (key, fallback = '') => { try { return localStorage.getItem(`goodstudent_${key}`) || fallback; } catch { return fallback; } };
-  const remember = (key, value) => { try { localStorage.setItem(`goodstudent_${key}`, value); } catch { /* private browser */ } };
+  const preference = key => offline ? offline.key + ':' + key : 'goodstudent_' + key;
+  const stored = (key, fallback = '') => { try { return localStorage.getItem(preference(key)) || fallback; } catch { return fallback; } };
+  const remember = (key, value) => { try { localStorage.setItem(preference(key), value); } catch { /* private browser */ } };
   const icons = {
     overview: ['M3 3h7v7H3z', 'M14 3h7v7h-7z', 'M3 14h7v7H3z', 'M14 14h7v7h-7z'],
     materials: ['M3 7h7l2 2h9v11H3z', 'M3 7V4h7l2 3'],
@@ -113,7 +117,7 @@
   }
 
   let stopPlayingFlow = null;
-  function studyFlow(headers, rows, table) {
+  function studyFlow(headers, rows, table, onStep) {
     let index = 0; let timer; let observer;
     const progress = el('progress', { max: rows.length, 'aria-hidden': 'true' });
     const count = el('span', { class: 'study-flow-count', translate: 'no' });
@@ -150,6 +154,7 @@
           changed && el('dd', { class: 'study-flow-change', translate: 'no', text: t('本步变化') }));
       });
       stage.replaceChildren(el('dl', {}, ...cells));
+      onStep?.(index);
       previous.disabled = index === 0; next.disabled = index === rows.length - 1;
       updatePlayLabel();
     }
@@ -258,6 +263,7 @@
     ['materials', '资料与设置'], ['overview', '复习总览'], ['map', '知识总结'], ['focus', '重点清单'],
     ['chapters', '章节讲解'], ['practice', '练习与解析'], ['records', '学习记录与导出'],
   ];
+  if (offline) modules.shift(); // Imports and background jobs require the local workbench.
   const practiceTabs = [['provided', '原题'], ['agent', '模拟题库'], ['key', '重点模拟题'], ['paper', '全仿真例题']];
   const newPracticeScopes = () => Object.fromEntries(practiceTabs.map(([key]) => [key, { chapter: 'all', status: 'all', indexOpen: false, retained: new Set() }]));
   const folds = {
@@ -292,7 +298,9 @@
   if (!modules.some(x => x[0] === state.page)) state.page = 'overview';
   const launchParams = new URLSearchParams(location.search);
   const hash = new URLSearchParams(location.hash.slice(1));
-  try { state.token = hash.get('token') || sessionStorage.getItem('goodstudent_session_token') || ''; if (state.token) sessionStorage.setItem('goodstudent_session_token', state.token); } catch { state.token = hash.get('token') || ''; }
+  if (!offline) {
+    try { state.token = hash.get('token') || sessionStorage.getItem('goodstudent_session_token') || ''; if (state.token) sessionStorage.setItem('goodstudent_session_token', state.token); } catch { state.token = hash.get('token') || ''; }
+  }
   if (hash.has('token')) history.replaceState(null, '', location.pathname + location.search);
   let shortcutStatus = hash.get('token') ? hash.get('shortcut') : null;
   function showShortcutNotice() {
@@ -319,6 +327,7 @@
   showShortcutNotice();
 
   async function api(path, payload, signal) {
+    if (offline) return offline.api(path, payload);
     if (payload && ['/api/jobs', '/api/mode', '/api/answer', '/api/challenge', '/api/export'].includes(path)) {
       payload = { ...payload, study_locale: window.workbenchI18n.locale };
     }
@@ -327,6 +336,7 @@
     if (!response.ok || body.ok === false) {
       const error = new Error(t(plain(body.error && typeof body.error === 'object' ? body.error.message || body.error : body.error)) || msg`请求未完成（${response.status}）`);
       error.code = body.code;
+      error.httpStatus = response.status;
       error.data = body.data;
       throw error;
     }
@@ -339,9 +349,22 @@
   const chapters = () => {
     const bundle = currentBundle(); const completed = list(bundle?.chapters); const plans = list(bundle?.manifest?.chapters);
     const excluded = new Set(list(bundle?.manifest?.excluded_chapter_ids));
-    return (plans.length ? plans.map(plan => ({ ...plan, ...completed.find(c => c.id === plan.id) })) : completed)
+    const saved = new Map(completed.map(chapter => [chapter.id, chapter]));
+    return (plans.length ? plans.map(plan => saved.has(plan.id)
+      ? { ...plan, ...saved.get(plan.id), status: 'complete' } : plan) : completed)
       .filter(chapter => !excluded.has(chapter.id)).map((chapter, n) => ({ ...chapter, id: chapter.id || `chapter_${n + 1}`, title: chapter.title || msg`第 ${n + 1} 章` }));
   };
+  const missingChapter = chapter => ['pending', 'waiting', 'not_started', 'not_completed', 'failed', 'interrupted', 'running'].includes(chapter?.status);
+  function chapterBuild() {
+    const manifest = currentBundle()?.manifest;
+    return list(state.detail?.jobs).find(job => job.kind === 'build' && (job.id === manifest?.job_id ||
+      (manifest?.id && job.package_id === manifest.id)));
+  }
+  function chapterWorkLabel(chapter) {
+    const build = chapterBuild();
+    if (build && runningJob(build) && build.active_chapter_id === chapter.id) return t('正在整理');
+    return build && cancellableJob(build) ? ui('等待整理', 'Queued') : ui('待整理', 'Not yet prepared');
+  }
   const activeChapter = () => chapters().find(c => c.id === state.chapterId) || chapters()[0];
   function chapterReadings(material) {
     if (material?.status !== 'source' || material.explanation || material.content) return [];
@@ -375,7 +398,7 @@
     return bindings.length && bindings.every(binding => binding.format === 'book')
       ? ui('教材', 'Textbook') : ui('课件', 'Course material');
   }
-  const sources = () => list(state.detail?.sources);
+  const sources = () => list(state.detail?.sources).filter(s => !s.library_copy);
   const jobs = () => list(state.detail?.jobs).slice().sort((a, b) => plain(b.updated_at || b.created_at || b.at).localeCompare(plain(a.updated_at || a.created_at || a.at)));
   const jobStatus = job => {
     const status = job.status || job.state || 'waiting_agent';
@@ -383,7 +406,7 @@
   };
   const runningJob = job => ['running', 'processing'].includes(jobStatus(job));
   const cancellableJob = job => ['awaiting_authorization', 'waiting_agent', 'queued', 'pending', 'running', 'processing'].includes(jobStatus(job));
-  const jobKindLabel = job => ({ build: t('章节整理'), media: t('资料识别'), paper: t('独立出卷'), slides: t('课件原页索引'), slide_explain: t('课件主题讲解'), slide_batch: t('安排课件讲解'), question: t('知识答疑'), review: t('作答评阅'), challenge: t('答案重审') }[job.kind] || t('课程任务'));
+  const jobKindLabel = job => ({ build: t('章节整理'), code_lesson: t('代码讲解'), media: t('资料识别'), paper: t('独立出卷'), slides: t('课件原页索引'), slide_explain: t('课件主题讲解'), slide_batch: t('安排课件讲解'), question: t('知识答疑'), review: t('作答评阅'), challenge: t('答案重审') }[job.kind] || t('课程任务'));
   const progressFor = id => state.detail?.workbench?.reading?.[id] || state.detail?.progress?.[id] || {};
   const hasRead = id => ['read', 'self_assessed', 'practice_passed', 'explained'].includes(progressFor(id).status);
   function directoryProgress(chapter) {
@@ -407,7 +430,8 @@
   };
   const progressLabels = { read: '已读', self_assessed: '自评已理解', explained: '已讲解', needs_review: '待复习', practice_passed: '独立练习通过' };
 
-  function navigate(page, chapterId) {
+  function navigate(page, chapterId, returnPoint = null) {
+    state.practiceReturn = returnPoint;
     resetSearch();
     window.workbenchDictation?.cancel();
     $('#missing-slides-dialog').close();
@@ -416,7 +440,8 @@
     remember('page', page); render(); $('#main').focus({ preventScroll: true }); window.scrollTo({ top: 0, behavior: 'instant' });
   }
   async function chooseCourse(id, { launchChapter } = {}) {
-    if (!id) return;
+    courseRead?.abort();
+    courseRead = null;
     resetCourseActions(id);
     resetSearch();
     window.workbenchDictation?.cancel();
@@ -430,6 +455,11 @@
     state.courseLoadError = ''; state.needsRender = false; state.needsActivityRefresh = false;
     clearTimeout(state.poll);
     syncWorkspaceHeader();
+    if (!id) {
+      render();
+      clearDetachedPagePreviews();
+      return;
+    }
     $('#main').replaceChildren(el('div', { class: 'loading-screen' }, el('div', { class: 'spinner' }), el('p', { text: t('正在打开课程…') })));
     clearDetachedPagePreviews();
     await refreshCourse({ launchChapter });
@@ -473,6 +503,7 @@
   }
   function updateActivityDisplay() {
     state.needsActivityRefresh = false;
+    updateTaskIndicator();
     for (const log of document.querySelectorAll('#comparison-section [data-comparison-log]')) {
       if (log.contains(document.activeElement)) continue;
       const history = comparisonConversation(log.dataset.packageId, log.dataset.comparisonLog);
@@ -487,6 +518,11 @@
     } else {
       const content = $('#main').firstElementChild;
       updateJobBanner(content);
+      // Keep inline monitors current even when editing prevents a full page refresh.
+      for (const node of document.querySelectorAll('.slide-job-info .job-progress, .paper-run-status .job-progress')) {
+        const job = list(state.detail?.jobs).find(item => item.id === node.dataset.progressId);
+        if (job) node.replaceWith(jobProgress(job));
+      }
     }
   }
   async function refreshCourse({ quiet = false, activityOnly = false, launchChapter } = {}) {
@@ -495,11 +531,15 @@
     const read = new AbortController(); courseRead = read;
     const id = state.courseId;
     const current = () => id === state.courseId && courseRead === read;
+    let pollTimeout;
     try {
       const previous = state.detail || {};
       let detail;
       if (activityOnly && previous.content_version) {
+        // A hung status request must not leave a green indicator on screen forever.
+        pollTimeout = setTimeout(() => read.abort(), 12000);
         const activity = await api(url('/api/activity', { content_version: previous.content_version, slide_version: previous.slide_version }), undefined, read.signal);
+        clearTimeout(pollTimeout);
         if (!current()) return;
         if (activity.content_version === previous.content_version) detail = { ...previous, ...activity };
         else {
@@ -508,7 +548,10 @@
           updateActivityDisplay();
         }
       }
-      if (!detail) detail = await api(url('/api/course'), undefined, read.signal);
+      if (!detail) {
+        if (activityOnly) pollTimeout = setTimeout(() => read.abort(), 45000);
+        detail = await api(url('/api/course'), undefined, read.signal);
+      }
       if (!current()) return;
       const tracked = detail.content_version ? activityFields : new Set([...Object.keys(previous), ...Object.keys(detail)]);
       const changed = [...tracked]
@@ -544,23 +587,30 @@
         (document.activeElement?.closest('.question-card') || window.workbenchDictation?.isActive());
       if (!quiet && !editingAnswer) render();
       else if (state.needsRender && !blocksBackgroundRender()) renderBackgroundUpdate();
-      else if (changed.length || recovered) updateActivityDisplay();
+      else if (changed.length || recovered || (activityOnly && jobs().some(cancellableJob))) updateActivityDisplay();
       if (state.page === 'chapters' && (!quiet || contentChanged || changed.includes('slide_version'))) loadChapterInsights({ fresh: true });
     } catch (error) {
       if (!current()) return;
+      if (error.code === 'course_deleted') {
+        await afterCourseChange(id);
+        toast(error.message);
+        return;
+      }
       setConnection('本地服务暂时未连接');
-      state.courseLoadError = error.message || plain(error);
+      state.courseLoadError = read.signal.aborted ? ui('进度请求超时，正在重试。', 'Progress request timed out. Retrying.') : error.message || plain(error);
       if (!state.detail) render();
       else {
         updateActivityDisplay();
         if (!quiet) report(error);
       }
     } finally {
+      clearTimeout(pollTimeout);
       if (courseRead === read) { courseRead = null; schedulePoll(); }
     }
   }
   function schedulePoll() {
     clearTimeout(state.poll);
+    if (offline) return;
     if (!document.hidden && state.detail) {
       const active = jobs().some(job => cancellableJob(job) && !job.authorization_required);
       state.poll = setTimeout(() => refreshCourse({ quiet: true, activityOnly: true }), active ? 3000 : 30000);
@@ -598,12 +648,23 @@
       const slide = locator.slide || ref.slide;
       const page = slide || locator.page || ref.page || ref.page_number;
       const time = ref.timestamp ?? locator.timestamp ?? locator.start;
-      const position = [page && (slide ? msg`幻灯片 ${page}` : msg`第 ${page} 页`), locator.paragraph && msg`第 ${locator.paragraph} 段`, locator.text_block && msg`文本块 ${locator.text_block}`, time != null && time !== false && msg`时间 ${plain(time)}`, ref.question_label && msg`题号 ${ref.question_label}`].filter(Boolean);
+      if (locator.line && (source?.kind === 'code' || supplements.codeFile(name) || locator.line_end || locator.cell)) {
+        if (offline && !offline.code(ref.source_id)) {
+          const range = locator.line + (locator.line_end && locator.line_end !== locator.line ? '–' + locator.line_end : '');
+          chips.push(el('span', { translate: 'no', text: [name, locator.cell && ui('单元格 ', 'Cell ') + locator.cell,
+            ui('第 ' + range + ' 行', 'Line ' + range)].filter(Boolean).join(' · ') }));
+        } else chips.push(supplements.codeCitation(ref, name, groupKey));
+        continue;
+      }
+      const stamp = value => Number.isFinite(value) && value >= 0
+        ? Math.floor(value / 60) + ':' + String(Math.floor(value % 60)).padStart(2, '0') : plain(value);
+      const timing = time != null && time !== false ? stamp(time) + (locator.end != null ? '–' + stamp(locator.end) : '') : '';
+      const position = [page && (slide ? msg`幻灯片 ${page}` : msg`第 ${page} 页`), locator.paragraph && msg`第 ${locator.paragraph} 段`, locator.text_block && msg`文本块 ${locator.text_block}`, timing && msg`时间 ${timing}`, ref.question_label && msg`题号 ${ref.question_label}`].filter(Boolean);
       if (previewPages) {
         // Older references sometimes identify a file by name alone. Duplicate names cannot identify an original.
         const matches = !ref.source_id && name ? sources().filter(item => item.filename === name) : [];
         const archived = source || (matches.length === 1 && matches[0]);
-        if (archived?.id && /\.(pptx?|pdf)$/i.test(archived.filename)) {
+        if (archived?.id && (!offline || offline.deck(archived.id)) && /\.(pptx?|pdf)$/i.test(archived.filename)) {
           if (!decks.has(archived.id)) decks.set(archived.id, { source_id: archived.id, filename: archived.filename, pages: new Set() });
           if (/^[1-9]\d*$/.test(page) && Number.isSafeInteger(Number(page))) decks.get(archived.id).pages.add(Number(page));
           // Paragraph, question and time locators remain useful alongside the original slide.
@@ -611,7 +672,10 @@
         }
       }
       const text = [name, ...position, ref.position_pending && !position.length && t('位置待核对')].filter(Boolean).join(' · ') || ref.text || t('课程资料');
-      chips.push(el('span', { class: 'source-ref', text, title: text }));
+      chips.push(ref.quote && !previewPages && !String(groupKey).startsWith('focus:')
+        ? el('details', { class: 'source-quote' }, el('summary', { class: 'source-ref', text: text + ui(' · 查看原文', ' · Original') }),
+          el('blockquote', { translate: 'no', text: ref.quote }))
+        : el('span', { class: 'source-ref', text, title: text }));
     }
     const readers = decks.size && el('div', { class: 'citation-decks' });
     const label = ui(`资料引用（${entries.length}）`, `Source references (${entries.length})`);
@@ -631,6 +695,7 @@
   let courseSelectOptions = '';
   function syncWorkspaceHeader() {
     syncSidebar();
+    if (offline) $('.sidebar-bottom span:last-child').textContent = ui('离线网页版', 'Offline edition');
     const nav = $('#navigation');
     for (const [id, label] of modules) {
       let control = navControls.get(id);
@@ -638,13 +703,14 @@
         control = el('button', { type: 'button', class: 'nav-button', onclick: () => navigate(id) }, icon(id), el('span'));
         navControls.set(id, control); nav.append(control);
       }
-      const text = t(label);
+      const text = offline && id === 'records' ? t('学习记录') : t(label);
       if (control.lastElementChild.textContent !== text) control.lastElementChild.textContent = text;
       const active = state.page === id && state.searchResults === null;
       control.classList.toggle('active', active);
       if (active) control.setAttribute('aria-current', 'page');
       else control.removeAttribute('aria-current');
     }
+    updateTaskIndicator();
     const select = $('#course-select');
     const options = state.courses.length ? state.courses.map(course => [course.id, course.name || t('课程记录异常'), !!course.error]) : [['', t('还没有课程'), false]];
     const signature = JSON.stringify(options);
@@ -653,6 +719,11 @@
       courseSelectOptions = signature;
     }
     if (select.value !== state.courseId) select.value = state.courseId;
+    select.title = select.selectedOptions[0]?.textContent || '';
+    select.disabled = !state.courseId;
+    $('#delete-course').disabled = !state.token || !state.courseId || !state.detail;
+    $('#deleted-courses').disabled = !state.token;
+    $('#storage-manager').disabled = !state.token;
     const breadcrumb = $('#breadcrumb-course');
     const courseName = currentCourse().name || t('我的课程');
     if (breadcrumb.textContent !== courseName) breadcrumb.textContent = courseName;
@@ -663,7 +734,7 @@
     state.needsRender = false; state.needsActivityRefresh = false;
     syncWorkspaceHeader();
     const main = $('#main');
-    if (!state.token) { main.replaceChildren(el('div', { class: 'no-auth card' }, empty(t('请从本地启动器打开'), t('会话已失效，请重新打开工作台。'), button(t('重新连接'), () => location.reload(), 'primary')))); return; }
+    if (!offline && !state.token) { main.replaceChildren(el('div', { class: 'no-auth card' }, empty(t('请从本地启动器打开'), t('会话已失效，请重新打开工作台。'), button(t('重新连接'), () => location.reload(), 'primary')))); return; }
     if (!state.courseId) { main.replaceChildren(welcome()); return; }
     if (!state.detail) {
       if (state.courseLoadError) main.replaceChildren(el('div', { class: 'card', role: 'alert' }, empty(ui('课程加载未完成', 'Could not load the course'), state.courseLoadError,
@@ -671,6 +742,8 @@
       return;
     }
     const content = state.searchResults !== null ? searchPage() : ({ materials: materialsPage, overview: overviewPage, map: mapPage, focus: focusPage, chapters: chaptersPage, practice: practicePage, records: recordsPage }[state.page] || overviewPage)();
+    const pending = supplements.candidates();
+    if (pending) content.insertBefore(pending, content.querySelector(':scope > .page-heading')?.nextSibling || content.firstChild);
     main.replaceChildren(content);
     clearDetachedPagePreviews();
     updateJobBanner(content);
@@ -704,23 +777,54 @@
     return el('div', {}, heading(t('复习工作台')), el('div', { class: 'card' }, empty(t('暂无课程'), null, button(t('新建课程'), openCourseDialog, 'primary', 'plus'))));
   }
   function updateJobBanner(content) {
+    if (offline) return;
     if (!content || state.searchResults !== null || state.page === 'materials' || (state.page === 'practice' && state.practiceOrigin === 'paper')) return;
     const previous = content.querySelector(':scope > .job-banner');
     const sorted = jobs();
-    const active = sorted.find(runningJob) || sorted.find(cancellableJob);
+    const active = priorityTasks(sorted)[0];
     if (!active) {
       if (previous?.contains(document.activeElement)) $('#main').focus({ preventScroll: true });
       previous?.remove();
     }
     else if (previous) replaceActivityNode(previous, jobBanner(active));
-    else content.insertBefore(jobBanner(active), content.children[1] || null);
+    else {
+      const anchor = content.querySelector(':scope > #classroom-pending') || content.querySelector(':scope > .page-heading');
+      content.insertBefore(jobBanner(active), anchor ? anchor.nextSibling : content.firstChild);
+    }
+  }
+  function priorityTasks(sorted) {
+    const rank = { danger: 0, warn: 1, live: 2, waiting: 3 };
+    return sorted.filter(cancellableJob).map(job => ({ job, rank: rank[jobSignal(job)?.level] ?? 3 }))
+      .sort((a, b) => a.rank - b.rank).map(item => item.job);
+  }
+  function updateTaskIndicator() {
+    const control = navControls.get('materials');
+    if (!control) return;
+    const job = priorityTasks(jobs())[0];
+    const signal = job && jobSignal(job);
+    const previous = control.dataset.taskSignal;
+    if (!signal) {
+      delete control.dataset.taskSignal;
+      control.removeAttribute('title');
+      return;
+    }
+    const message = jobKindLabel(job) + ' · ' + signal.title;
+    control.dataset.taskSignal = signal.level;
+    control.title = message;
+    // One notification on a change of severity, never on each heartbeat.
+    if (signal.alert && previous && previous !== signal.level) toast(message, true);
   }
   function jobBanner(job) {
-    const status = jobStatus(job); const authorization = status === 'awaiting_authorization'; const waiting = ['waiting_agent', 'pending', 'queued'].includes(status);
-    const message = authorization ? t('允许 Codex 处理本轮资料后开始。') : waiting ? (job.kind === 'media' || state.detail?.runner?.available ? t('等待后台接单。') : t('等待当前对话接手。')) : systemText(job.message || job.progress_message);
-    return el('div', { class: 'notice job-banner', 'data-job-id': job.id }, el('div', { class: 'job-icon' }, runningJob(job) ? el('div', { class: 'spinner' }) : icon('clock')),
-      el('div', { class: 'job-banner-body' }, el('strong', { text: jobLabel(job) }), message && el('p', { text: message }), jobProgress(job), jobErrors(job)),
-      authorization ? button(t('允许 Codex 处理'), () => openConsentDialog(job), 'primary small') : button(t('查看任务'), () => navigate('materials'), 'secondary small'));
+    const authorization = jobStatus(job) === 'awaiting_authorization';
+    const signal = jobSignal(job);
+    const message = authorization ? consentNotice(job) : !signal?.alert && systemText(job.message || job.progress_message);
+    return el('div', { class: 'notice job-banner', 'data-job-id': job.id }, el('div', { class: 'job-icon' }, signal?.level === 'live' ? el('div', { class: 'spinner' }) : icon('clock')),
+      el('div', { class: 'job-banner-body' }, el('strong', { text: jobKindLabel(job) }), message && el('p', { text: message }), jobProgress(job, signal), jobErrors(job)),
+      authorization ? button(consentAction(job), () => openConsentDialog(job), 'primary small') : button(t('查看任务'), () => {
+        navigate('materials');
+        const target = $('#background-jobs [data-job-id="' + CSS.escape(job.id) + '"]') || $('#background-jobs');
+        target?.scrollIntoView({ block: 'center' });
+      }, 'secondary small'));
   }
   function jobDuration(seconds, approximate = false) {
     const time = Math.max(0, Math.floor(seconds));
@@ -730,7 +834,49 @@
     const remainder = minutes % 60;
     return msg`${Math.floor(minutes / 60)} 小时${remainder ? msg` ${remainder} 分钟` : ''}`;
   }
-  function jobProgress(job) {
+  // Heartbeats confirm a worker is alive. Only saved checkpoints count as forward progress.
+  function jobSignal(job) {
+    if (!cancellableJob(job) || jobStatus(job) === 'awaiting_authorization') return null;
+    const now = Date.now();
+    const age = stamp => {
+      const time = Date.parse(stamp);
+      return Number.isFinite(time) ? Math.max(0, Math.floor((now - time) / 1000)) : null;
+    };
+    const ago = seconds => ui(jobDuration(seconds) + '前', jobDuration(seconds) + ' ago');
+    const signal = (level, title, detail) => ({ level, title, detail, alert: ['warn', 'danger'].includes(level) });
+    if (state.courseLoadError) return signal('danger', ui('进度刷新失败', 'Progress unavailable'),
+      ui('以下为上次状态，正在重新连接。', 'Showing the previous status while reconnecting.'));
+    const pulse = age(job.heartbeat_at || job.last_heartbeat_at);
+    const heartbeat = pulse == null ? '' : ui('最近心跳 ', 'Last heartbeat ') + ago(pulse);
+    if (job.heartbeat_expired || (job.status === 'waiting_agent' && job.error?.includes?.('执行器已失联'))) {
+      return signal('danger', ui('执行器已失联', 'Worker disconnected'),
+        [heartbeat, ui('等待重新接手，已保存的进度保留。', 'Waiting for a worker to resume from saved progress.')].filter(Boolean).join(' · '));
+    }
+    if (!runningJob(job)) {
+      const wait = age(job.updated_at || job.created_at);
+      const runner = state.detail?.runner;
+      const local = ['media', 'slides'].includes(job.kind);
+      const manual = !local && runner?.available === false;
+      const delayed = !manual && wait >= 120 && !runner?.active_job_id && !state.detail?.jobs?.some?.(runningJob);
+      const hint = manual ? t('等待当前对话接手。') : delayed ? ui('请检查后台连接。', 'Check the worker connection.') : t('等待后台接单。');
+      return signal(delayed ? 'warn' : 'waiting', delayed ? ui('长时间未接单', 'Pickup delayed') : ui('尚未开始', 'Not started'),
+        [wait != null && ui('已等待 ', 'Queued for ') + jobDuration(wait), hint].filter(Boolean).join(' · '));
+    }
+    const elapsed = age(job.attempt_started_at || job.started_at) ?? job.elapsed_seconds;
+    const checkpoint = age(job.last_progress_at);
+    const idle = Math.min(checkpoint ?? Infinity, elapsed ?? Infinity);
+    // The built-in workers report every 20–30 s. Lease expiry is decided by the server.
+    if ((pulse ?? elapsed) >= 75) return signal('danger', ui('心跳延迟，可能已中断', 'Heartbeat overdue'),
+      [heartbeat, ui('正在核实执行器状态。', 'Checking the worker connection.')].filter(Boolean).join(' · '));
+    if (pulse == null) return signal('waiting', ui('等待执行器报告', 'Waiting for worker status'), '');
+    if (Number.isFinite(idle) && idle >= 180) return signal('warn',
+      ui('进度停留 ' + jobDuration(idle), 'No progress for ' + jobDuration(idle)),
+      ui('执行器仍在线', 'Worker still online') + ' · ' + heartbeat);
+    const change = checkpoint != null && checkpoint <= (elapsed ?? Infinity)
+      ? ui('进度更新 ', 'Progress updated ') + ago(checkpoint) : ui('等待本轮首次进展', 'Waiting for the first update');
+    return signal('live', ui('执行中', 'Running'), heartbeat + ' · ' + change);
+  }
+  function jobProgress(job, signal = jobSignal(job)) {
     const status = jobStatus(job);
     const waiting = ['awaiting_authorization', 'waiting_agent', 'pending', 'queued'].includes(status);
     const running = runningJob(job);
@@ -743,8 +889,8 @@
     const percent = complete ? 100 : measured == null || !Number.isFinite(Number(measured)) ? null : Math.round(Math.max(0, Math.min(100, Number(measured))) * 10) / 10;
     const count = counted ? `${done}/${total}${progress.unit ? ` ${t(progress.unit)}` : t(' 项')}` : '';
     const label = [count, percent != null && `${percent}%`].filter(Boolean).join(' · ');
-    let eta = waiting ? t('等待接单后估算') : '';
-    if (running) {
+    let eta = '';
+    if (signal?.level === 'live') {
       const seconds = progress.eta_seconds;
       const estimateAt = progress.estimated_completion_at;
       if (estimateAt && Number.isFinite(seconds)) eta = msg`本阶段预计 ${dateLabel(estimateAt)} 完成（${jobDuration(seconds, true)}）`;
@@ -757,15 +903,27 @@
     }
     const timing = [
       Number.isFinite(job.elapsed_seconds) && msg`已用 ${jobDuration(job.elapsed_seconds)}`,
-      running && job.last_progress_at && msg`最近进度 ${dateLabel(job.last_progress_at)}`,
-      running && job.heartbeat_at && msg`执行器在线 · ${dateLabel(job.heartbeat_at)}`,
+      ...list(job.model_runs).map(run => [modelRole(run.role), frameworkName(run.framework), run.model, run.effort].join(' · ')),
+      running && job.last_progress_at && signal?.alert && msg`最近进度 ${dateLabel(job.last_progress_at)}`,
       job.finished_at && !running && !waiting && msg`结束 ${dateLabel(job.finished_at)}`,
     ].filter(Boolean);
-    const phase = systemText(job.stage || progress.phase);
-    return el('div', { class: 'job-progress' },
+    const phase = job.last_stage ? ui('中断前 · ', 'Before disconnect · ') + systemText(job.last_stage) : systemText(job.stage || progress.phase);
+    const steps = list(job.steps);
+    const current = running && steps.find(step => ['running', 'processing'].includes(step.status));
+    const unit = current?.title || current?.label || (job.kind === 'slide_explain' && job.input_sources?.[0]?.filename);
+    const part = current?.progress;
+    const currentCount = part?.total > 0 && Number.isFinite(part.completed) ? part.completed + '/' + part.total + ' ' + (t(part.unit) || t('项')) : '';
+    const position = current && steps.length > 1 && ui('第 ' + (steps.indexOf(current) + 1) + '/' + steps.length + ' 项', 'Item ' + (steps.indexOf(current) + 1) + '/' + steps.length);
+    const stepLabel = [position, unit && !phase?.includes(unit) && unit, currentCount].filter(Boolean).join(' · ');
+    const showBar = percent != null || signal?.level === 'live';
+    return el('div', { class: 'job-progress', 'data-signal': signal?.level, 'data-progress-id': job.id },
+      signal && el('div', { class: 'job-signal' }, el('strong', { text: signal.title }), signal.detail && el('span', { text: signal.detail })),
+      signal && phase && el('div', { class: 'job-stage', text: phase }),
+      signal && stepLabel && el('div', { class: 'job-current', text: stepLabel, translate: 'no' }),
       (label || eta) && el('div', { class: 'inline-row space-between' }, label && el('span', { class: 'job-percent', text: label }), eta && el('span', { class: 'job-eta', text: eta })),
-      (percent != null || running) && el('div', { class: `job-progress-track${percent == null ? ' indeterminate' : ''}`, role: 'progressbar', 'aria-label': progress.phase ? msg`${systemText(progress.phase)}进度` : t('当前阶段进度'), 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': percent, 'aria-valuetext': label || t('进行中') }, el('span', { style: percent == null ? null : `width:${percent}%` })),
-      phase && el('div', { class: 'job-stage', text: phase }),
+      showBar && el('div', { class: `job-progress-track${percent == null ? ' indeterminate' : ''}`, role: 'progressbar', 'aria-label': progress.phase ? msg`${systemText(progress.phase)}进度` : t('当前阶段进度'), 'aria-valuemin': 0, 'aria-valuemax': 100, 'aria-valuenow': percent, 'aria-valuetext': label || t('进行中') }, el('span', { style: percent == null ? null : `width:${percent}%` })),
+      !signal && phase && el('div', { class: 'job-stage', text: phase }),
+      supplements.stats(job.classroom_stats),
       timing.length > 0 && el('div', { class: 'job-timing' }, ...timing.map(text => el('span', { text }))));
   }
   function jobDisclosure(job, className, defaultOpen, label, ...content) {
@@ -805,12 +963,69 @@
       await refreshCourse();
     }), 'secondary small');
   }
+  async function cancelCourseJobs(courseId) {
+    const payload = { course_id: courseId };
+    try { return await api('/api/jobs/cancel-all', payload); }
+    catch (error) {
+      // An older service can serve the updated UI while finishing a long build.
+      if (![404, 405].includes(error.httpStatus)) throw error;
+    }
+    const read = () => api(url('/api/jobs', payload));
+    const pending = (await read()).filter(cancellableJob);
+    const parents = new Set(pending.flatMap(job => [job.id, job.settings?.parent_build_id]).filter(Boolean));
+    const stopped = new Set();
+    const cancel = async job => {
+      try {
+        await api('/api/jobs/cancel', { ...payload, job_id: job.id });
+        stopped.add(job.id);
+      } catch (error) {
+        // A task may have completed since the snapshot. Check it below.
+        if (error.httpStatus !== 400) throw error;
+      }
+    };
+    // Clear the queue before releasing its running worker. A legacy media
+    // cancellation may itself schedule slides or a paper under this build.
+    for (const job of pending.sort((a, b) => Number(runningJob(a)) - Number(runningJob(b)))) await cancel(job);
+    const related = job => cancellableJob(job) && (parents.has(job.id) || parents.has(job.settings?.parent_build_id));
+    const remaining = (await read()).filter(related);
+    if (remaining.length) {
+      for (const job of remaining) await cancel(job);
+      if ((await read()).some(related)) throw new Error(t('部分任务仍在运行或等待，请重试。'));
+    }
+    return { cancelled: stopped.size };
+  }
+  function cancelAllButton() {
+    const control = button(t('全部取消整理'), event => runCourseAction(event.currentTarget, async context => {
+      if (context.cancellingAll) return;
+      context.cancellingAll = true;
+      control.textContent = t('正在取消…');
+      try {
+        const result = await cancelCourseJobs(context.id);
+        if (context !== courseActionContext) return;
+        toast(result.cancelled ? msg`已取消 ${result.cancelled} 项任务，进度已保留。` : t('当前没有运行或等待的任务'));
+        await refreshCourse();
+      } finally {
+        context.cancellingAll = false;
+        if (context === courseActionContext) {
+          const current = $('#cancel-all-jobs');
+          if (current) { current.disabled = false; current.textContent = t('全部取消整理'); }
+        }
+      }
+    }), 'danger small');
+    control.id = 'cancel-all-jobs';
+    control.title = t('取消本课程所有运行中和等待中的任务，保留已保存的内容。');
+    if (courseActionContext?.cancellingAll) {
+      control.disabled = true;
+      control.textContent = t('正在取消…');
+    }
+    return control;
+  }
   async function submitMissingSlideLessons(context, sourceIds) {
     const job = await api('/api/jobs', { course_id: context.id, kind: 'slide_batch', source_ids: sourceIds });
     if (context !== courseActionContext) return;
     await refreshCourse();
     if (context !== courseActionContext) return;
-    toast(job.authorization_required ? t('任务已保存，等待你授权 Codex 处理选中资料。') : t('课件补齐任务已提交。'));
+    toast(job.authorization_required ? consentNotice(job) : t('课件补齐任务已提交。'));
     maybeOpenConsent(job);
   }
   function slideCoverage() {
@@ -842,9 +1057,10 @@
     const running = allJobs.filter(runningJob);
     const waiting = allJobs.filter(job => !runningJob(job) && cancellableJob(job));
     const finished = allJobs.filter(job => !cancellableJob(job));
-    const sorted = [...running, ...waiting, ...finished.slice(0, 8)];
+    const sorted = [...priorityTasks(allJobs), ...finished.slice(0, 8)];
     const total = [running.length && msg`${running.length} 项运行中`, waiting.length && msg`${waiting.length} 项等待`].filter(Boolean).join(' · ');
-    const card = el('section', { id: 'background-jobs', class: 'card background-jobs' }, section(t('后台任务'), total || t('当前没有运行或等待的任务')), slideCoverage());
+    const card = el('section', { id: 'background-jobs', class: 'card background-jobs' },
+      section(t('后台任务'), total || t('当前没有运行或等待的任务'), total ? cancelAllButton() : null), slideCoverage());
     if (state.courseLoadError) card.append(notice(ui(`进度未刷新，以下为上次读取的状态。${state.courseLoadError}`,
       `Showing the last known job status. Refresh failed: ${state.courseLoadError}`), 'warning'));
     for (const issue of list(state.detail?.runner?.queue_errors)) {
@@ -854,15 +1070,18 @@
     if (!allJobs.length) { card.append(el('p', { class: 'small-text muted', text: t('暂无后台任务。') })); return card; }
     card.append(el('div', { class: 'job-list' }, ...sorted.map(job => {
       const status = jobStatus(job);
-      const message = job.authorization_required ? t('等待本轮资料处理授权。') : systemText(job.message || job.progress_message) || job.request;
+      const signal = jobSignal(job);
+      const message = job.authorization_required ? t('等待本轮资料处理授权。') : systemText(job.message || job.progress_message);
       const color = job.review_only || ['completed', 'complete'].includes(status) ? 'teal' : ['interrupted', 'failed', 'error', 'cancelled'].includes(status) ? 'orange' : 'blue';
-      return el('div', { class: 'job-item', 'data-job-id': job.id }, el('div', { class: 'inline-row' }, el('h4', { text: jobKindLabel(job) }), badge(jobLabel(job), color)),
+      return el('div', { class: 'job-item', 'data-job-id': job.id }, el('div', { class: 'inline-row' }, el('h4', { text: jobKindLabel(job) }), !signal && badge(jobLabel(job), color)),
+        jobProgress(job, signal),
         message && el('p', { text: message }),
+        !message && job.request && jobDisclosure(job, 'job-request', false, ui('整理要求', 'Task instructions'), el('p', { text: job.request })),
         ['build', 'paper'].includes(job.kind) && job.settings?.exam_exclusions && jobDisclosure(job, 'job-exclusions', false, ui('本次不考范围', 'Excluded from this task'),
           el('p', { class: 'exam-scope-text', translate: 'no', text: job.settings.exam_exclusions })),
-        jobProgress(job), jobSteps(job), jobErrors(job),
+        jobSteps(job), jobErrors(job),
         el('div', { class: 'job-actions inline-row' }, el('span', { class: 'subtle', text: dateLabel(job.updated_at || job.created_at || job.at) }),
-          job.authorization_required && button(t('允许 Codex 处理'), () => openConsentDialog(job), 'primary small'), cancelJobButton(job),
+          job.authorization_required && button(consentAction(job), () => openConsentDialog(job), 'primary small'), cancelJobButton(job),
           job.kind === 'build' && !job.review_only && ['interrupted', 'partial', 'error', 'failed'].includes(status) && button(t('继续整理'), event => runCourseAction(event.currentTarget, context => submitBuild(context, job)), 'secondary small')));
     })));
     return card;
@@ -870,6 +1089,7 @@
   function locatorLabel(locator) {
     if (locator == null || locator === '') return '';
     if (typeof locator !== 'object') return plain(locator);
+    if (locator.line && (locator.line_end || locator.cell)) return supplements.lineLabel(locator);
     return [locator.page && msg`第 ${locator.page} 页`, locator.slide && msg`幻灯片 ${locator.slide}`, locator.text_block && msg`文本块 ${locator.text_block}`, locator.paragraph && msg`第 ${locator.paragraph} 段`, (locator.timestamp ?? locator.start ?? locator.time_start) != null ? msg`时间 ${locator.timestamp ?? locator.start ?? locator.time_start}` : '', locator.sheet && msg`工作表 ${locator.sheet}`].filter(Boolean).join(' · ') || plain(locator);
   }
   function jobErrors(job) {
@@ -879,19 +1099,109 @@
       ...items.map(item => typeof item === 'object' && item !== null ? el('div', { class: 'job-error-item' }, item.stage && el('p', { text: msg`阶段：${systemText(item.stage)}` }), item.filename && el('p', { class: 'break-anywhere', text: msg`文件：${item.filename}` }), item.locator && el('p', { text: msg`位置：${locatorLabel(item.locator)}` }), el('p', { text: systemText(item.message || item.error || item.reason || plain(item)) })) : el('p', { class: 'job-error-item', text: systemText(plain(item)) })));
   }
   function runnerStatusMessage(runner = {}) {
+    if (runner.framework && runner.framework !== 'codex') {
+      const name = frameworkName(runner.framework);
+      if (runner.status === 'unavailable') return ui(name + ' 未就绪，请检查本机安装。任务保留在队列中。',
+        name + ' is unavailable. Check your local installation. Jobs remain queued.');
+      if (runner.status === 'idle') return ui('已检测到 ' + name + '，运行时验证账号和模型权限。',
+        name + ' detected. Account and model access will be checked when the job runs.');
+    }
     const active = jobs().find(job => job.id === runner.active_job_id);
     if (runner.message && (runner.status !== 'running' || (active && jobStatus(active) === 'running'))) return systemText(runner.message);
     return runner.available ? t('提交任务后，已授权资料可以自动处理。') : t('自动 Agent 暂未连接，任务将等待当前对话接手。');
   }
   function previewRibbon() {
+    if (offline) return null;
     if (!isPreview()) return null;
     const manifest = currentBundle()?.manifest;
-    const reviewOnly = manifest?.review_only;
-    if (reviewOnly && !state.detail.package) return null;
-    return el('div', { class: 'preview-ribbon' }, icon(reviewOnly ? 'check' : 'clock'),
-      el('span', { text: reviewOnly ? ui('当前复习版本', 'Current study edition') : ui('章节尚未全部整理完成。', 'Some chapters are still incomplete.') }),
-      !reviewOnly && button(ui('查看资料与任务', 'View materials and tasks'), () => navigate('materials'), 'secondary small'),
-      state.detail.package && button(t('返回已完成版本'), () => { state.preview = false; render(); }, 'secondary small'));
+    // A preview may be fully written but have unreadable figures or unverified answers.
+    // Only actual chapter plans count here. Source-only directory entries are not plans.
+    const missing = chapters().filter(missingChapter);
+    const back = state.detail.package && button(t('返回已完成版本'), () => { state.preview = false; render(); }, 'secondary small');
+    if (!missing.length) return back ? el('div', { class: 'edition-switch' }, back) : null;
+    const panel = jobDisclosure(manifest || {}, 'chapter-gaps', missing.length <= 3,
+      ui(`还有 ${missing.length} 章待整理`, `Chapters to prepare: ${missing.length}`),
+      el('div', { class: 'chapter-gap-links' }, missing.map(chapter =>
+        button(chapter.title, () => {
+          navigate('chapters', chapter.id);
+          const target = $('#chapter-work-status');
+          target?.focus({ preventScroll: true });
+          target?.scrollIntoView({ block: 'center' });
+        }, 'secondary small'))));
+    panel.id = 'incomplete-chapters';
+    return el('div', { class: 'chapter-notice' }, panel, back);
+  }
+  function locateSource(id, showReadingNote) {
+    if (state.page !== 'materials') navigate('materials');
+    const note = showReadingNote && $('.file-reading-note[data-reading-id="' + CSS.escape(id) + '"]');
+    const target = note || $('.source-table [data-source-id="' + CSS.escape(id) + '"]')?.closest('tr');
+    if (!target) return;
+    if (note) note.closest('details').open = true;
+    target.tabIndex = -1;
+    target.focus({ preventScroll: true });
+    target.scrollIntoView({ block: note ? 'start' : 'center' });
+  }
+  function processingNotes() {
+    if (offline) return null;
+    const bundle = currentBundle(), manifest = bundle?.manifest;
+    if (manifest?.status !== 'partial' || manifest.review_only) return null;
+    const archive = new Map(sources().map((source, index) => [source.id, { source, index }]));
+    const files = new Map();
+    for (const item of list(bundle.source_issues)) {
+      const row = files.get(item.source_id) || { ...item, labels: [] };
+      const source = archive.get(item.source_id)?.source;
+      if (['review', 'incomplete'].includes(item.kind) && list(source?.review_details).length) {
+        row.readingNote = true;
+        const ranges = list(source.review_details).flatMap(reviewPageRanges);
+        if (ranges.length) row.location = reviewPageLabel(ranges.slice(0, 3)) + (ranges.length > 3 ? '…' : '');
+      }
+      const label = {
+        changed: ui('资料版本有变化', 'Source changed'),
+        unlinked: ui('尚未关联章节', 'Not linked to a chapter'),
+        review: row.location ? ui(`${row.location}待核对`, `Check ${row.location}`) : source ? materialStatus(source) : ui('原页待核对', 'Check original pages'),
+        incomplete: ui('文件未完整读取', 'File partially read'),
+      }[item.kind];
+      row.labels.push(label || systemText(item.message));
+      files.set(item.source_id, row);
+    }
+    const original = new Set(list(manifest.original_question_ids));
+    const saved = new Set(list(bundle.practice).map(q => q.id));
+    const questions = allQuestions().filter(q => (saved.has(q.id)
+      ? ['pending_generation', 'needs_support'].includes(q.answer_status) : original.has(q.id)));
+    const modules = [
+      manifest.overview_ready === false && ui('课程概览或总导图待整理', 'Course outline or mind map pending'),
+      manifest.comparisons_ready === false && ui('重点对比总结待整理', 'Key comparisons pending'),
+    ].filter(Boolean);
+    if (!files.size && !questions.length && !modules.length) return null;
+    const summary = [
+      ui('整理明细', 'Processing details'),
+      files.size && ui(`${files.size} 份资料`, `${files.size} files`),
+      questions.length && ui(`${questions.length} 道题待核对`, `${questions.length} questions to check`),
+      ...modules,
+    ].filter(Boolean).join(' · ');
+    const panel = jobDisclosure(manifest, 'processing-notes', false, summary);
+    const show = () => {
+      if (!panel.open || panel.childElementCount > 1) return;
+      const rows = el('ul', {});
+      for (const file of files.values()) {
+        const entry = archive.get(file.source_id);
+        const label = (entry ? '#' + (entry.index + 1) + ' ' : '') + file.filename;
+        rows.append(el('li', {}, el('span', { text: file.labels.join(' · ') }),
+          entry ? button(el('span', { translate: 'no', text: label }), () => locateSource(file.source_id, file.readingNote), 'text small')
+            : el('strong', { translate: 'no', text: label })));
+      }
+      for (const q of questions) {
+        const reason = q.answer_status === 'needs_support' ? ui('答案依据不足', 'Answer lacks evidence')
+          : ui('答案与解析待补充', 'Solution pending');
+        rows.append(el('li', {}, el('span', { text: [q.chapter_title, reason].filter(Boolean).join(' · ') }),
+          practiceLink(q, el('span', { 'data-study-text': '', text: safeQuestionText(q) }), 'text small', 'pending')));
+      }
+      if (rows.childElementCount) panel.append(rows);
+      for (const label of modules) panel.append(el('p', { text: label }));
+    };
+    panel.addEventListener('toggle', show);
+    show();
+    return panel;
   }
   function reviewPageRanges(detail) {
     const ranges = list(detail.ranges).filter(r => Array.isArray(r) && Number.isSafeInteger(r[0]) &&
@@ -906,6 +1216,7 @@
     return ui(`第 ${label} 页`, `${ranges.length === 1 && ranges[0][0] === ranges[0][1] ? 'Page' : 'Pages'} ${label}`);
   }
   function reviewPreview(detail, ranges, crop) {
+    if (offline && (!offline.deck(detail.source_id) || crop)) return null;
     const deck = /\.pptx?$/i.test(detail.filename);
     if (!detail.source_id || !ranges.length || !deck && !/\.(pdf|jpe?g|png|bmp|tiff?|webp)$/i.test(detail.filename)) return null;
     const courseId = state.courseId;
@@ -1021,24 +1332,26 @@
   function overviewPage() {
     const course = currentCourse(); const items = chapters().filter(chapter => chapter.chapter_kind !== 'topic');
     const readCount = items.filter(c => directoryProgress(c).read).length; const percent = items.length ? Math.round(readCount / items.length * 100) : 0;
-    const active = activeChapter(); const focus = allFocus(); const attempts = list(state.detail.attempts); const hasSources = sources().length > 0;
+    const materialCount = sources().length + list(state.detail?.code_library?.files).length;
+    const active = activeChapter(); const focus = allFocus(); const attempts = list(state.detail.attempts); const hasSources = materialCount > 0;
     const progress = items.length && el('div', { class: 'hero-progress' },
       el('div', { class: 'hero-progress-label' }, el('span', { id: 'reading-progress-label', text: t('章节阅读进度') }), el('strong', { text: `${percent}%`, 'aria-hidden': 'true' })),
       el('progress', { value: readCount, max: items.length, 'aria-labelledby': 'reading-progress-label' }));
-    const hero = el('div', { class: 'hero' }, el('div', { class: 'hero-copy' }, el('h2', { text: active ? active.title : hasSources ? t('待整理') : t('暂无资料') }), active?.summary && el('p', { text: active.summary }), button(active?.chapter_kind === 'topic' ? ui('继续旧专题', 'Continue earlier topic') : active ? t('继续学习') : hasSources ? t('整理资料') : t('导入资料'), () => navigate(active ? 'chapters' : 'materials'), 'primary', 'arrow')), progress || null);
-    const stats = el('div', { class: 'stat-grid' }, ...[[sources().length, t('课程资料'), ui('份', sources().length === 1 ? 'file' : 'files'), 'files', ''], [items.length, t('复习章节'), ui('章', items.length === 1 ? 'chapter' : 'chapters'), 'chapters', 'blue'], [focus.length, t('重点知识'), ui('项', focus.length === 1 ? 'item' : 'items'), 'focus', 'orange'], [attempts.length, t('累计练习'), ui('次', attempts.length === 1 ? 'attempt' : 'attempts'), 'practice', 'purple']].map(([value, label, unit, ico, color]) => el('div', { class: 'stat-card' }, el('div', {}, el('div', { class: 'stat-label', text: label }), el('div', { class: 'stat-value' }, value, ui('', ' '), el('small', { text: unit }))), el('div', { class: `stat-icon ${color}` }, icon(ico)))));
+    const hero = el('div', { class: 'hero' }, el('div', { class: 'hero-copy' }, el('h2', { text: active ? active.title : hasSources && !sources().length ? ui('代码资料已登记', 'Code indexed') : hasSources ? t('待整理') : t('暂无资料') }), active?.summary && el('p', { text: active.summary }), button(active?.chapter_kind === 'topic' ? ui('继续旧专题', 'Continue earlier topic') : active ? t('继续学习') : hasSources && !sources().length ? ui('查看代码', 'Browse code') : hasSources ? t('整理资料') : t('导入资料'), () => navigate(active ? 'chapters' : 'materials'), 'primary', 'arrow')), progress || null);
+    const stats = el('div', { class: 'stat-grid' }, ...[[materialCount, t('课程资料'), ui('份', materialCount === 1 ? 'file' : 'files'), 'files', ''], [items.length, t('复习章节'), ui('章', items.length === 1 ? 'chapter' : 'chapters'), 'chapters', 'blue'], [focus.length, t('重点知识'), ui('项', focus.length === 1 ? 'item' : 'items'), 'focus', 'orange'], [attempts.length, t('累计练习'), ui('次', attempts.length === 1 ? 'attempt' : 'attempts'), 'practice', 'purple']].map(([value, label, unit, ico, color]) => el('div', { class: 'stat-card' }, el('div', {}, el('div', { class: 'stat-label', text: label }), el('div', { class: 'stat-value' }, value, ui('', ' '), el('small', { text: unit }))), el('div', { class: `stat-icon ${color}` }, icon(ico)))));
     const chapterList = el('section', { class: 'card' }, section(t('章节'), msg`${readCount} / ${items.length} 章已读或自评理解`, button(t('全部章节 →'), () => navigate('chapters'), 'text')),
       items.length ? el('div', {}, ...items.slice(0, 6).map(chapterRow)) : el('p', { class: 'small-text muted', text: t('暂无章节') }));
     const priorities = el('section', { class: 'card' }, section(t('重点'), null, button(t('重点清单 →'), () => navigate('focus'), 'text')),
       focus.length ? el('div', {}, ...focus.slice(0, 4).map(item => el('div', { class: 'chapter-row' }, el('div', { class: 'chapter-row-body' }, el('div', { class: 'chapter-row-title', text: focusTitle(item) }), focusNote(item) && el('div', { class: 'chapter-meta', text: focusNote(item) })), badge(t(focusTypes[focusType(item)].short), focusType(item))))) : el('p', { class: 'small-text muted', text: t('暂无重点') }));
-    const body = el('div', {}, heading(t('复习总览'), null, [badge(modeText(course.mode), course.mode || 'teal')]), previewRibbon(), hero, stats,
+    const body = el('div', {}, heading(t('复习总览'), null, [badge(modeText(course.mode), course.mode || 'teal')]), previewRibbon(), processingNotes(), hero, stats, supplements.overview(),
       el('div', { class: 'grid-two' }, chapterList, el('div', { class: 'stack' }, priorities)));
     if (currentBundle()?.overview) body.append(el('section', { class: 'card section-spacer' }, section(t('课程知识概览')), markdown(currentBundle().overview)));
     return body;
   }
   function chapterRow(chapter, index) {
-    const progress = directoryProgress(chapter); const pending = ['pending', 'waiting', 'not_started'].includes(chapter.status);
-    return el('div', { class: 'chapter-row' }, el('div', { class: 'chapter-number', text: String(index + 1).padStart(2, '0') }), el('div', { class: 'chapter-row-body' }, el('div', { class: 'chapter-row-title', text: chapter.title }), el('div', { class: 'chapter-meta', text: progress.label || (pending ? t('整理中') : sourceStatus(chapter) || t('未读')) })), button(t('查看'), () => navigate('chapters', chapter.id), 'secondary small'));
+    const progress = directoryProgress(chapter);
+    const label = missingChapter(chapter) ? chapterWorkLabel(chapter) : progress.label || sourceStatus(chapter) || t('未读');
+    return el('div', { class: 'chapter-row' }, el('div', { class: 'chapter-number', text: String(index + 1).padStart(2, '0') }), el('div', { class: 'chapter-row-body' }, el('div', { class: 'chapter-row-title', text: chapter.title }), el('div', { class: 'chapter-meta', text: label })), button(t('查看'), () => navigate('chapters', chapter.id), 'secondary small'));
   }
 
   function humanSize(bytes) { if (!Number.isFinite(Number(bytes))) return ''; const n = Number(bytes); return n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n > 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`; }
@@ -1062,6 +1375,7 @@
   }
   function selectedSourceIds() { return sources().filter(source => source.id && state.sourceSelection.has(source.id)).map(source => source.id); }
   function updateScopeSummary() {
+    codeLibrary.updateCount();
     const pending = $('#pending-select-all');
     if (pending) {
       pending.checked = state.files.length > 0 && state.selectedFiles.size === state.files.length;
@@ -1075,17 +1389,18 @@
     const all = $('#archive-select-all');
     if (all) { all.checked = sources().length > 0 && selectedSourceIds().length === sources().length; all.indeterminate = selectedSourceIds().length > 0 && selectedSourceIds().length < sources().length; }
   }
-  const kindNames = { auto: '自动识别', material: '课件 / 教材', course_focus: '课程重点', exam: '往年试卷', exercise: '练习 / 自测题', audio: '课堂录音', solution: '参考答案', transcript: '课堂逐字记录', summary: '课堂纪要' };
+  const kindNames = { auto: '自动识别', material: '课件 / 教材', course_focus: '课程重点', exam: '往年试卷', exercise: '练习 / 自测题', classroom: '课堂记录', code: '代码文件', audio: '课堂录音', solution: '参考答案', transcript: '课堂逐字记录', summary: '课堂纪要' };
   const selectableKindNames = Object.fromEntries(Object.entries(kindNames).filter(([kind]) => !['solution', 'transcript', 'summary'].includes(kind)));
   function kindFor(file) {
     if (state.fileKinds[file.path]) return state.fileKinds[file.path];
+    if (supplements.codeFile(file.name || file.path)) return 'code';
     if (file.kind && selectableKindNames[file.kind]) return file.kind;
     if (/\.(m4a|mp3|wav|ogg|flac|aac|wma|mp4|webm)$/i.test(file.path || file.name)) return 'audio';
     return 'auto';
   }
   function archivedKind(source) {
     const kind = t(kindNames[source.kind]) || source.kind || t('课程资料');
-    if (['exam', 'audio'].includes(source.kind)) return kind;
+    if (['exam', 'audio', 'code', 'classroom', 'summary', 'transcript'].includes(source.kind)) return kind;
     const marked = state.examSources.has(source.id);
     return el('div', { class: 'archive-kind' }, el('span', { text: marked ? t('往年试卷（本轮）') : kind }), el('button', {
       type: 'button', class: 'button text small', text: marked ? t('取消标记') : t('设为往年卷'),
@@ -1159,6 +1474,7 @@
     return el('div', { class: 'file-item' }, el('label', {}, el('input', { type: 'checkbox', 'data-pending-path': file.path, checked: state.selectedFiles.has(file.path), onchange: e => { e.target.checked ? state.selectedFiles.add(file.path) : state.selectedFiles.delete(file.path); updateScopeSummary(); } }), el('span', { class: 'type-icon', text: (file.name || file.path).split('.').pop().slice(0, 4).toUpperCase() }), el('span', {}, el('span', { class: 'file-name', text: file.name || file.path.split(/[\\/]/).pop(), title: file.path }), el('span', { class: 'file-size', text: humanSize(file.size) }))), select);
   }
   function pendingFilesPanel() {
+    const ordinary = state.files.filter(f => !codeLibrary.isCode(f));
     const all = el('input', { id: 'pending-select-all', type: 'checkbox', checked: !!state.files.length && state.selectedFiles.size === state.files.length,
       'aria-label': t('全选资料'), onchange: () => {
         for (const file of state.files) all.checked ? state.selectedFiles.add(file.path) : state.selectedFiles.delete(file.path);
@@ -1170,9 +1486,61 @@
       el('div', { class: 'file-toolbar', hidden: !state.files.length }, el('label', { class: 'inline-row' }, all,
         el('span', { id: 'pending-selection-count', text: msg`已选择 ${state.selectedFiles.size} / ${state.files.length} 份` })),
         button(t('清空选择列表'), () => { state.files = []; state.selectedFiles.clear(); panel.replaceWith(pendingFilesPanel()); updateScopeSummary(); }, 'text')),
-      el('div', { class: 'file-list', hidden: !state.files.length }, ...state.files.map(pendingFileRow)),
+      codeLibrary.pending(state.files, pendingFileRow),
+      el('div', { class: 'file-list', hidden: !ordinary.length }, ...ordinary.map(pendingFileRow)),
       !state.files.length && empty(t('未选择文件'), '', null, 'materials'));
     return panel;
+  }
+  function skipLabel(count) {
+    return ui('已跳过 ' + count + ' 项', 'Skipped ' + count + (count === 1 ? ' item' : ' items'));
+  }
+  function skippedPanel(context) {
+    const items = context.skippedFiles;
+    const panel = el('details', { id: 'skipped-files', hidden: !items.size, open: context.skippedOpen ?? items.size <= 5 },
+      el('summary', { text: skipLabel(items.size) }));
+    if (!items.size) return panel;
+    panel.addEventListener('toggle', () => { if (panel.isConnected) context.skippedOpen = panel.open; });
+    const rows = el('ul', { class: 'skipped-file-list' });
+    const iterator = items.entries();
+    const more = button(t('显示更多'), appendRows, 'text small');
+    function appendRows() {
+      for (let i = 0; i < 50; i++) {
+        const next = iterator.next();
+        if (next.done) break;
+        const [name, reason] = next.value;
+        rows.append(el('li', {}, el('bdi', { text: name, translate: 'no' }), el('span', { text: t(reason) })));
+      }
+      more.hidden = rows.childElementCount >= items.size;
+    }
+    appendRows();
+    const clear = button(t('清除提示'), () => {
+      items.clear();
+      delete context.skippedOpen;
+      panel.replaceWith(skippedPanel(context));
+    }, 'text small');
+    clear.id = 'clear-skipped-files';
+    panel.append(rows, el('div', { class: 'inline-row space-between' }, more, clear));
+    return panel;
+  }
+  function showSkipped(context, items) {
+    if (context !== courseActionContext || !items?.length) return;
+    for (const item of items) context.skippedFiles.set(item.name, item.reason);
+    $('#skipped-files')?.replaceWith(skippedPanel(context));
+  }
+  function handleSkipped(context, result) {
+    if (context !== courseActionContext) return true;
+    const skipped = list(result.skipped);
+    showSkipped(context, skipped);
+    const excluded = new Set(skipped.map(item => item.path).filter(Boolean));
+    if (excluded.size) {
+      state.files = state.files.filter(file => !excluded.has(file.path));
+      for (const path of excluded) { state.selectedFiles.delete(path); delete state.fileKinds[path]; }
+      $('#pending-files')?.replaceWith(pendingFilesPanel());
+      updateScopeSummary();
+    }
+    if (result.kind !== 'skipped') return false;
+    toast(t('没有可整理的文件，未创建任务。'));
+    return true;
   }
   function uploadIssues(context) {
     const errors = [...context.failedUploads];
@@ -1206,10 +1574,10 @@
   }
   function materialsPage() {
     const course = currentCourse(); const path = el('input', { value: state.materialPath, placeholder: t('选择课程资料所在的文件夹'), 'aria-label': t('资料文件夹路径'), oninput: e => { state.materialPath = e.target.value; } });
-    const fileContainer = el('div', { class: 'card' }, section(t('添加课程资料'), t('支持课件、文档、试题、课堂文字记录和录音文件')),
+    const fileContainer = el('div', { class: 'card' }, section(t('添加课程资料'), ui('课件、试题、课堂记录、录音、源代码和 Notebook', 'Slides, papers, class records, recordings, code and notebooks')),
       el('div', { class: 'path-row' }, path, button(t('选择文件夹'), e => runCourseAction(e.currentTarget, context => pickFiles(context, 'directory')), 'secondary'), button(t('扫描文件'), e => runCourseAction(e.currentTarget, context => scanDirectory(context, path.value)), 'primary')),
       el('div', { class: 'inline-row' }, button(t('选择文件'), e => runCourseAction(e.currentTarget, context => pickFiles(context, 'files')), 'secondary small', 'files'), button(t('添加课堂录音'), e => runCourseAction(e.currentTarget, context => pickFiles(context, 'audio')), 'secondary small', 'plus')));
-    fileContainer.append(pendingFilesPanel(), uploadIssues(courseActionContext), examExclusionsForm(course));
+    fileContainer.append(skippedPanel(courseActionContext), pendingFilesPanel(), uploadIssues(courseActionContext), examExclusionsForm(course));
     const request = el('textarea', { placeholder: ui('可选，例：用表格对比易混概念', 'For example: compare similar concepts in a table'), value: state.request, oninput: e => { state.request = e.target.value; }, 'aria-label': t('补充整理要求') });
     fileContainer.append(field(t('整理要求'), request), el('p', { id: 'build-scope-summary', class: 'build-scope-summary', text: msg`本轮范围：已归档资料 ${selectedSourceIds().length} 份 + 待导入文件 ${state.selectedFiles.size} 份` }), el('div', { class: 'inline-row section-spacer' }, button(t('提交整理任务'), e => runCourseAction(e.currentTarget, submitBuild), 'primary', 'arrow'), badge(state.detail?.runner?.available ? t('自动 Agent 已连接') : t('等待当前对话 Agent 接手'), state.detail?.runner?.available ? 'teal' : 'outlined')), el('p', { class: 'action-note', text: t('勾选资料并提交，工作台会一起处理课件、扫描页、手写重点和试题。') }));
     const candidateCount = focusCandidates().length;
@@ -1217,6 +1585,7 @@
     const settings = settingsCard(course);
     const runner = state.detail?.runner || {}; const runnerCard = el('section', { class: 'card' }, section(t('Agent 状态')), el('div', { class: 'inline-row' }, badge(runner.available ? t('已连接自动 Agent') : t('等待当前对话接手'), runner.available ? 'teal' : 'orange')), el('p', { id: 'runner-status-message', class: 'small-text muted section-spacer', text: runnerStatusMessage(runner) }), el('p', { class: 'settings-description', text: t('新增资料或更换课程时需要授权。') }), el('div', { class: 'section-spacer' }, button(t('撤销本课程授权'), () => openRevokeConsentDialog(), 'text')));
     const sourceCard = el('section', { class: 'card' }, section(t('已归档资料'), msg`${sources().length} 份`));
+    const unlinked = new Set(list(currentBundle()?.source_issues).filter(issue => issue.kind === 'unlinked').map(issue => issue.source_id));
     if (sources().length) {
       const all = el('input', { id: 'archive-select-all', type: 'checkbox', checked: selectedSourceIds().length === sources().length, 'aria-label': t('本轮全选已归档资料'), onchange: e => {
         sources().forEach(source => e.target.checked ? state.sourceSelection.add(source.id) : state.sourceSelection.delete(source.id));
@@ -1225,21 +1594,142 @@
       sourceCard.append(el('div', { class: 'file-toolbar' }, el('label', { class: 'inline-row' }, all, t('本轮全选')), el('span', { id: 'archive-selection-count', text: msg`本轮已选 ${selectedSourceIds().length} / ${sources().length} 份` })),
         el('div', { class: 'table-scroll' }, el('table', { class: 'source-table' }, el('thead', {}, el('tr', {}, el('th', { text: t('本轮') }), el('th', { text: t('资料名称') }), el('th', { text: t('类型') }), el('th', { text: t('状态') }))), el('tbody', {}, ...sources().map(source => el('tr', {}, el('td', {}, el('input', { type: 'checkbox', 'data-source-id': source.id, 'aria-label': msg`本轮整理 ${source.filename || source.name || source.id}`, checked: state.sourceSelection.has(source.id), onchange: e => {
           e.target.checked ? state.sourceSelection.add(source.id) : state.sourceSelection.delete(source.id); saveSourceSelection(); updateScopeSummary();
-        } })), el('td', { text: source.filename || source.name || source.id }), el('td', {}, archivedKind(source)), el('td', { class: `source-status-${source.status}`, text: materialStatus(source) })))))));
+        } })), el('td', { text: source.filename || source.name || source.id }), el('td', {}, archivedKind(source)), el('td', { class: `source-status-${source.status}` },
+          materialStatus(source), unlinked.has(source.id) && el('div', { text: ui('尚未关联章节', 'Not linked to a chapter') }))))))));
     }
     else sourceCard.append(el('p', { class: 'small-text muted', text: t('暂无已归档资料。') }));
     const concerns = sources().filter(source => list(source.warnings).length || list(source.review_details).length);
     if (concerns.length) sourceCard.append(el('details', { class: 'section-spacer' },
       el('summary', { text: ui('查看各文件的读取情况', 'View file reading notes') }),
-      ...concerns.map(source => el('section', { class: 'file-reading-note' }, el('strong', { text: source.filename, translate: 'no' }),
+      ...concerns.map(source => el('section', { class: 'file-reading-note', 'data-reading-id': source.id }, el('strong', { text: source.filename, translate: 'no' }),
         reviewNotes(list(source.warnings).map(plain), source.review_details)))));
     const pending = currentBundle()?.manifest;
-    if (pending?.status === 'partial' && !pending.review_only && list(pending.warnings).length)
-      sourceCard.append(el('details', { class: 'section-spacer' }, el('summary', { text: ui('未完成的整理事项', 'Unfinished processing items') }),
-        ...list(pending.warnings).map(note => el('p', { text: systemText(plain(note)) }))));
-    return el('div', {}, heading(t('资料与设置'), '', [badge(modeText(course.mode), course.mode)]),
-      el('div', { class: 'grid-two' }, el('div', { class: 'stack' }, fileContainer, sourceCard, isbnCard(), focusCandidatesCard()),
+    const notes = list(pending?.warnings).filter(note => !/^章节未完成[：:]/.test(note));
+    if (pending?.status === 'partial' && !pending.review_only && notes.length)
+      sourceCard.append(el('details', { class: 'section-spacer' }, el('summary', { text: ui('整理时的核对记录', 'Notes from processing') }),
+        ...notes.map(note => el('p', { text: systemText(plain(note)) }))));
+    return el('div', {}, heading(t('资料与设置'), '', [badge(modeText(course.mode), course.mode),
+      button(ui('模型与推理', 'Model settings'), openModelSettings, 'secondary small model-settings-open')]),
+      previewRibbon(), processingNotes(),
+      el('div', { class: 'grid-two' }, el('div', { class: 'stack' }, fileContainer, codeLibrary.controls(), sourceCard, isbnCard(), focusCandidatesCard()),
         el('div', { class: 'stack' }, backgroundJobsCard(), settings, runnerCard)));
+  }
+  function frameworkName(id = 'codex') {
+    return { codex: 'Codex', claude: 'Claude Code', dsh: 'DeepSeek Harness' }[id] || id;
+  }
+  function consentNotice(job) {
+    const name = frameworkName(job.authorization?.framework);
+    return ui('任务已保存，等待你授权 ' + name + ' 处理选中资料。', 'Task saved. Authorize ' + name + ' to process the selected materials.');
+  }
+  function consentAction(job) {
+    const name = frameworkName(job.authorization?.framework);
+    return ui('允许 ' + name + ' 处理', 'Authorize ' + name);
+  }
+  function modelRole(role) {
+    return {
+      organize: ui('资料归类与目录', 'Summaries and outlines'),
+      slides: ui('PPT 讲解', 'Slide explanations'),
+      analysis: ui('章节、习题与答疑', 'Chapters, exercises and Q&A'),
+      fixed: ui('所有模型任务', 'All model tasks')
+    }[role] || role;
+  }
+  async function openModelSettings() {
+    if ($('dialog[open]')) return;
+    const dialog = el('dialog', { id: 'model-settings', 'aria-labelledby': 'model-settings-title' });
+    const title = el('h2', { id: 'model-settings-title', text: ui('模型与推理', 'Model settings') });
+    const error = el('p', { class: 'error-text', role: 'alert' });
+    const body = el('div', { class: 'dialog-body' }, title,
+      el('p', { class: 'settings-description', text: ui('只影响本工作台后续任务。各框架单独保存设置，切换后需核对资料授权。',
+        'Applies to future jobs in this workspace. Each framework has separate settings and material consent.') }));
+    const fields = el('div', {}, el('div', { class: 'spinner' }));
+    const cancel = button(t('取消'), () => dialog.close(), 'secondary');
+    const actions = el('div', { class: 'dialog-actions' }, cancel);
+    body.append(fields, error, actions);
+    dialog.append(body);
+    document.body.append(dialog);
+    dialog.addEventListener('close', () => dialog.remove(), { once: true });
+    dialog.addEventListener('cancel', e => { if (dialog.getAttribute('aria-busy') === 'true') e.preventDefault(); });
+    dialog.showModal();
+    try {
+      const info = await api('/api/model-settings');
+      const { models, settings, defaults, warning } = info;
+      if (!dialog.open) return;
+      if (!models || !settings?.profiles || !defaults?.profiles) throw new Error(ui('请在当前任务结束后重启工作台，加载模型设置。', 'Restart the workbench after the current job to load model settings.'));
+      error.textContent = warning || '';
+      const frameworks = info.frameworks || { codex: info };
+      let selected = settings.framework || 'codex';
+      const drafts = Object.fromEntries(Object.entries(frameworks).map(([key, data]) => [key, structuredClone(data.settings)]));
+      function select(name, choices, value, onChange) {
+        const control = el('select', { name, onchange: event => onChange(event.target.value) },
+          ...Object.entries(choices).map(([key, text]) => el('option', { value: key, text })));
+        control.value = value;
+        return control;
+      }
+      function draw() {
+        const draft = drafts[selected];
+        const { models, installed } = frameworks[selected];
+        const modelNames = Object.fromEntries(Object.keys(models).map(id => [id, id]));
+        const choices = Object.fromEntries(Object.entries(frameworks).map(([id, row]) => [id, row.label || frameworkName(id)]));
+        const backend = select('framework', choices, selected, value => {
+          selected = value;
+          error.textContent = frameworks[value].warning || '';
+          draw();
+          fields.querySelector('[name=framework]').focus();
+        });
+        const mode = select('policy', { auto: ui('按任务自动调整', 'Automatic by task'), fixed: ui('统一使用一组设置', 'Use one setting for all tasks') },
+          draft.mode, value => { draft.mode = value; draw(); fields.querySelector('[name=policy]').focus(); });
+        fields.replaceChildren(field(ui('执行框架', 'Agent framework'), backend));
+        if (installed === false) fields.append(el('p', { class: 'error-text', role: 'status', text: ui(
+          '未检测到 ' + frameworkName(selected) + ' 命令。可先保存，任务会等待连接，不会自动改用其他框架。',
+          frameworkName(selected) + ' CLI not detected. You can save settings. Jobs will wait without switching frameworks.') }));
+        if (selected === 'dsh') fields.append(el('p', { class: 'settings-description', text: ui(
+          '使用 dsh headless 的 deepseek-official 服务和已有凭据。框架会在本机保留会话。',
+          'Uses dsh headless with the deepseek-official route and existing credentials. The framework saves local sessions.') }));
+        if (selected === 'claude') fields.append(el('p', { class: 'settings-description', text: ui(
+          '使用 Claude Code 已配置的服务。整理需要本地工作台命令权限。',
+          'Uses the provider configured in Claude Code. Organization requires permission for local workbench commands.') }));
+        fields.append(field(ui('使用方式', 'Routing'), mode));
+        const roles = draft.mode === 'auto' ? ['organize', 'slides', 'analysis'] : ['fixed'];
+        for (const role of roles) {
+          const entry = draft.profiles[role];
+          const levels = models[entry.model];
+          const model = select(role + '-model', modelNames, entry.model, value => {
+            entry.model = value;
+            const supported = models[value];
+            if (!supported.includes(entry.effort)) entry.effort = role === 'organize' ? supported[0] : supported.at(-1);
+            draw();
+            fields.querySelector('[name="' + role + '-model"]').focus();
+          });
+          const effort = select(role + '-effort', Object.fromEntries(levels.map(level => [level, level])),
+            entry.effort, value => { entry.effort = value; });
+          fields.append(el('fieldset', { class: 'model-row' }, el('legend', { text: modelRole(role) }),
+            el('div', { class: 'model-pair' }, field(ui('模型', 'Model'), model), field(ui('推理强度', 'Reasoning effort'), effort))));
+        }
+        fields.append(el('p', { class: 'settings-description', text: ui(
+          '完整章节包含习题解析。涉及试卷、代码或课堂记录的整合任务直接采用章节档位。本地识别和文件扫描不调用模型。',
+          'Chapters include worked answers. Mixed builds with exams, code or class notes use the chapter setting. Local recognition and scans do not use a model.') }));
+      }
+      const reset = button(ui('恢复默认值', 'Reset defaults'), () => { drafts[selected] = structuredClone(frameworks[selected].defaults); error.textContent = ''; draw(); }, 'text small');
+      const save = button(ui('保存设置', 'Save settings'), async () => {
+        setDialogPending(dialog, true);
+        error.textContent = '';
+        try {
+          await api('/api/model-settings', drafts[selected]);
+          dialog.close();
+          toast(ui('已保存，从下一项后台任务生效。', 'Saved. Applies from the next background job.'));
+          if (settings.framework !== drafts[selected].framework) await refreshCourse({ quiet: true, activityOnly: true });
+        } catch (err) { error.textContent = err.message; }
+        finally { setDialogPending(dialog, false); }
+      }, 'primary');
+      actions.prepend(reset);
+      actions.append(save);
+      draw();
+    } catch (err) {
+      fields.replaceChildren();
+      error.textContent = err.httpStatus === 404
+        ? ui('请在当前任务结束后重启工作台，加载模型设置。', 'Restart the workbench after the current job to load model settings.')
+        : err.message;
+    }
   }
   function settingsCard(course) {
     const goal = state.goalDraft?.courseId === course.id ? state.goalDraft : course;
@@ -1271,17 +1761,23 @@
   async function pickFiles(context, kind) {
     const input = el('input', { type: 'file', multiple: true, hidden: true });
     if (kind === 'directory') { input.setAttribute('webkitdirectory', ''); input.setAttribute('directory', ''); }
-    else input.accept = kind === 'audio' ? '.mp3,.m4a,.wav,.aac,.flac,.ogg,.mp4' : '.ppt,.pptx,.pdf,.docx,.txt,.md,.markdown,.png,.jpg,.jpeg,.webp,.bmp,.tif,.tiff';
+    else input.accept = kind === 'audio' ? '.mp3,.m4a,.wav,.aac,.flac,.ogg,.mp4,.webm' : supplements.accept;
     const selected = await new Promise(resolve => {
       input.addEventListener('change', () => { const files = [...input.files]; input.remove(); resolve(files); }, { once: true });
       input.addEventListener('cancel', () => { input.remove(); resolve([]); }, { once: true });
       document.body.append(input); input.click();
     });
     if (context !== courseActionContext) return;
-    const files = selected.filter(file => /\.(pptx?|pdf|docx|txt|md|markdown|png|jpe?g|webp|bmp|tiff?|mp3|m4a|wav|aac|flac|ogg|mp4)$/i.test(file.name));
-    if (selected.length) await uploadFiles(context, files, kind);
+    const files = [], skipped = [];
+    for (const file of selected) {
+      const reason = supplements.fileSkipReason(file);
+      if (reason) skipped.push({ name: file.webkitRelativePath || file.name, reason });
+      else files.push(file);
+    }
+    showSkipped(context, skipped);
+    if (selected.length) await uploadFiles(context, files, kind, skipped.length);
   }
-  async function uploadFiles(context, files, kind) {
+  async function uploadFiles(context, files, kind, skippedCount = 0) {
     let savedCount = 0;
     for (let n = 0; n < files.length; n++) {
       if (context !== courseActionContext) return;
@@ -1290,22 +1786,24 @@
       context.uploading.add(file);
       try {
         toast(msg`正在添加资料 ${n + 1} / ${files.length}…`);
-        const address = `/api/upload?${new URLSearchParams({ course_id: context.id, filename: file.name })}`;
+        const params = new URLSearchParams({ course_id: context.id, filename: file.name });
+        if (file.webkitRelativePath) params.set('relative_path', file.webkitRelativePath);
+        const address = `/api/upload?${params}`;
         const response = await fetch(address, { method: 'POST', headers: { 'X-Session-Token': state.token, 'Content-Type': 'application/octet-stream' }, body: file });
         const result = await response.json();
         if (!response.ok || !result.ok) throw new Error(result.error || t('文件添加失败'));
         if (context !== courseActionContext) return;
         const saved = result.data;
+        if (saved.skipped?.length) {
+          skippedCount += saved.skipped.length;
+          showSkipped(context, saved.skipped);
+          context.failedUploads.delete(file);
+          continue;
+        }
+        if (file.webkitRelativePath) saved.name = file.webkitRelativePath;
         if (kind === 'audio') saved.kind = 'audio';
         mergeFiles([saved]); savedCount++;
         context.failedUploads.delete(file);
-        const panel = $('#pending-files');
-        if (panel) {
-          panel.querySelector('.empty-state')?.remove();
-          panel.querySelector('.file-toolbar').hidden = panel.querySelector('.file-list').hidden = false;
-          panel.querySelector('.file-list').append(pendingFileRow(saved));
-          updateScopeSummary();
-        }
       } catch (error) {
         context.failedUploads.set(file, { kind, message: error.message || t('文件添加失败') });
       } finally {
@@ -1313,15 +1811,28 @@
         if (context === courseActionContext) $('#upload-issues')?.replaceWith(uploadIssues(context));
       }
     }
-    if (context === courseActionContext) toast(msg`已在本地添加 ${savedCount} 份资料${kind === 'directory' ? t('，无需再次扫描') : ''}。`);
+    if (context === courseActionContext) {
+      const panel = $('#pending-files');
+      if (panel && savedCount) {
+        panel.replaceWith(pendingFilesPanel());
+        updateScopeSummary();
+      }
+      const added = msg`已在本地添加 ${savedCount} 份资料${kind === 'directory' ? t('，无需再次扫描') : ''}。`;
+      toast(skippedCount ? (savedCount ? added + ' ' : '') + skipLabel(skippedCount) : added);
+    }
   }
   async function scanDirectory(context, path) {
     if (!path.trim()) throw new Error(t('请先选择资料文件夹。'));
     state.materialPath = path.trim();
-    const response = await api('/api/scan', { path: state.materialPath });
+    const response = await api('/api/scan', { path: state.materialPath, include_skipped: true });
     if (context !== courseActionContext) return;
     const files = response.files || response;
-    mergeFiles(files); toast(msg`找到 ${list(files).length} 份文件，请勾选本次要整理的资料。`); render();
+    const skipped = list(response.skipped);
+    showSkipped(context, skipped);
+    mergeFiles(files);
+    const found = msg`找到 ${list(files).length} 份文件，请勾选本次要整理的资料。`;
+    toast(skipped.length ? (files.length ? found + ' ' : '') + skipLabel(skipped.length) : found);
+    render();
   }
   async function submitBuild(context, resumeJob = null) {
     if (resumeJob && typeof resumeJob === 'object') {
@@ -1332,24 +1843,36 @@
     }
     if (context.uploading.size) throw new Error(ui('文件还在添加中，请在添加完成后提交。', 'Files are still being added. Submit once the import finishes.'));
     const files = Array.from(state.selectedFiles); const sourceIds = selectedSourceIds();
+    const codePaths = codeLibrary.selected().map(f => f.path);
+    if (codeLibrary.mode() === 'full' && !codeLibrary.confirmFull(codePaths.length)) return;
     const examSourceIds = sourceIds.filter(id => state.examSources.has(id));
     if (!files.length && !sourceIds.length) throw new Error(t('本轮尚未选择资料。请勾选已归档资料，或扫描并选择待导入文件。'));
     const exclusions = context.examExclusionsDraft;
     const job = await api('/api/jobs', { course_id: context.id, files, source_ids: sourceIds, request: state.request.trim(), kind: 'build',
       ...(exclusions != null ? { exam_exclusions: exclusions.trim() } : {}),
-      settings: { exam_source_ids: examSourceIds, file_kinds: Object.fromEntries(state.files.filter(f => state.selectedFiles.has(f.path)).map(f => [f.path, kindFor(f)])) } });
-    if (context !== courseActionContext) return;
+      settings: { ...(codePaths.length ? { code_mode: codeLibrary.mode() } : {}), exam_source_ids: examSourceIds,
+        file_kinds: Object.fromEntries(state.files.filter(f => state.selectedFiles.has(f.path)).map(f => [f.path, kindFor(f)])) } });
+    if (handleSkipped(context, job)) return;
     if (exclusions != null) {
       state.detail.course.exam_exclusions = exclusions.trim();
       if (context.examExclusionsDraft === exclusions) delete context.examExclusionsDraft;
     }
     if (!job.reused && Array.isArray(job.source_ids)) {
+      if (codePaths.length) codeLibrary.clearSubmitted(codePaths);
       for (const id of examSourceIds) if (!job.source_ids.includes(id)) {
         state.examSources.delete(id); state.sourceSelection.delete(id);
       }
       saveSourceSelection();
     }
-    toast(job.authorization_required ? t('任务已保存，等待你授权 Codex 处理选中资料。') : job?.reused ? t('已有整理任务正在等待或处理中，继续沿用该任务原有范围；本轮选择已保留。') : msg`任务已保存：已归档 ${sourceIds.length} 份 + 待导入 ${files.length} 份，${state.detail?.runner?.available ? t('自动 Agent 正在接单') : t('等待当前对话 Agent 接手')}。`);
+    if (job.kind === 'code_index') {
+      toast(ui('代码已登记，可直接查看原文或按需讲解。', 'Code indexed. Browse the source or request an explanation.'));
+      await refreshCourse();
+      return;
+    }
+    const excludedPaths = new Set(list(job.skipped).map(item => item.path));
+    const submittedCount = files.filter(path => !excludedPaths.has(path)).length;
+    const notice = job.authorization_required ? consentNotice(job) : job?.reused ? t('已有整理任务正在等待或处理中，继续沿用该任务原有范围；本轮选择已保留。') : msg`任务已保存：已归档 ${sourceIds.length} 份 + 待导入 ${submittedCount} 份，${state.detail?.runner?.available ? t('自动 Agent 正在接单') : t('等待当前对话 Agent 接手')}。`;
+    toast(job.skipped?.length ? notice + ' ' + skipLabel(job.skipped.length) : notice);
     await refreshCourse();
     if (context === courseActionContext) maybeOpenConsent(job);
   }
@@ -1421,7 +1944,7 @@
       });
       const card = el('article', { class: `focus-card ${type}`, 'data-focus-key': focusItemKey(item), tabindex: -1 },
         el('div', { class: 'section-heading' }, el('h3', { text: focusTitle(item) }),
-          el('div', { class: 'focus-card-actions' }, badge(t(focusTypes[type].title), type), remove)),
+          el('div', { class: 'focus-card-actions' }, badge(t(focusTypes[type].title), type), !offline && remove)),
         focusNote(item) && markdown(focusNote(item)),
         ...evidence.filter(ref => ref.quote).slice(0, 4).map((ref, index) => el('div', {}, el('blockquote', { text: item.candidate_context && ref.quote === '用户核对并确认了图片重点' ? t(ref.quote) : ref.quote }), refs([ref], `focus:${item.id}:quote:${index}`))),
         sourceRefs.length > 0 && refs(sourceRefs, `focus:${item.id}`), focusPractice(item, bank));
@@ -1466,6 +1989,7 @@
       el('label', { class: 'field-label', for: input.id, text: ui('查找重点', 'Find a key topic') }), input,
       el('div', { class: 'chip-row' }, ...filters.map(filter => filter.choice)), count);
     updateFocusResults();
+    if (offline) return el('div', {}, heading(t('重点清单')), el('div', { class: 'stack' }, toolbar, cards));
     const addForm = el('form');
     const title = el('input', { placeholder: t('例如：二叉树的遍历'), required: true, maxlength: 200, value: state.focusDraft.title || '', 'aria-label': t('重点知识点'), oninput: event => { state.focusDraft.title = event.target.value; } });
     const note = el('textarea', { placeholder: t('重点依据'), required: true, value: state.focusDraft.note || '', 'aria-label': t('重点依据'), oninput: event => { state.focusDraft.note = event.target.value; } });
@@ -1485,14 +2009,79 @@
       el('div', { class: 'grid-two focus-layout' }, el('div', { class: 'stack' }, toolbar, cards),
         el('div', { class: 'stack' }, el('section', { class: 'card focus-add-card' }, section(t('添加重点')), addForm), focusCandidatesCard())));
   }
-  function jumpToPracticeQuestion(question) {
-    state.practiceOrigin = question.paper_id ? 'paper' : questionOriginKey(question);
-    const scope = state.practiceScopes[state.practiceOrigin];
-    Object.assign(scope, { chapter: 'all', status: 'all' });
-    scope.retained.clear();
-    navigate('practice');
-    const card = $(`[data-practice-question="${CSS.escape(question.id)}"]`);
-    focusPracticeTarget(card);
+  // Use the clicked link as an anchor. Its absolute position can change after
+  // submitting an answer, loading a slide, or resizing the reading window.
+  function openPractice(trigger, question, chapterId) {
+    const selector = '[data-practice-link="' + CSS.escape(trigger.dataset.practiceLink) + '"]';
+    const point = {
+      page: state.page, chapterId: state.chapterId, search: state.search, searchResults: state.searchResults,
+      origin: state.practiceOrigin, scopes: state.practiceScopes, previous: state.practiceReturn,
+      selector, index: [...document.querySelectorAll(selector)].indexOf(trigger),
+      y: window.scrollY, offset: trigger.getBoundingClientRect().top,
+      chapterScroll: $('#chapter-index')?.scrollTop,
+      title: state.searchResults ? state.search : state.page === 'chapters' ? activeChapter()?.title : '',
+    };
+    state.practiceScopes = newPracticeScopes();
+    if (chapterId) for (const scope of Object.values(state.practiceScopes)) scope.chapter = chapterId;
+    state.practiceOrigin = question ? question.paper_id ? 'paper' : questionOriginKey(question) : null;
+    navigate('practice', null, point);
+    if (question) focusPracticeTarget($(`[data-practice-question="${CSS.escape(question.id)}"]`));
+  }
+  function practiceLink(question, label, style, source) {
+    const link = button(label, event => openPractice(event.currentTarget, question), style);
+    link.dataset.practiceLink = JSON.stringify([source, question.id]);
+    return link;
+  }
+  function returnToReading() {
+    const point = state.practiceReturn;
+    if (!point) return;
+    cancelSearch();
+    window.workbenchDictation?.cancel();
+    Object.assign(state, { page: point.page, chapterId: point.chapterId, practiceOrigin: point.origin,
+      practiceScopes: point.scopes, practiceReturn: point.previous, search: point.search, searchResults: point.searchResults });
+    $('#global-search').value = point.search;
+    remember('page', point.page);
+    render();
+    const main = $('#main');
+    const content = main.firstElementChild;
+    const index = $('#chapter-index');
+    if (index && point.chapterScroll != null) index.scrollTop = point.chapterScroll;
+    const target = () => main.querySelectorAll(point.selector)[point.index];
+    (target() || main).focus({ preventScroll: true });
+    const align = () => {
+      const link = target();
+      const offset = Math.min(point.offset, innerHeight - (link?.offsetHeight || 0));
+      const y = link?.getClientRects().length ? window.scrollY + link.getBoundingClientRect().top - offset : point.y;
+      window.scrollTo({ top: y, behavior: 'instant' });
+    };
+    align();
+    // Lazy slide previews may shift the link. Stop following it as soon as
+    // the student interacts with the page again.
+    if (typeof ResizeObserver !== 'undefined' && content) {
+      const controller = new AbortController();
+      const observer = new ResizeObserver(() => content.isConnected ? align() : stop());
+      const timer = setTimeout(stop, 3000);
+      function stop() {
+        controller.abort();
+        clearTimeout(timer);
+        observer.disconnect();
+      }
+      observer.observe(content);
+      for (const type of ['pointerdown', 'keydown', 'wheel', 'touchstart']) {
+        window.addEventListener(type, stop, { capture: true, passive: true, signal: controller.signal });
+      }
+    }
+  }
+  function practiceReturnBar() {
+    const point = state.practiceReturn;
+    if (!point) return null;
+    const source = point.searchResults ? ui('搜索结果', 'Search results')
+      : offline && point.page === 'records' ? t('学习记录') : t(modules.find(([id]) => id === point.page)?.[1]);
+    const label = [source, point.title].filter(Boolean).join(' · ');
+    return el('div', { class: 'practice-return-bar' },
+      el('button', { id: 'practice-return', type: 'button', class: 'button ghost small', onclick: returnToReading },
+        icon('arrow'), ui('返回阅读位置', 'Back to reading')),
+      el('span', { class: 'muted small-text', title: label, text: label }));
   }
 
   function focusPractice(item, bank, key = item.id) {
@@ -1503,7 +2092,10 @@
     }
     const related = (item.question_ids || []).map(id => bank.get(id)).filter(Boolean);
     const steps = item.method_steps || [];
-    const method = el('details', { class: 'focus-method' },
+    const disclosure = 'focus-method:' + key;
+    const memory = courseActionContext.disclosures;
+    const method = el('details', { class: 'focus-method', open: memory.get(disclosure),
+      ontoggle: ({ currentTarget }) => { if (currentTarget.isConnected) memory.set(disclosure, currentTarget.open); } },
       el('summary', { text: ui('做题方法', 'Solving method') }),
       item.example_prompt && markdown(item.example_prompt),
       steps.length ? el('ol', { class: 'method-steps' }, ...steps.map(step =>
@@ -1512,7 +2104,7 @@
       item.method_source_refs?.length > 0 && refs(item.method_source_refs, `focus:${key}:method`));
     return el('div', { class: 'focus-practice' }, method, el('h4', { text: ui('关联练习', 'Related practice') }),
       related.length ? el('ul', { class: 'focus-question-links' }, ...related.map(question =>
-        el('li', {}, button(plain(question.question).replace(/^(基础|应用|综合)[｜|：:]\s*/, ''), () => jumpToPracticeQuestion(question), 'text'))))
+        el('li', {}, practiceLink(question, plain(question.question).replace(/^(基础|应用|综合)[｜|：:]\s*/, ''), 'text', key))))
         : el('p', { class: 'muted', text: ui('题库暂未收录匹配题目', 'No matching questions in the bank yet') }));
   }
 
@@ -1578,7 +2170,7 @@
       item.summary && markdown(item.summary), choices.size > 0 && filters, selects.length > 0 && selectors, panels, status,
       item.example && el('section', { class: 'comparison-note' }, el('h4', { text: ui('例子', 'Example') }), markdown(item.example)),
       item.pitfall && el('section', { class: 'comparison-note comparison-pitfall' }, el('h4', { text: ui('易混点', 'Common confusion') }), markdown(item.pitfall)),
-      refs(item.source_refs, `comparison:${key}`, { previewPages: true }), footer);
+      refs(item.source_refs, `comparison:${key}`, { previewPages: true }), supplements.forLink('comparison_ids', item.id), footer);
   }
 
   function cleanNodeLabel(text) { return plain(text).trim().replace(/^[-*#]+\s*/, '').replace(/^([\w\u4e00-\u9fff-]+)?\(\((.+)\)\)$/, '$2').replace(/^[\w-]+\["?(.*?)"?\]$/, '$1').replace(/^"|"$/g, '').replace(/<[^>]*>/g, '').trim(); }
@@ -1675,6 +2267,7 @@
       if (node.importance === 'suggested') keys.add('suggested');
       const labels = el('span', { class: 'map-labels' }, ...(keys.size ? [...keys].map(key => badge(t(focusTypes[key].short), key)) : [badge(t('普通'), 'outlined')]));
       const content = [el('span', { text: node.label || t('知识点') }), labels];
+      supplements.markNode(node, labels);
       const row = el('li');
       if (children.length) {
         const siblings = new Map();
@@ -1742,7 +2335,7 @@
     return el('div', { class: 'comparison-conversation' },
       ...updates.map(job => el('div', { class: 'comparison-job' },
         el('span', { translate: 'no', text: job.request }), badge(jobLabel(job), 'outlined'),
-        job.authorization_required && button(t('允许 Codex 处理'), () => openConsentDialog(job), 'secondary small'),
+        job.authorization_required && button(consentAction(job), () => openConsentDialog(job), 'secondary small'),
         jobErrors(job))),
       ...responses.slice().reverse().map(response => jobDisclosure({ id: response.job_id }, 'comparison-reply', true,
         response.request || ui('追加答复', 'Follow-up response'), markdown(response.text || response.answer, { studyVisuals: true }))));
@@ -1798,6 +2391,11 @@
       return panel;
     }
     const items = list(bundle.comparisons);
+    if (offline) {
+      if (items.length) panel.append(...items.map(item => comparisonCard(item)));
+      else panel.append(el('p', { class: 'card muted', text: ui('此复习包暂无重点对比。', 'No comparisons in this edition.') }));
+      return panel;
+    }
     if (!items.length) {
       const firstBuild = bundle.manifest.status === 'building' && bundle.manifest.comparisons_ready === false;
       const preparing = firstBuild && jobs().some(job => job.kind === 'build' && job.id === bundle.manifest.job_id && cancellableJob(job));
@@ -1837,26 +2435,32 @@
         view === 'compare' ? comparisonsPanel(bundle) : knowledgeMapPanel(bundle)));
   }
 
+  function chapterMenuGroups() {
+    const entries = chapters();
+    const topics = entries.filter(chapter => chapter.chapter_kind === 'topic');
+    if (!topics.length || !entries.some(chapter => chapter.chapter_kind === 'material')) return [{ entries }];
+    return [
+      { label: ui('资料章节', 'Material chapters'), entries: entries.filter(chapter => chapter.chapter_kind !== 'topic') },
+      { label: ui('旧专题与练习', 'Earlier topics and exercises'), entries: topics },
+    ];
+  }
   function chapterMenu() {
     const active = activeChapter();
     const menu = el('nav', { id: 'chapter-index', class: 'chapter-menu', hidden: folds.chapters, 'aria-label': t('章节列表') });
-    const entries = chapters();
-    const tabs = entries.map((chapter, n) => {
-      const status = sourceStatus(chapter) || (chapter.status === 'pending' ? t('正在整理') : t('未开始'));
+    const tab = (chapter, n) => {
+      const status = sourceStatus(chapter) || t('未开始');
       const progress = directoryProgress(chapter);
       return el('button', { class: 'chapter-tab' + (active?.id === chapter.id ? ' active' : ''), type: 'button',
         'aria-current': active?.id === chapter.id ? 'page' : null, onclick: () => navigate('chapters', chapter.id) },
         el('span', {}, chapter.chapter_kind === 'topic' ? '' : String(n + 1).padStart(2, '0') + '  ', el('span', { text: chapter.title })), el('br'),
-        badge(progress.label || status, progress.read ? 'teal' : ''));
-    });
-    if (entries.some(chapter => chapter.chapter_kind === 'topic') && entries.some(chapter => chapter.chapter_kind === 'material')) {
-      for (const [topics, label] of [[false, ui('资料章节', 'Material chapters')], [true, ui('旧专题与练习', 'Earlier topics and exercises')]]) {
-        const group = el('div', { class: 'chapter-menu-group', role: 'group', 'aria-label': label },
-          el('strong', { class: 'chapter-group-title', text: label }));
-        group.append(...tabs.filter((_, i) => (entries[i].chapter_kind === 'topic') === topics));
-        menu.append(group);
-      }
-    } else menu.append(...tabs);
+        badge(missingChapter(chapter) ? chapterWorkLabel(chapter) : progress.label || status, progress.read ? 'teal' : ''));
+    };
+    for (const { label, entries } of chapterMenuGroups()) {
+      const tabs = entries.map(tab);
+      if (label) menu.append(el('div', { class: 'chapter-menu-group', role: 'group', 'aria-label': label },
+        el('strong', { class: 'chapter-group-title', text: label }), ...tabs));
+      else menu.append(...tabs);
+    }
     return el('aside', { class: 'card chapter-directory' },
       el('div', { class: 'chapter-directory-heading' }, el('strong', { text: ui('章节目录', 'Chapter list') }), chapterIndexToggle(menu)),
       menu);
@@ -1946,7 +2550,10 @@
     }
   }
   function showMissingSlidesNotice(slides) {
+    if (offline) return;
+    if (missingChapter(activeChapter())) return;
     if (chapterMode() !== 'high' || slides?.status !== 'missing' || state.missingSlidesNotices.has(state.courseId)) return;
+    if (list(currentBundle()?.classroom?.items).some(item => item.kind === 'code')) return;
     const hasPpt = chapters().some(chapter => list(chapter.material_bindings).some(binding => ['pdf', 'ppt', 'pptx'].includes(binding.format)))
       || sources().some(source => /\.pptx?$/i.test(source.filename || source.name || ''));
     const dialog = $('#missing-slides-dialog');
@@ -1955,19 +2562,25 @@
     state.missingSlidesNotices.add(state.courseId);
     dialog.showModal();
   }
+  function nextChapterButton() {
+    // A material may display a linked topic. Navigate from the selected directory entry.
+    const entries = chapterMenuGroups().flatMap(group => group.entries);
+    const index = entries.findIndex(entry => entry.id === state.chapterId);
+    const next = index >= 0 && entries[index + 1];
+    if (!next) return null;
+    return el('button', { type: 'button', class: 'button primary small next-chapter', title: next.title,
+      onclick: () => {
+        navigate('chapters', next.id);
+        $('#chapter-index .chapter-tab.active')?.scrollIntoView({ block: 'nearest', inline: 'nearest', container: 'nearest', behavior: 'instant' });
+      } }, ui('下一章', 'Next chapter'), icon('arrow'));
+  }
   function chapterReadingActions(chapter, hasContent) {
     if (!chapter) return null;
     const mark = (label, value, style, iconName) => el('button', { class: `button ${style}`, type: 'button', disabled: !hasContent,
       onclick: event => runCourseAction(event.currentTarget, context => saveProgress(context, chapter.id, value)) }, iconName && icon(iconName), label);
     return el('div', { class: 'reading-toolbar' }, mark(t('标记已读'), 'read', 'secondary small', 'check'), mark(t('我已理解'), 'self_assessed', 'ghost small'), mark(t('仍需复习'), 'needs_review', 'secondary small'),
-      button(t('练习这一章 →'), () => {
-        for (const scope of Object.values(state.practiceScopes)) {
-          Object.assign(scope, { chapter: chapter.id, status: 'all' });
-          scope.retained.clear();
-        }
-        state.practiceOrigin = null;
-        navigate('practice');
-      }, 'text'));
+      el('button', { type: 'button', class: 'button text', 'data-practice-link': 'chapter:' + chapter.id,
+        text: t('练习这一章 →'), onclick: e => openPractice(e.currentTarget, null, chapter.id) }), nextChapterButton());
   }
   function focusSummaryCard(chapter, data, error) {
     const summary = data?.text ?? chapter?.summary;
@@ -1981,7 +2594,8 @@
     } else body = summary ? markdown(summary) : el('p', { class: 'small-text muted', role: 'status',
       text: data || error ? t('暂无可展示的重点总结。') : t('正在读取重点总结…') });
     return el('article', { class: 'card chapter-focus-summary' }, section(t('重点总结'), chapter?.title || t('全课程')),
-      body,
+      body, chapterMode() === 'pass' && supplements.quick([activeChapter()?.id, chapter?.id]),
+      chapterMode() === 'pass' && codeLibrary.panel([activeChapter()?.id, chapter?.id]),
       reviewNotes(chapter?.summary_review_notes, chapter?.summary_review_details), list(references).length > 0 && refs(references, `chapter:${chapter?.id || 'all'}:summary`), chapterReadingActions(chapter, !!summary));
   }
   const slideImageCache = new Map();
@@ -2024,6 +2638,18 @@
   }
   function pageImage(path, caption) {
     const node = el('div', { class: 'source-page-image', role: 'status' });
+    if (offline) {
+      const { image, text } = offline.page(path);
+      const fallback = () => node.replaceChildren(el('p', { class: 'offline-page-text', text: text ||
+        ui('此页没有可用的离线预览。', 'No offline preview for this page.') }));
+      return { node, load() {
+        if (!image) return fallback();
+        const img = el('img', { alt: caption, decoding: 'async', loading: 'lazy' });
+        img.onerror = fallback;
+        img.src = image;
+        node.replaceChildren(img);
+      } };
+    }
     let loading = false;
     function failed(message) {
       loading = false;
@@ -2058,6 +2684,11 @@
   }
   const isPdfDeck = deck => deck.format === 'pdf' || /\.pdf$/i.test(deck.filename || '');
   function originalDeckDownload(deck) {
+    if (offline) {
+      const file = offline.deck(deck.source_id)?.original;
+      return file && el('a', { class: 'button text', href: file, download: deck.filename,
+        text: t(isPdfDeck(deck) ? '下载 PDF 原件' : '下载 PPT 原件') });
+    }
     const file = url('/api/slide-original', { source_id: deck.source_id });
     return button(t(isPdfDeck(deck) ? '下载 PDF 原件' : '下载 PPT 原件'), event => busy(event.currentTarget, () => downloadDeck(file, deck.filename)), 'text');
   }
@@ -2229,7 +2860,8 @@
     return el('section', { class: 'slide-lesson' },
       el('h3', {}, el('span', { class: 'lesson-range', text: range }), lesson.title && el('span', { 'data-study-text': '', text: lesson.title })),
       markdown(lesson.text, { studyVisuals: true, lessonTitle: lesson.title || range }), slidePageViewer(deck, pages, key, msg`对照原页（${range}）`),
-      list(lesson.refs).length > 0 && refs(lesson.refs, key));
+      list(lesson.refs).length > 0 && refs(lesson.refs, key), supplements.forSlides(deck.source_id, lesson.start, lesson.end),
+      codeLibrary.forSlides(deck.source_id, lesson.start, lesson.end));
   }
 
   // Each mounted deck tracks its own reading position, including after a chapter refresh.
@@ -2246,6 +2878,7 @@
     const outlineList = outline.querySelector('.slide-outline-list');
     const entries = [...outlineList.children];
     const toggle = nav.querySelector('.slide-outline-toggle');
+    const closeOutline = outline.querySelector('.slide-outline-close');
     const controls = nav.querySelector('.slide-nav-controls');
     const fold = nav.querySelector('.slide-nav-fold');
     const deckKey = JSON.stringify([state.courseId, guide.dataset.deck]);
@@ -2285,7 +2918,13 @@
       toggle.setAttribute('aria-controls', wide ? outline.id : drawer.id);
       if (wide) toggle.removeAttribute('aria-haspopup');
       else toggle.setAttribute('aria-haspopup', 'dialog');
-      toggle.setAttribute('aria-label', expanded ? ui('收起课件目录', 'Hide slide outline') : ui('展开课件目录', 'Open slide outline'));
+      toggle.title = expanded ? ui('收起课件目录', 'Hide slide outline') : ui('展开课件目录', 'Open slide outline');
+      toggle.setAttribute('aria-label', toggle.title);
+      toggle.querySelector('span').textContent = wide && collapsed ? ui('展开目录', 'Show outline') : ui('目录', 'Outline');
+      closeOutline.autofocus = !wide;
+      closeOutline.textContent = wide ? ui('收起', 'Hide') : '×';
+      closeOutline.title = wide ? ui('隐藏课件目录', 'Collapse slide outline') : ui('关闭课件目录', 'Close slide outline');
+      closeOutline.setAttribute('aria-label', closeOutline.title);
     }
     function adaptOutline() {
       const width = guide.clientWidth;
@@ -2366,7 +3005,7 @@
       sync();
       centerChip();
     }, { signal: events.signal });
-    toggle.addEventListener('click', () => {
+    function toggleOutline() {
       adaptOutline();
       if (wide) {
         // Reflowing a long deck changes the height of all preceding topics.
@@ -2381,13 +3020,22 @@
           const after = card.getBoundingClientRect();
           window.scrollBy({ top: after.top + ratio * after.height - offsets(), behavior: 'instant' });
         }
+        centerChip();
+        schedule();
       } else {
         drawer.showModal();
         displayOutline();
       }
       revealEntry();
+    }
+    toggle.addEventListener('click', toggleOutline, { signal: events.signal });
+    closeOutline.addEventListener('click', () => {
+      if (drawer.open) return drawer.close();
+      if (wide && !collapsed) {
+        toggleOutline();
+        toggle.focus({ preventScroll: true });
+      }
     }, { signal: events.signal });
-    outline.querySelector('.slide-outline-close').addEventListener('click', () => drawer.close(), { signal: events.signal });
     drawer.addEventListener('click', event => {
       if (event.target !== drawer) return;
       const box = drawer.getBoundingClientRect();
@@ -2433,11 +3081,12 @@
     }
     const outline = el('nav', { class: 'slide-topic-outline', id: outlineId, 'aria-label': outlineTitle },
       el('div', { class: 'slide-outline-heading' }, el('strong', { text: outlineTitle }), el('button', { type: 'button',
-        class: 'slide-outline-close', 'aria-label': ui('关闭课件目录', 'Close slide outline'), text: '×', autofocus: true })), outlineList);
-    const controls = el('div', { id: outlineId + '-controls', class: 'slide-nav-controls' }, toggle, rail, picker);
+        class: 'slide-outline-close', 'aria-label': ui('关闭课件目录', 'Close slide outline'), text: '×' })), outlineList);
+    // Keep the outline accessible even with the page strip folded.
+    const controls = el('div', { id: outlineId + '-controls', class: 'slide-nav-controls' }, rail, picker);
     const fold = el('button', { type: 'button', class: 'slide-nav-fold', 'aria-controls': controls.id,
       'aria-expanded': 'true', text: ui('收起导航', 'Hide navigation') });
-    const nav = el('nav', { class: 'slide-topic-nav', 'aria-label': ui('PPT 讲解主题', 'Slide explanation topics') }, controls, fold);
+    const nav = el('nav', { class: 'slide-topic-nav', 'aria-label': ui('PPT 讲解主题', 'Slide explanation topics') }, toggle, controls, fold);
     const layout = el('div', { class: 'slide-topic-layout' }, el('div', { class: 'slide-outline-dock', hidden: true }, outline),
       el('div', { class: 'slide-topic-body' }, ...cards));
     return el('slide-topic-guide', { class: 'slide-guided', 'data-deck': deck.source_id || deckIndex }, nav, layout,
@@ -2461,7 +3110,7 @@
     const actions = el('div', { class: 'inline-row slide-actions' });
     if (active) actions.append(cancelJobButton(job));
     if (job?.authorization_required && active) actions.append(button(t('授权生成详解'), () => openConsentDialog(job), 'primary small'));
-    if (!ready && !active && !build && pages.length) actions.append(button(t('生成这份课件的讲解'), event => runCourseAction(event.currentTarget, context => prepareDeck(context, deck)), 'secondary small'));
+    if (!offline && !ready && !active && !build && pages.length) actions.append(button(t('生成这份课件的讲解'), event => runCourseAction(event.currentTarget, context => prepareDeck(context, deck)), 'secondary small'));
     return el('article', { class: 'slide-deck' }, section(deck.filename || t('课件'), msg`${pages.length} 页`, actions.childElementCount > 0 && actions),
       job && (active || !ready && !['complete', 'completed'].includes(jobStatus(job))) &&
         el('div', { class: 'slide-job-info' }, badge(jobLabel(job), active ? 'blue' : 'outlined'), jobProgress(job), jobErrors(job)),
@@ -2523,23 +3172,41 @@
       target.scrollIntoView({ block: 'start' });
     } });
   }
+  function chapterWorkStatus(chapter) {
+    if (!missingChapter(chapter)) return null;
+    if (offline) return notice(ui('分享时此章尚未整理完成。', 'This chapter was incomplete when shared.'));
+    const job = chapterBuild();
+    const active = job && cancellableJob(job);
+    const retry = job && !job.review_only && ['partial', 'interrupted', 'failed', 'error'].includes(jobStatus(job));
+    const label = active ? t('查看任务') : retry ? t('继续整理') : ui('选择资料', 'Select materials');
+    const action = button(label, event => {
+      if (retry) return runCourseAction(event.currentTarget, context => submitBuild(context, job));
+      navigate('materials');
+      const target = active ? $('#background-jobs [data-job-id="' + CSS.escape(job.id) + '"]') || $('#background-jobs')
+        : $('#build-scope-summary');
+      target?.scrollIntoView({ block: 'center' });
+    }, 'secondary small');
+    return el('div', { id: 'chapter-work-status', class: 'inline-row', tabindex: -1 },
+      el('strong', { 'data-study-text': '', text: chapter.title }),
+      el('span', { text: chapterWorkLabel(chapter) }), job && !active && badge(jobLabel(job)), action);
+  }
   function chaptersPage() {
     const material = activeChapter();
     const readings = chapterReadings(material);
     const chapter = readingChapter(material, readings);
     const choice = readingSelector(material, readings, chapter);
     const mode = chapterMode();
-    const page = el('div', {}, heading(t('章节讲解'), '', [chapterModeControls()]), mode === 'high' && previewRibbon());
+    const page = el('div', {}, heading(t('章节讲解'), '', [chapterModeControls()]), previewRibbon());
     if (mode === 'pass' || !chapter) {
       const insight = chapterInsightsContent(chapter);
-      const child = mode === 'high' && !chapter ? el('div', { class: 'chapter-content stack' }, el('div', { class: 'card' }, empty(t('暂无已整理的章节'), t('可先阅读课件分析。'), button(t('整理资料'), () => navigate('materials'), 'secondary'), 'chapters')), insight) : insight;
-      page.append(chapter ? el('div', { class: 'chapter-layout' }, chapterMenu(), el('div', { class: 'stack' }, choice, child)) : child);
+      const child = mode === 'high' && !chapter ? el('div', { class: 'chapter-content stack' }, el('div', { class: 'card' }, empty(t('暂无已整理的章节'), t('可先阅读课件分析。'), !offline && button(t('整理资料'), () => navigate('materials'), 'secondary'), 'chapters')), insight) : insight;
+      page.append(chapter ? el('div', { class: 'chapter-layout' }, chapterMenu(), el('div', { class: 'stack' }, choice, chapterWorkStatus(chapter), child)) : child);
       return page;
     }
     const content = el('div', { class: 'chapter-content' }); const chapterNumber = Math.max(1, chapters().findIndex(item => item.id === material.id) + 1);
     const menu = el('nav', { class: 'chapter-section-nav', 'aria-label': ui('本章导航', 'Chapter navigation') });
     const links = el('div', { class: 'chapter-section-links' });
-    menu.append(links);
+    menu.append(el('div', { class: 'chapter-section-row' }, links, nextChapterButton()));
     const mark = (name, label, target) => {
       target.id = 'chapter-section-' + name;
       links.append(chapterJump(label, target));
@@ -2567,16 +3234,18 @@
           return jump;
         }))));
     }
+    else if (missingChapter(chapter)) card.append(chapterWorkStatus(chapter));
     else {
       const pending = jobs().some(job => job.kind === 'build' && cancellableJob(job) && list(job.source_ids).some(id => list(material.source_ids).includes(id)));
       card.append(mark('lecture', ui('知识讲解', 'Chapter notes'), el('section', {},
         el('h3', { text: ui('知识讲解', 'Chapter notes') }), notice(pending ? ui('本轮章节讲解正在整理。', 'Chapter notes are being prepared.') : t('章节讲解待整理。')),
-        button(pending ? t('查看任务') : ui('去资料页整理章节', 'Prepare chapter notes'), () => navigate('materials'), 'text'))));
+        !offline && button(pending ? t('查看任务') : ui('去资料页整理章节', 'Prepare chapter notes'), () => navigate('materials'), 'text'))));
     }
     const chapterNotes = reviewNotes(chapter.review_notes, chapter.review_details);
     if (chapterNotes) card.append(chapterNotes);
     if (chapter.source_refs) card.append(refs(chapter.source_refs, `chapter:${chapter.id}:explanation`));
-    if (chapter.status !== 'source' || chapter.summary || chapter.explanation || chapter.content) {
+    // Source summaries already include their own reading toolbar.
+    if (!card.querySelector('[data-source-summary]')) {
       card.append(chapterReadingActions(chapter, !!(chapter.explanation || chapter.content)), el('p', { class: 'action-note', text: t('“我已理解”保存为自评；独立练习是否通过会另外记录。') }));
     }
     const slidesKey = chapterViewKey(material) + ':slides';
@@ -2599,7 +3268,13 @@
       if (currentTarget.open) state.slideDetails.add(slidesKey);
       else state.slideDetails.delete(slidesKey);
     } }, el('summary', {}, el('h2', { text: t('PPT 讲解') })), deckChoice, chapterInsightsContent(material));
-    content.append(menu, card, mark('slides', t('PPT 讲解'), slides));
+    const additions = supplements.chapter([material.id, chapter.id]);
+    content.append(menu, card);
+    if (additions.notes) content.append(mark('notes', t('课堂补充'), additions.notes));
+    if (additions.code) content.append(mark('code', t('代码讲解'), additions.code));
+    const matchedCode = codeLibrary.panel([material.id, chapter.id]);
+    if (matchedCode) content.append(mark('matched-code', ui('相关代码', 'Related code'), matchedCode));
+    content.append(mark('slides', t('PPT 讲解'), slides));
     if (list(chapter.examples).length) content.append(el('section', { class: 'card' }, section(t('例题')), ...list(chapter.examples).map((example, n) => el('div', { class: 'example-card' }, el('h4', { text: example.title || msg`例题 ${n + 1}` }), markdown(example.question || example.description || example.problem), el('details', { class: 'section-spacer' }, el('summary', { text: t('展开解题过程') }), el('div', { class: 'solution' }, markdown(example.solution || example.explanation || example.answer || t('暂无解析。'), { studyVisuals: true })))))));
     if (list(chapter.pitfalls).length) content.append(el('section', { class: 'card' }, section(t('易错点')), el('ul', { class: 'pitfall-list' }, ...list(chapter.pitfalls).map(p => el('li', { text: typeof p === 'string' ? p : p.warning || p.description || p.title || plain(p) })))));
     if (chapter.mindmap_nodes || chapter.mindmap) content.append(el('section', { class: 'card' }, section(t('章节导图')), mindmap(chapter.mindmap_nodes || chapter.mindmap, chapter.title, [], chapterViewKey(chapter) + ':map')));
@@ -2607,7 +3282,7 @@
       const title = item.querySelector('h2');
       if (title) mark('part-' + links.childElementCount, title.textContent, item);
     }
-    content.append(mark('questions', t('课程答疑'), questionRequestCard(chapter)));
+    if (!offline) content.append(mark('questions', t('课程答疑'), questionRequestCard(chapter)));
     page.append(el('div', { class: 'chapter-layout' }, chapterMenu(), content)); return page;
   }
   async function saveProgress(context, chapterId, status) {
@@ -2632,7 +3307,7 @@
       await refreshCourse({ quiet: true });
       if (context === courseActionContext) maybeOpenConsent(job);
     }), 'secondary small');
-    const responses = list(state.detail.responses).filter(r => !r.comparison_action && (!chapter || !r.chapter_id || r.chapter_id === chapter.id));
+    const responses = list(state.detail.responses).filter(r => !r.comparison_action && !r.code_id && (!chapter || !r.chapter_id || r.chapter_id === chapter.id));
     return el('section', { class: 'card chapter-responses' }, section(t('课程答疑'), ''), area, el('div', { class: 'section-spacer' }, send),
       ...responses.slice(-4).reverse().map(response => el('details', { class: 'section-spacer' }, el('summary', { text: response.request || t('已完成的答疑') }), el('div', { class: 'solution' }, markdown(response.text || response.answer || response.response, { studyVisuals: response.kind === 'review' }), el('span', { class: 'subtle', text: dateLabel(response.at) })))));
   }
@@ -2673,7 +3348,7 @@
     const standardLabels = ['试卷原题', '练习原题', '资料原题', 'Agent 变式', 'Agent 编写'];
     const declaredLabel = standardLabels.includes(declared?.label) ? t(declared.label) : declared?.label;
     if (declaredLabel && (list(declared.refs).length || questionOriginKey(question) !== 'provided')) {
-      return { ...declared, label: declaredLabel };
+      return { ...declared, label: declaredLabel, refs: list(declared.refs).length ? declared.refs : question.source_refs };
     }
     if (questionOriginKey(question) === 'provided') {
       const source = question.source || {};
@@ -2853,6 +3528,7 @@
     return { label: t('答案来源待核对'), color: 'outlined', source: false };
   }
   function answerChallengeCard(question) {
+    if (offline) return null;
     if (!question.paper_id && !questionPackageId(question)) return null;
     const key = questionKey(question);
     const pending = pendingChallenge(question); const reason = el('textarea', { placeholder: t('可选：指出哪一步有问题，或给出你认为正确的答案与依据。'), 'aria-label': t('质疑答案的原因（可选）'), value: state.challengeReasons.get(key) || '', oninput: event => state.challengeReasons.set(key, event.target.value) });
@@ -3014,16 +3690,16 @@
     el('option', { value: 'all', text: ui('全部状态', 'Any status') }),
     el('option', { value: 'unanswered', text: ui('未作答', 'Unanswered') }),
     el('option', { value: 'outstanding', text: ui('仍待巩固', 'Still needs practice') }),
-    el('option', { value: 'review', text: t('错题与待评阅') }));
+    el('option', { value: 'review', text: offline ? ui('错题与待自评', 'Incorrect or self-check') : t('错题与待评阅') }));
     statusFilter.value = scope.status;
     const toolbar = el('div', { class: 'practice-controls' },
       field(ui('章节', 'Chapter'), filter), field(ui('作答状态', 'Answer status'), statusFilter),
       el('div', { class: 'practice-filter-summary' }, el('span', { text: ui(`显示 ${filtered.length} / ${originQuestions.length} 题`, `Showing ${filtered.length} of ${originQuestions.length}`) }),
         scope.status === 'unanswered' && scope.retained.size > 0 && el('span', { text: ui('保留本次作答供查看解析', 'Recent answers stay visible for review') }),
         filteredScope && button(ui('清除筛选', 'Clear filters'), resetFilters, 'text small')));
-    const paperRun = tab === 'paper' ? paperRunCard(currentPaper, legacyPaper) : null;
+    const paperRun = !offline && tab === 'paper' ? paperRunCard(currentPaper, legacyPaper) : null;
     const panel = el('div', { id: 'practice-content', role: 'tabpanel', 'aria-labelledby': `practice-tab-${tab}` }, tab === 'paper' ? paperRun : toolbar);
-    const page = el('div', {}, heading(t('练习与解析')), (tab !== 'paper' || !paperRun) && previewRibbon(), tabs, panel);
+    const page = el('div', {}, heading(t('练习与解析')), practiceReturnBar(), (tab !== 'paper' || !paperRun) && previewRibbon(), tabs, panel);
     if (!filtered.length) {
       const [title, description] = tab === 'paper' ? paperEmpty(bundle, currentPaper) : filteredScope ? [ui('没有符合筛选条件的题目', 'No questions match these filters'), ''] : {
         provided: [t('暂无原题'), t('导入往年试卷或练习题。')],
@@ -3033,7 +3709,9 @@
       const action = tab === 'paper' ? !recognizedExams().length && !list(state.detail?.exam_candidates).length && button(t('去资料页添加往年卷'), () => navigate('materials'), 'primary') :
         filteredScope ? button(ui('查看全部题目', 'Show all questions'), resetFilters, 'secondary') :
         button(tab === 'key' ? t('查看重点') : t('查看资料'), () => navigate(tab === 'key' ? 'focus' : 'materials'), 'secondary');
-      panel.append(el('div', { class: 'card' }, empty(title, description, action, 'practice')));
+      panel.append(el('div', { class: 'card' }, offline && !filteredScope
+        ? empty(ui('此复习包未包含这类题目', 'No questions of this type in this edition'), '', null, 'practice')
+        : empty(title, description, action, 'practice')));
       return page;
     }
     const questionList = el('div', { class: 'practice-question-list' });
@@ -3050,7 +3728,7 @@
         event.target.value = '';
       } }, el('option', { value: '', text: t('跳转到试卷分区') }), ...paper.sections.map((item, index) => el('option', { value: index + 1, text: msg`${item.title} · ${item.count} 题${item.points != null ? msg` · ${item.points} 分` : ''}` })));
       const amount = msg`${paper.questions.length} 题${paperSheet.total_points != null ? msg` · ${paperSheet.total_points} 分` : ''}`;
-      const exportPaper = currentPaper && button(ui('导出本卷（原文）', 'Export paper in original language'), e => busy(e.currentTarget, () => {
+      const exportPaper = !offline && currentPaper && button(ui('导出本卷（原文）', 'Export paper in original language'), e => busy(e.currentTarget, () => {
         const query = new URLSearchParams({course_id: state.courseId, paper_id: currentPaper.id, study_locale: window.workbenchI18n.locale});
         return downloadExport('/api/paper-export?' + query, `${paperSheet.title}_${currentPaper.id}.html`);
       }), 'secondary small', 'download');
@@ -3075,7 +3753,7 @@
   function answerStatus(latest, leaked) {
     const result = latest?.result || latest?.status;
     if (!latest) return t('已查看解析');
-    if (['unsure', 'review_required', 'pending_review'].includes(result)) return latest.reference_paper_id && !latest.review_job ? t('作答已保存 · 参照解析自评') : t('作答待评阅');
+    if (['unsure', 'review_required', 'pending_review'].includes(result)) return offline || latest.reference_paper_id && !latest.review_job ? t('作答已保存 · 参照解析自评') : t('作答待评阅');
     if (['wrong', 'incorrect'].includes(result)) return t('作答有误');
     if (['right', 'correct', 'passed'].includes(result)) return latest.independent === false || leaked ? t('辅助作答通过') : t('独立作答通过');
     return t('作答已保存');
@@ -3127,7 +3805,13 @@
     } else if (question.type === 'true_false') {
       const select = el('select', { 'aria-label': t('选择判断结果'), required: true, onchange: event => saveDraft({ response: event.target.value }) }, el('option', { value: '', text: t('请选择判断结果') }), el('option', { value: '正确', text: t('正确') }), el('option', { value: '错误', text: t('错误') })); select.value = draft.response || '';
       form.append(el('div', { class: 'section-spacer' }, select)); getResponse = () => select.value;
-    } else { const answer = el('textarea', { class: 'answer-area', placeholder: t('输入答案'), 'aria-label': t('我的作答'), value: draft.response || '', required: true, oninput: event => saveDraft({ response: event.target.value }) }); form.append(answer); getResponse = () => answer.value.trim(); }
+    } else {
+      const codeQuestion = sourceRefs.some(ref => ref.locator?.line_end || supplements.codeFile(ref.filename))
+        || question.code_id || question.question?.includes('```');
+      const answer = el('textarea', { class: 'answer-area' + (codeQuestion ? ' code-answer' : ''), placeholder: t('输入答案'), 'aria-label': t('我的作答'), value: draft.response || '', required: true, oninput: event => saveDraft({ response: event.target.value }) });
+      form.append(answer);
+      getResponse = () => codeQuestion && answer.value.trim() ? answer.value : answer.value.trim();
+    }
     const hint = el('input', { type: 'checkbox', checked: viewed || leaked || draft.usedHint, onchange: event => saveDraft({ usedHint: event.target.checked }) });
     const submit = el('button', { type: 'submit', class: 'button primary small', text: leaked ? t('保存作答记录') : t('提交作答') });
     const summary = el('summary', {}, el('span', { class: 'answer-show-label', text: t('查看答案与解析') }), el('span', { class: 'answer-hide-label', text: t('隐藏答案与解析') }));
@@ -3239,6 +3923,8 @@
       if (full.explanation || feedback.explanation) panel.append(el('div', { class: 'inline-row section-spacer' }, el('h4', { text: t('解题思路') }), badge(full.explanation_origin === 'source' ? t('资料提供') : t('Agent 整理'), full.explanation_origin === 'source' ? 'teal' : 'outlined')), markdown(full.explanation || feedback.explanation, { studyVisuals: true }));
       if (list(full.explanation_source_refs).length) panel.append(el('h4', { class: 'section-spacer', text: ui('解析依据', 'Sources for the explanation') }),
         refs(full.explanation_source_refs, `answer:${questionKey(question)}:explanation`, { previewPages: true }));
+      const extra = supplements.forLink('question_ids', question.id);
+      if (extra) panel.append(extra);
       const answerChecks = reviewNotes([], list(full.review_details).filter(item => item.scope === 'answer'));
       if (answerChecks) panel.append(answerChecks);
       if (full.answer_status === 'needs_review' && full.candidate_answer != null) panel.append(el('details', { class: 'candidate-answer section-spacer' }, el('summary', { text: t('查看 Agent 候选疑点（待核对，尚未采纳）') }), el('div', { class: 'solution' }, notice(t('资料答案仍优先保留。以下仅为 Agent 提出的候选答案，不是已确认的正确答案。'), 'warning'), markdown(full.candidate_answer), full.candidate_explanation && markdown(full.candidate_explanation, { studyVisuals: true }))));
@@ -3248,6 +3934,191 @@
       return panel;
   }
 
+  function downloadDirectoryCard() {
+    const path = state.defaults.download_directory;
+    const isDefault = path && path === state.defaults.default_download_directory;
+    const edit = button(ui('更改', 'Change'), editDownloadDirectory, 'secondary small');
+    edit.setAttribute('aria-haspopup', 'dialog');
+    return el('section', { class: 'card download-directory', id: 'download-directory' },
+      icon('materials'), el('div', {},
+        el('div', { class: 'inline-row' }, el('strong', { text: ui('下载目录', 'Download folder') }),
+          isDefault && badge(ui('默认', 'Default'), 'teal')),
+        el('div', { class: 'download-path', translate: 'no', dir: 'auto',
+          text: path || ui('请设置下载目录', 'Select a download folder') })), edit);
+  }
+  function editDownloadDirectory() {
+    const label = ui('下载目录', 'Download folder');
+    const path = el('input', { id: 'download-path', type: 'text', required: true, autocomplete: 'off',
+      'aria-label': label, value: state.defaults.download_directory, translate: 'no', spellcheck: 'false' });
+    const problem = el('p', { class: 'error-text', role: 'alert' });
+    async function change(action) {
+      problem.textContent = '';
+      setDialogPending(dialog, true);
+      try { await action(); }
+      catch (error) { problem.textContent = error.message; }
+      finally {
+        setDialogPending(dialog, false);
+        if (dialog.open) path.focus();
+      }
+    }
+    const browse = button(t('选择文件夹'), () => change(async () => {
+      const { paths } = await api('/api/pick', { kind: 'download' });
+      if (paths?.length) path.value = paths[0];
+    }), 'secondary small', 'materials');
+    const save = directory => change(async () => {
+      const settings = await api('/api/download-directory', { directory });
+      state.defaults.download_directory = settings.directory;
+      state.defaults.default_download_directory = settings.default_directory;
+      dialog.close();
+      $('#download-directory')?.replaceWith(downloadDirectoryCard());
+      $('#download-directory button')?.focus({ preventScroll: true });
+      toast(ui('已保存下载目录。', 'Download folder saved.'));
+    });
+    const dialog = el('dialog', { id: 'download-directory-dialog', 'aria-labelledby': 'download-directory-title',
+      onclose: () => dialog.remove(), oncancel: e => { if (dialog.hasAttribute('aria-busy')) e.preventDefault(); } },
+      el('form', { class: 'dialog-body', onsubmit: event => {
+        event.preventDefault();
+        if (path.value.trim()) save(path.value.trim());
+        else { problem.textContent = ui('请填写完整路径或选择文件夹。', 'Enter a full path or select a folder.'); path.focus(); }
+      } }, el('h2', { id: 'download-directory-title', text: label }),
+      el('p', { class: 'small-text muted', text: ui('所有课程的复习包和离线网页版都保存到这里。同名文件自动编号。',
+        'Study packages and offline websites for all courses use this folder. Duplicate names are numbered.') }),
+      el('div', { class: 'download-picker' }, path, browse),
+      el('p', { class: 'download-path small-text muted' }, ui('默认目录 ', 'Default folder '),
+        el('span', { text: state.defaults.default_download_directory, translate: 'no' })),
+      problem,
+      el('div', { class: 'dialog-actions' },
+        button(ui('恢复默认', 'Restore default'), () => save(''), 'text small'),
+        button(t('取消'), () => dialog.close(), 'secondary small'),
+        el('button', { class: 'button primary small', type: 'submit', text: ui('保存', 'Save') }))));
+    document.body.append(dialog);
+    dialog.showModal();
+    path.focus(); path.select();
+  }
+
+  // Both exports already produce a validated local archive. A new destination
+  // should only copy it, without doing another round of translation or rendering.
+  function archiveLocation(output, courseId) {
+    const row = el('div', { class: 'archive-location', role: 'status' });
+    const draw = () => {
+      const failed = !!output.save_error;
+      row.replaceChildren(el('div', { class: 'download-path' },
+        failed ? el('span', { class: 'error-text', text: t(output.save_error) })
+          : [el('strong', { text: ui('已保存到 ', 'Saved to ') }),
+            el('span', { translate: 'no', text: output.saved_path })]),
+      button(failed ? ui('重试保存', 'Retry save') : ui('另存到当前目录', 'Save a copy to current folder'),
+        event => busy(event.currentTarget, async () => {
+          const saved = await api('/api/save-export', { course_id: courseId, archive_id: output.archive_id });
+          Object.assign(output, saved);
+          draw();
+          row.querySelector('button').focus({ preventScroll: true });
+        }), 'secondary small', 'download'));
+    };
+    draw();
+    return row;
+  }
+
+  // A long export can outlive the records view. Keep it tied to its course and
+  // package so switching tabs never starts a second export or downloads another class.
+  const shares = new Map();
+  function shareControls() {
+    const manifest = currentBundle()?.manifest;
+    const courseId = state.courseId;
+    const key = courseId + ':' + manifest?.id;
+    const share = shares.get(key) || { options: {}, open: false };
+    shares.set(key, share);
+    const label = ui('导出离线网页版', 'Export offline website');
+    const open = button(label, () => {
+      share.open = !share.open;
+      panel.hidden = !share.open;
+      open.setAttribute('aria-expanded', String(share.open));
+      if (share.open) panel.focus();
+    }, 'primary', 'download');
+    open.setAttribute('aria-controls', 'offline-export');
+    open.setAttribute('aria-expanded', String(share.open));
+    const panel = el('section', { id: 'offline-export', class: 'card records-export offline-export',
+      tabindex: -1, hidden: !share.open, 'aria-label': label });
+    const ready = ['complete', 'partial'].includes(manifest?.status);
+    if (!ready) {
+      panel.append(el('p', { text: ui('请先整理并保存复习包。', 'Save a study package before sharing.') }));
+      return { open, panel };
+    }
+    const extras = el('fieldset', { class: 'share-options' }, el('legend', { text: ui('可选附件与内容', 'Optional materials') }));
+    const choices = [
+      ['include_originals', ui('课件原文件（PPT、课件 PDF）', 'Original slide files (PPT and slide PDFs)')],
+      ['include_classroom', ui('课堂补充、摘录与关联练习', 'Classroom notes, excerpts and linked exercises')],
+      ['include_code', ui('已整理的源代码全文和 Notebook 单元格', 'Full source files and notebook cells')],
+    ];
+    for (const [name, text] of choices) {
+      const input = el('input', { type: 'checkbox', name, checked: share.options[name], onchange: () => {
+        share.options[name] = input.checked;
+        share.result = null; share.error = ''; sync();
+      } });
+      extras.append(el('label', { class: 'inline-row' }, input, text));
+    }
+    const status = el('p', { class: 'small-text', role: 'status' });
+    const destination = el('div', { hidden: true });
+    const meter = el('progress', { 'aria-label': ui('已处理课件', 'Processed decks'), hidden: true });
+    async function track() {
+      try {
+        const current = await api(url('/api/export-offline/status', { course_id: courseId }));
+        if (share.busy && !share.result && current.stage) {
+          share.progress = current;
+          share.sync();
+        }
+      } catch { /* Keep the actual export running if a progress read fails. */ }
+      if (share.busy && !share.result) share.timer = setTimeout(track, 1500);
+    }
+    const start = button('', async () => {
+      if (share.busy) return;
+      share.busy = true; share.error = ''; share.result = null; share.progress = null; sync();
+      share.timer = setTimeout(track, 1200);
+      try {
+        share.result = await api('/api/export-offline',
+          { course_id: courseId, package_id: manifest.id, save_local: true, ...share.options });
+        if (courseId === state.courseId && currentBundle()?.manifest?.id === manifest.id && state.page !== 'records') {
+          toast(share.result.save_error ? t(share.result.save_error) : ui('离线复习包已保存。', 'Offline package saved.'), !!share.result.save_error);
+        }
+      } catch (error) {
+        share.error = error.message;
+      } finally {
+        clearTimeout(share.timer);
+        share.busy = false;
+        share.sync();
+      }
+    }, 'primary', 'download');
+    function sync() {
+      extras.disabled = start.disabled = !!share.busy;
+      const result = share.result;
+      destination.hidden = !result;
+      if (result) destination.replaceChildren(archiveLocation(result, courseId));
+      const p = share.progress;
+      meter.hidden = !share.busy || !!result || p?.stage !== 'slides';
+      if (!meter.hidden) { meter.max = p.total; meter.value = p.completed; }
+      start.textContent = share.busy ? ui('正在打包…', 'Preparing…') : result
+        ? ui('重新打包并下载', 'Rebuild and download') : ui('打包并下载 ZIP', 'Create and download ZIP');
+      status.classList.toggle('error-text', !!share.error);
+      const working = p?.stage === 'slides' ? ui('已处理课件 ', 'Slide decks processed ') + p.completed + '/' + p.total + ' · ' + p.file
+        : p?.stage === 'saving' ? ui('正在保存网页和压缩包…', 'Saving the website and ZIP…')
+        : ui('正在整理网页和课件原页…', 'Preparing the website and slide previews…');
+      status.textContent = share.error || (share.busy ? working
+        : result ? [humanSize(result.size), ui(result.chapters + ' 章', result.chapters + ' chapters'),
+          ui('原页预览 ' + result.images + '/' + result.pages, 'Slide previews ' + result.images + '/' + result.pages),
+          result.images < result.pages && ui('缺图页保留可提取的文字', 'Extracted text retained for missing previews'),
+          share.options.include_originals && ui('课件原件 ' + result.originals + ' 份', result.originals + ' original decks')].filter(Boolean).join(' · ') : '');
+    }
+    panel.append(section(ui('分享「' + currentCourse().name + '」', 'Share “' + currentCourse().name + '”'),
+      ui('将 ZIP 发给对方，完整解压后双击「双击打开.html」。无需联网或安装 Codex。',
+        'Send the ZIP. Extract all files and open 双击打开.html in a browser. No internet or Codex required.')),
+      el('p', { text: ui('包含已整理的章节、导图、重点、练习解析和课件原页预览。不会附带你的学习记录、私人答疑或登录信息。',
+        'Includes saved lessons, maps, key topics, exercises, answers and slide previews. Your progress, private Q&A and login details stay private.') }),
+      manifest.status === 'partial' && !manifest.review_only && notice(ui('本次仅分享已整理的内容。', 'Only completed content will be included.')),
+      extras, el('p', { class: 'small-text muted', text: ui('正文、题目和课件页可能包含原文或个人信息，请核对后再发送。', 'Check for private text or personal information in lessons, questions and slides before sharing.') }),
+      meter, el('div', { class: 'inline-row' }, start, status), destination);
+    share.sync = sync;
+    sync();
+    return { open, panel };
+  }
   function recordsPage() {
     const attempts = list(state.detail.attempts).slice().reverse(); const read = chapters().filter(c => hasRead(c.id)); const responses = list(state.detail.responses).slice().reverse(); const notes = list(state.detail.notes).slice().reverse();
     const bank = new Map(allQuestions().map(question => [question.id, question]));
@@ -3267,33 +4138,40 @@
         const result = attempt.result || attempt.status;
         const title = ({ right: t('答案核对通过'), correct: t('答案核对通过'), passed: t('答案核对通过'), wrong: t('需要回看与练习'), incorrect: t('需要回看与练习'), unsure: t('开放题 · 等待评阅'), review_required: t('开放题 · 等待评阅'), pending_review: t('开放题 · 等待评阅') }[result] || t('作答已保存'));
         history.append(el('div', { class: 'record-row' }, el('span', { class: 'record-dot' }), el('div', { class: 'record-body' },
-          el('h4', { text: title }), question && el('p', { text: plain(safeQuestionText(question)).slice(0, 110) }),
+          el('h4', { text: offline && result === 'unsure' ? t('作答已保存 · 参照解析自评') : title }), question && el('p', { text: plain(safeQuestionText(question)).slice(0, 110) }),
           el('p', { text: msg`你的作答：${plain(attempt.response).slice(0, 160)}` }),
           badge(attempt.independent ? t('独立作答') : t('借助提示 / 看过解析'), attempt.independent ? 'teal' : ''),
-          question && button(ui('回看题目', 'Open question'), () => jumpToPracticeQuestion(question), 'text small')),
+          question && practiceLink(question, ui('回看题目', 'Open question'), 'text small', attempt.id || attempt.at)),
           el('time', { text: dateLabel(attempt.at || attempt.created_at) })));
       }
     } else history.append(empty(t('暂无学习记录'), '', button(t('去学习章节'), () => navigate('chapters'), 'ghost small'), 'records'));
+    if (offline) return el('div', {}, heading(t('学习记录'), offline.progress.persistent
+      ? ui('进度仅保存在此浏览器。移动网页或清理浏览器数据后可能无法恢复。', 'Progress stays in this browser. Moving the files or clearing browser data may reset it.')
+      : ui('存储已被禁用，关闭页面后本次进度将丢失。', 'Storage is disabled. Progress will be lost when the page closes.')), history);
+    const share = shareControls();
     const exportAction = button(t('导出课程复习包'), event => {
       const control = event.currentTarget;
       return runCourseAction(control, async context => {
-        const result = await api('/api/export', { course_id: context.id, package_id: currentBundle()?.manifest?.id });
+        const result = await api('/api/export', { course_id: context.id, package_id: currentBundle()?.manifest?.id, save_local: true });
         if (context !== courseActionContext) return;
         state.exportResult = result;
-        toast(t('复习资料已经导出。'));
+        toast(result.save_error ? t(result.save_error) : t('复习资料已经导出。'), !!result.save_error);
         if (state.page === 'records' && state.searchResults === null) {
           const moveFocus = document.activeElement === control || document.activeElement === document.body;
           render();
           if (moveFocus) $('#export-result')?.focus();
         }
       });
-    }, 'primary', 'download');
+    }, 'secondary', 'download');
     let exportResult;
     if (state.exportResult) {
-      const output = state.exportResult; const files = output.files || output.file_paths || [];
-      exportResult = el('section', { id: 'export-result', class: 'card records-export', tabindex: -1, 'aria-label': t('导出完成') },
-        section(t('导出完成'), output.directory || t('文件已保存到本地课程空间'), output.download_url && button(t('下载压缩包'), e => busy(e.currentTarget, () => downloadExport(output.download_url)), 'secondary small', 'download')),
-        el('ul', {}, ...(Array.isArray(files) ? files : Object.keys(files)).map(file => el('li', { text: typeof file === 'string' ? file : file.name || file.path || plain(file) }))));
+      const output = state.exportResult;
+      const files = output.files || output.file_paths || [];
+      exportResult = el('section', { id: 'export-result', class: 'card records-export', tabindex: -1,
+        'aria-label': ui('课程复习包', 'Study package') },
+        archiveLocation(output, state.courseId),
+        el('details', { class: 'section-spacer' }, el('summary', { text: ui('复习包文件清单', 'Study package files') }),
+          el('ul', {}, ...(Array.isArray(files) ? files : Object.keys(files)).map(file => el('li', { text: typeof file === 'string' ? file : file.name || file.path || plain(file) })))));
     }
     const answerCard = el('section', { class: 'card notes-list' }, section(t('已完成的答疑'), msg`${responses.length} 条`));
     if (responses.length) answerCard.append(...responses.slice(0, 12).map(response => el('details', { class: 'section-spacer' }, el('summary', { text: response.request || (response.kind === 'review' ? t('开放题作答评阅') : t('课程答疑')) }), el('div', { class: 'solution' }, markdown(response.text || response.answer || response.response, { studyVisuals: response.kind === 'review' }), el('p', { class: 'subtle', text: dateLabel(response.at) })))));
@@ -3301,7 +4179,7 @@
     const noteCard = el('section', { class: 'card notes-list' }, section(t('学习笔记'), ''));
     if (notes.length) noteCard.append(...notes.slice(0, 10).map(note => el('div', { class: 'record-row' }, el('span', { class: 'record-dot' }), el('div', { class: 'record-body' }, markdown(typeof note === 'string' ? note : note.text || note.content || note.summary || note.note || note.title || t('学习记录'))), typeof note === 'object' && el('time', { text: dateLabel(note.at || note.created_at) }))));
     else noteCard.append(el('p', { class: 'small-text muted', text: t('暂无笔记。') }));
-    return el('div', {}, heading(t('学习记录与导出'), '', [exportAction]), exportResult,
+    return el('div', {}, heading(t('学习记录与导出'), '', [exportAction, share.open]), downloadDirectoryCard(), exportResult, share.panel,
       el('div', { class: 'grid-two' }, el('div', { class: 'stack' }, history, answerCard), noteCard));
   }
   async function downloadExport(path, filename) {
@@ -3392,18 +4270,18 @@
     const groups = areas.filter(([type]) => buckets[type].length).map(([type, label, glyph]) => el('section', { class: 'search-group', 'aria-labelledby': `search-${type}` },
       el('h2', { id: `search-${type}`, class: 'search-group-title' }, icon(glyph), label, el('span', { class: 'search-group-count', text: buckets[type].length })),
       ...buckets[type].map(result => {
-        const open = () => {
+        const open = event => {
           if (type === 'focus' && (result.focus_key || result.id)) jumpToFocus(result.focus_key || result.id);
           else if (type === 'question') {
             const question = allQuestions().find(item => item.id === (result.question_id || result.id));
-            if (question) jumpToPracticeQuestion(question);
-            else navigate('practice');
+            openPractice(event.currentTarget, question);
           } else navigate(type === 'focus' ? 'focus' : 'chapters', result.chapter_id);
         };
         const description = result.snippet || result.excerpt || result.text || result.content;
         const source = [result.source || result.filename, result.page && msg`第 ${result.page} 页`].filter(Boolean).join(' · ');
         const label = result.title || result.chapter_title || result.filename || t('相关课程内容');
-        return el('button', { class: 'search-result', type: 'button', onclick: open },
+        return el('button', { class: 'search-result', type: 'button', onclick: open,
+          'data-practice-link': type === 'question' && 'search:' + (result.question_id || result.id) },
           inline(el('span', { class: 'search-result-title' }), label, false),
           description && inline(el('span', { class: 'search-result-excerpt' }), description, false), source && el('small', { text: source }));
       })));
@@ -3414,11 +4292,13 @@
   // Bind delayed actions to the course selection that started them, even after A → B → A.
   let courseActionContext = null;
   function resetCourseActions(id) {
-    courseActionContext = { id, disclosures: new Map(), failedUploads: new Map(), uploading: new Set(), comparisonDrafts: new Map() };
+    state.practiceReturn = null;
+    courseActionContext = { id, disclosures: new Map(), skippedFiles: new Map(), failedUploads: new Map(), uploading: new Set(), comparisonDrafts: new Map() };
     state.materialPath = state.defaults.material_directory || '';
     state.fileKinds = {};
     state.consentJob = state.revokeCourse = null;
-    for (const selector of ['#consent-dialog', '#revoke-consent-dialog']) {
+    deleting = null;
+    for (const selector of ['#consent-dialog', '#revoke-consent-dialog', '#delete-course-dialog', '#purge-course-dialog', '#deleted-courses-dialog']) {
       const dialog = $(selector);
       setDialogPending(dialog, false);
       dialog.close();
@@ -3442,6 +4322,13 @@
     if (!job?.id || !context || job.course_id && job.course_id !== context.id || $('dialog[open]')) return;
     state.consentJob = { job, context };
     const scope = job.authorization || {};
+    const name = frameworkName(scope.framework);
+    $('#consent-title').textContent = ui('允许 ' + name + ' 处理本课程资料？', 'Allow ' + name + ' to process this course?');
+    const destination = { codex: 'Codex (OpenAI)', claude: ui('Claude Code 配置的服务', 'the provider configured in Claude Code'),
+      dsh: 'DeepSeek Harness (deepseek-official)' }[scope.framework || 'codex'];
+    $('#consent-description').textContent = ui('选中资料及必要学习记录将交给 ' + destination + ' 处理。',
+      'Selected materials and required study records will be sent to ' + destination + '.') +
+      (scope.framework === 'dsh' ? ui('此框架会在本机保留会话。', ' This framework saves local sessions.') : '');
     $('#consent-error').textContent = '';
     $('#consent-scope').replaceChildren(el('strong', { text: scope.course_name || currentCourse().name }), el('p', { text: msg`本次选中 ${scope.source_count ?? list(job.input_sources).length} 份资料及整理所需的学习记录。` }), el('ul', {}, ...list(scope.source_names || list(job.input_sources).map(source => source.filename)).map(name => el('li', { text: typeof name === 'string' ? name : plain(name) }))));
     $('#consent-dialog').showModal();
@@ -3468,7 +4355,7 @@
     const dialog = $('#consent-dialog');
     setDialogPending(dialog, true);
     try {
-      await api('/api/consent', { course_id: context.id, job_id: job.id, allow: true });
+      await api('/api/consent', { course_id: context.id, job_id: job.id, framework: job.authorization?.framework, allow: true });
       if (state.consentJob !== request) return;
       setDialogPending(dialog, false); dialog.close(); state.consentJob = null;
       toast(t('已允许处理本课程这些资料，自动 Agent 可以接单。')); await refreshCourse();
@@ -3506,6 +4393,278 @@
     $('#course-form-error').textContent = '';
     $('#course-dialog').showModal();
   }
+
+  const deleteDialog = $('#delete-course-dialog');
+  const binDialog = $('#deleted-courses-dialog');
+  const purgeDialog = $('#purge-course-dialog');
+  const storageDialog = $('#storage-dialog');
+  const cleanDialog = $('#storage-confirm-dialog');
+  let deleting = null, binRead = null, purging = null, storageRead = null, cleaning = null;
+  for (const dialog of [deleteDialog, binDialog, purgeDialog, storageDialog, cleanDialog]) {
+    dialog.addEventListener('cancel', event => {
+      if (dialog.getAttribute('aria-busy') === 'true') event.preventDefault();
+    });
+  }
+  async function afterCourseChange(removedId, restored = null) {
+    // Clear the old course immediately, including its reader, drafts and polling.
+    const previous = state.courses;
+    const position = previous.findIndex(c => c.id === removedId);
+    const available = previous.filter(c => !c.error && c.id !== removedId);
+    if (restored && !available.some(c => c.id === restored.id)) available.push(restored);
+    if (removedId && state.defaults.course_id === removedId) {
+      delete state.defaults.course_id;
+      delete state.defaults.material_directory;
+      delete state.defaults.recording_paths;
+    }
+    for (const key of ['course', 'chapter', 'practice', 'page']) launchParams.delete(key);
+    history.replaceState(null, '', location.pathname + (launchParams.size ? '?' + launchParams : ''));
+    state.courses = available;
+    state.page = 'overview';
+    remember('page', state.page);
+    const next = restored?.id || available[Math.min(Math.max(0, position), available.length - 1)]?.id || '';
+    const switching = chooseCourse(next);
+    const context = courseActionContext;
+    const results = await Promise.allSettled([switching, api('/api/courses')]);
+    if (courseActionContext !== context) return;
+    if (results[1].status === 'fulfilled') {
+      state.courses = list(results[1].value);
+      const valid = state.courses.filter(c => !c.error);
+      if (!valid.some(c => c.id === next) && (next || valid.length)) await chooseCourse(valid[0]?.id || '');
+      else syncWorkspaceHeader();
+    }
+    if (results[0].status === 'rejected') report(results[0].reason);
+    window.scrollTo({ top: 0, behavior: 'instant' });
+  }
+  function deletionBlocker() {
+    if (jobs().some(cancellableJob)) return t('本课程有未结束的任务，请先完成或取消任务。');
+    if (courseActionContext?.uploading.size) return t('请等文件添加完毕再删除课程。');
+    return '';
+  }
+  $('#delete-course').addEventListener('click', () => {
+    if ($('dialog[open]') || !state.detail || !state.courseId) return;
+    deleting = { context: courseActionContext, name: currentCourse().name };
+    $('#delete-course-name').textContent = deleting.name;
+    const blocked = deletionBlocker();
+    $('#delete-course-error').textContent = blocked;
+    $('#confirm-delete-course').disabled = !!blocked;
+    deleteDialog.showModal();
+  });
+  $('#cancel-delete-course').addEventListener('click', () => deleteDialog.close());
+  $('#confirm-delete-course').addEventListener('click', async event => {
+    const request = deleting;
+    if (!request || request.context !== courseActionContext || event.currentTarget.disabled) return;
+    const blocked = deletionBlocker();
+    if (blocked) { $('#delete-course-error').textContent = blocked; event.currentTarget.disabled = true; return; }
+    setDialogPending(deleteDialog, true);
+    try {
+      await api('/api/courses/delete', { course_id: request.context.id, name: request.name });
+      if (request.context !== courseActionContext) return;
+      deleteDialog.close();
+      await afterCourseChange(request.context.id);
+      toast(t('课程已删除，可从「已删除课程」恢复。'));
+    } catch (error) {
+      $('#delete-course-error').textContent = error.message;
+    } finally {
+      setDialogPending(deleteDialog, false);
+    }
+  });
+  async function restoreCourse(course) {
+    if (binDialog.getAttribute('aria-busy') === 'true') return;
+    setDialogPending(binDialog, true);
+    try {
+      const restored = await api('/api/courses/restore', { course_id: course.id });
+      binDialog.close();
+      await afterCourseChange(null, restored);
+      toast(t('课程已恢复。'));
+    } catch (error) {
+      $('#restore-course-error').textContent = error.message;
+    } finally {
+      setDialogPending(binDialog, false);
+    }
+  }
+  function forgetCourse(id) {
+    const prefix = '[' + JSON.stringify(id) + ',';
+    for (const map of [state.answerDrafts, state.chapterReadings]) {
+      for (const key of map.keys()) if (key.startsWith(prefix)) map.delete(key);
+    }
+    state.missingSlidesNotices.delete(id);
+    for (const path of slideImageCache.keys()) {
+      if (new URL(path, location.href).searchParams.get('course_id') === id) slideImageCache.delete(path);
+    }
+    try {
+      if (stored('course') === id) localStorage.removeItem('goodstudent_course');
+      for (const key of ['chapter_', 'source_scope_', 'map_chapter_', 'knowledge_view_']) {
+        localStorage.removeItem('goodstudent_' + key + id);
+      }
+      const keys = ['chapter_reading_', 'chapter_deck_', 'slide_nav_folded_', 'slide_outline_collapsed_'];
+      for (const key of Object.keys(localStorage)) {
+        if (keys.some(k => key.startsWith('goodstudent_' + k + prefix))) localStorage.removeItem(key);
+      }
+    } catch { /* Storage can be disabled in private windows. */ }
+  }
+  function confirmPurge(course) {
+    purging = course;
+    $('#purge-course-name').textContent = course.name;
+    $('#purge-course-error').textContent = '';
+    purgeDialog.showModal();
+  }
+  $('#cancel-purge-course').addEventListener('click', () => purgeDialog.close());
+  $('#confirm-purge-course').addEventListener('click', async event => {
+    if (!purging || event.currentTarget.disabled) return;
+    const course = purging;
+    setDialogPending(purgeDialog, true);
+    $('#purge-course-error').textContent = t('正在删除…');
+    try {
+      await api('/api/courses/purge', { course_id: course.id, name: course.name, deleted_at: course.deleted_at });
+      forgetCourse(course.id);
+      purgeDialog.close();
+      if (binDialog.open) {
+        await loadDeletedCourses();
+        $('#close-deleted-courses').focus();
+      }
+      toast(t('课程已彻底删除。'));
+    } catch (error) {
+      $('#purge-course-error').textContent = error.message;
+      if (binDialog.open) await loadDeletedCourses();
+    } finally {
+      setDialogPending(purgeDialog, false);
+    }
+  });
+  $('#close-deleted-courses').addEventListener('click', () => binDialog.close());
+  binDialog.addEventListener('close', () => { binRead?.abort(); binRead = null; });
+  $('#deleted-courses').addEventListener('click', () => {
+    if ($('dialog[open]')) return;
+    binDialog.showModal();
+    loadDeletedCourses();
+  });
+  async function loadDeletedCourses() {
+    binRead?.abort();
+    const reader = new AbortController();
+    binRead = reader;
+    const container = $('#deleted-course-list');
+    container.replaceChildren(el('div', { class: 'spinner' }));
+    $('#restore-course-error').textContent = '';
+    try {
+      const courses = list(await api('/api/courses/deleted', undefined, reader.signal));
+      if (reader !== binRead) return;
+      if (!courses.length) { container.textContent = t('暂无已删除课程'); return; }
+      container.replaceChildren(...courses.map(course =>
+        el('div', { class: 'deleted-course-row' },
+          el('div', { class: 'deleted-course-name' }, el('strong', { class: 'course-item-name', translate: 'no', text: course.name }),
+            el('small', { text: dateLabel(course.deleted_at) })),
+          el('div', { class: 'deleted-course-actions' },
+            !course.purging && button(t('恢复课程'), () => restoreCourse(course), 'secondary small restore-course'),
+            button(course.purging ? t('继续彻底删除') : t('彻底删除'), () => confirmPurge(course), 'danger small purge-course')))));
+    } catch (error) {
+      if (reader !== binRead) return;
+      container.replaceChildren();
+      $('#restore-course-error').textContent = error.message;
+    }
+  }
+  function space(bytes) {
+    const value = Number(bytes) || 0;
+    return value >= 1073741824 ? (value / 1073741824).toFixed(2) + ' GB'
+      : value >= 1048576 ? (value / 1048576).toFixed(1) + ' MB' : humanSize(value);
+  }
+  function storageRow(row, activeId, largest) {
+    const legacy = row.id === 'legacy';
+    const name = legacy ? t('旧版导入暂存') : row.name;
+    const summary = el('summary', {},
+      el('strong', { class: 'course-item-name', translate: 'no', text: row.deleted ? name + ui('（已删除）', ' (deleted)') : name }),
+      el('span', { class: 'storage-number', text: row.error ? '—' : space(row.total) }));
+    const panel = el('details', { class: 'storage-row', 'data-course-id': row.id, open: row.id === activeId }, summary);
+    if (row.error) { panel.append(el('p', { text: t(row.error) })); return panel; }
+    const line = el('span', { class: 'storage-meter', 'aria-hidden': 'true' }, el('span'));
+    line.firstChild.style.width = (100 * row.total / largest) + '%';
+    summary.append(line);
+    if (row.deleted) {
+      panel.append(el('p', { text: t('已删除 · 恢复后可清理') }));
+      return panel;
+    }
+    const labels = { cache: t('可再生缓存'), staging: t('导入暂存'), backups: t('历史备份'), duplicates: t('重复资料') };
+    const keys = legacy ? ['staging'] : Object.keys(labels);
+    const detail = legacy ? ui('旧版未按课程区分，仅清理与现有归档完全一致的文件。', 'Only exact matches to archived materials can be removed from older uploads.')
+      : [ui('资料 ', 'Materials ') + space(row.sources), ui('复习包 ', 'Study packs ') + space(row.packages),
+        t('导入暂存') + ' ' + space(row.staging_total), t('历史备份') + ' ' + space(row.backups_total)].join(' · ');
+    const options = el('div', { class: 'storage-choices' });
+    const selected = () => [...options.querySelectorAll('input:checked')].map(input => input.value);
+    const sizeOf = items => items.reduce((total, kind) => total + row[kind], 0);
+    const action = button(t('清理所选'), () => {
+      const kinds = selected();
+      if (!kinds.length || row.busy) return;
+      cleaning = { course_id: row.id, kinds };
+      $('#storage-target').textContent = name;
+      $('#storage-items').textContent = kinds.map(key => labels[key]).join(ui('、', ', ')) + ' · ' + space(sizeOf(kinds));
+      $('#storage-clean-error').textContent = '';
+      cleanDialog.showModal();
+    }, 'primary small storage-clean');
+    action.disabled = true;
+    for (const kind of keys) {
+      const disabled = row.busy || !(row[kind] > 0);
+      options.append(el('label', { class: disabled ? 'unavailable' : '' },
+        el('input', { type: 'checkbox', value: kind, disabled }),
+        el('span', { text: labels[kind] }), el('span', { class: 'storage-number', text: space(row[kind]) })));
+    }
+    options.addEventListener('change', () => {
+      const kinds = selected();
+      action.disabled = !kinds.length;
+      action.textContent = t('清理所选') + (kinds.length ? ' · ' + space(sizeOf(kinds)) : '');
+    });
+    const hint = row.busy ? t('有任务未结束，暂时不能清理。') : legacy ? ''
+      : row.duplicates ? ui('重复资料仅合并存储，各课程仍可独立打开。下方为可回收空间。', 'Duplicate files share storage. Each course keeps its own copy reference. Reclaimable space is shown below.')
+      : ui('下方仅列可回收空间。含独有内容的备份会保留。', 'Only reclaimable space is shown below. Backups with unique data are kept.');
+    panel.append(el('p', { text: detail }), el('p', { text: hint }), options, el('div', { class: 'storage-actions' }, action));
+    return panel;
+  }
+  async function loadStorage(activeId = state.courseId, result = '') {
+    storageRead?.abort();
+    const reader = new AbortController();
+    storageRead = reader;
+    const container = $('#storage-list'), status = $('#storage-status');
+    status.textContent = t('正在统计空间占用…');
+    container.replaceChildren(el('div', { class: 'spinner' }));
+    try {
+      const report = await api('/api/storage', undefined, reader.signal);
+      if (reader !== storageRead) return;
+      const rows = list(report.courses).sort((a, b) => (b.total || 0) - (a.total || 0));
+      if (report.legacy?.staging_total) rows.push({ id: 'legacy', total: report.legacy.staging_total, ...report.legacy });
+      const largest = Math.max(1, ...rows.map(row => row.total || 0));
+      const total = rows.reduce((sum, row) => sum + (row.total || 0) - (row.shared || 0), 0);
+      const shared = rows.some(row => row.shared);
+      status.textContent = result + (rows.length ? ui('总占用 ', 'Total used ') + space(total) : t('暂无课程'))
+        + (shared ? ui(' · 共享资料只计一次', ' · Shared files counted once') : '');
+      const opened = rows.some(r => r.id === activeId) ? activeId : rows[0]?.id;
+      container.replaceChildren(...rows.map(row => storageRow(row, opened, largest)));
+      if (result) container.querySelector('details[open] summary')?.focus();
+    } catch (error) {
+      if (reader !== storageRead) return;
+      container.replaceChildren();
+      status.textContent = result + error.message;
+    }
+  }
+  $('#storage-manager').addEventListener('click', () => {
+    if ($('dialog[open]')) return;
+    storageDialog.showModal();
+    loadStorage();
+  });
+  $('#close-storage').addEventListener('click', () => storageDialog.close());
+  storageDialog.addEventListener('close', () => { storageRead?.abort(); storageRead = null; });
+  $('#cancel-storage-clean').addEventListener('click', () => cleanDialog.close());
+  $('#confirm-storage-clean').addEventListener('click', async event => {
+    if (!cleaning || event.currentTarget.disabled) return;
+    const selection = cleaning;
+    setDialogPending(cleanDialog, true);
+    $('#storage-clean-error').textContent = t('正在清理…');
+    try {
+      const result = await api('/api/storage/clean', selection);
+      cleanDialog.close();
+      loadStorage(selection.course_id, ui('已释放 ', 'Freed ') + space(result.freed) + ' · ');
+    } catch (error) {
+      $('#storage-clean-error').textContent = error.message;
+    } finally {
+      setDialogPending(cleanDialog, false);
+    }
+  });
   $('#sidebar-toggle').addEventListener('click', () => { toggleFold('sidebar'); syncSidebar(); });
   syncSidebar();
   $('#new-course').addEventListener('click', openCourseDialog);
@@ -3543,7 +4702,7 @@
   $('#search-form').addEventListener('submit', e => { e.preventDefault(); searchCourse($('#global-search').value); });
   $('#global-search').addEventListener('input', cancelSearch);
   $('.brand').addEventListener('click', e => { e.preventDefault(); navigate('overview'); });
-  function refreshVisibleCourse() { if (state.detail && !document.hidden) refreshCourse({ quiet: true, activityOnly: true }); }
+  function refreshVisibleCourse() { if (!offline && state.detail && !document.hidden) refreshCourse({ quiet: true, activityOnly: true }); }
   window.addEventListener('focus', refreshVisibleCourse);
   document.addEventListener('visibilitychange', () => {
     if (document.hidden) { stopPlayingFlow?.(); clearTimeout(state.poll); }
@@ -3557,7 +4716,7 @@
   });
 
   async function initialize() {
-    if (!state.token) { render(); setConnection('需要从本地启动器重新打开'); return; }
+    if (!offline && !state.token) { render(); setConnection('需要从本地启动器重新打开'); return; }
     try {
       const results = await Promise.allSettled([api('/api/courses'), api('/api/defaults')]);
       if (results[0].status === 'rejected') throw results[0].reason;
@@ -3582,6 +4741,16 @@
       $('#main').replaceChildren(el('div', { class: 'no-auth card' }, empty(t('学习空间暂时没有连接上'), error.message || t('请确认本地启动器仍在运行，然后重新连接。'), button(t('重新连接'), initialize, 'primary'))));
     }
   }
+  const supplements = window.workbenchSupplements({
+    el, list, button, badge, field, markdown, readingTable, studyFlow, refs, url, api, state, toast, busy,
+    context: () => courseActionContext, currentBundle, chapters, chapterMode, focusKey, allQuestions, practiceLink,
+    runCourseAction, refreshCourse, maybeOpenConsent, dateLabel, navigate,
+  });
+  const codeLibrary = window.workbenchCodeLibrary({
+    handleSkipped,
+    el, button, ui, state, api, url, context: () => courseActionContext, refreshCourse, runCourseAction,
+    maybeOpenConsent, toast, supplements, currentBundle, chapterMode, markdown, cancelJobButton, updateScopeSummary,
+  });
   if (state.token) window.workbenchDictation?.setup(() => state.token, toast);
   const studyReader = window.workbenchStudyLanguage.start(api, () => state.detail?.course?.id === state.courseId ? state.courseId : '');
   initialize();

@@ -278,13 +278,16 @@ class AutoRunnerTest(unittest.TestCase):
         self.assertNotIn("lease_token", final)
         self.assertEqual(final["error_details"]["filename"], "runner.log")
 
-    def test_child_uses_workspace_write_without_configuration_or_credential_bypass_flags(self):
+    def test_child_only_overrides_model_and_effort_without_credential_bypass_flags(self):
         job = self.job()
         with patch("good_student.runner.subprocess.Popen", return_value=_Child(code=1)) as popen:
             self.runner.run_job(job)
         command = popen.call_args.args[0]
         self.assertEqual(command[command.index("--sandbox") + 1], "workspace-write")
-        forbidden = {"--dangerously-bypass-approvals-and-sandbox", "--yolo", "--config", "-c", "--profile",
+        self.assertEqual(command.count('--model'), 1)
+        self.assertEqual(command.count('-c'), 1)
+        self.assertRegex(command[command.index('-c') + 1], r'^model_reasoning_effort="(minimal|low|medium|high|xhigh|max|ultra)"$')
+        forbidden = {"--dangerously-bypass-approvals-and-sandbox", "--yolo", "--config", "--profile",
                      "--full-auto", "danger-full-access"}
         self.assertFalse(forbidden.intersection(command))
         self.assertNotIn("login", command)
@@ -392,11 +395,18 @@ class AutoRunnerTest(unittest.TestCase):
 
     def test_automatic_slide_explanation_uses_a_structured_response_and_real_numbers(self):
         from good_student.slide_analysis import read_guided_deck
+        from good_student import model_policy
 
         job = self._slide_case = self.slide_job()
         calls = []
-        with patch('good_student.runner.subprocess.Popen', side_effect=self.model_response(calls)):
+        models = {'test-slides': ['low', 'high']}
+        with patch.object(model_policy, 'catalogue', return_value=models), \
+             patch('good_student.runner.subprocess.Popen', side_effect=self.model_response(calls)) as popen:
             self.runner.run_job(job)
+        command = popen.call_args.args[0]
+        self.assertEqual(command[command.index('--model') + 1], 'test-slides')
+        self.assertIn('model_reasoning_effort="high"', command)
+        self.assertIn('web_search="disabled"', command)
         self.assertEqual(len(calls), 1)
         prompt, pages = calls[0]
         self.assertIn('English', prompt)
@@ -409,6 +419,65 @@ class AutoRunnerTest(unittest.TestCase):
         self.assertIn('| ▶ Step | Queue |\n| --- | --- |', result['text'])
         log = self.service.store.contained(self.cid, f"jobs/{job['id']}/runner.log")
         self.assertEqual(json.loads(log.read_text('utf-8'))['usage']['input_tokens'], 1200)
+
+    def _check_alternative_slide_cli(self, framework):
+        import sys
+        from good_student import model_policy
+        from good_student.consents import ConsentManager
+        from good_student.slide_analysis import read_guided_deck
+
+        job = self.slide_job()
+        store = self.service.store
+        model_policy.save(store, model_policy.describe(store)['frameworks'][framework]['defaults'])
+        ConsentManager(self.service).grant(self.cid, job['id'], framework)
+        # Exercise a real pipe, working directory, overlay lifetime and output file without a model.
+        script = self.root / 'fake_cli.py'
+        script.write_text("""
+import json, sys
+from pathlib import Path
+if '--version' in sys.argv:
+    sys.exit(0)
+prompt = sys.stdin.buffer.read().decode('utf-8')
+assert 'JSON object' in prompt
+assert json.loads(prompt.splitlines()[-1])[0][0] == 3
+assert '--sandbox' not in sys.argv
+if '--profile' in sys.argv:
+    patch = Path(sys.argv[sys.argv.index('--patch') + 1])
+    config, = json.loads(patch.read_text(encoding='utf-8'))
+    assert config['id'] == 'agent-default-model'
+    assert config['config'] == {'model': 'deepseek-v4-pro', 'reasoningEffort': 'high', 'provider': 'deepseek-official'}
+    assert 'headless' in sys.argv and 'read-only' in sys.argv
+    Path(__file__).with_suffix('.path').write_text(str(patch), encoding='utf-8')
+else:
+    assert sys.argv[1:6] == ['-p', '--model', 'opus', '--effort', 'high']
+    assert sys.argv[sys.argv.index('--tools') + 1] == ''
+    assert '--strict-mcp-config' in sys.argv and '--no-session-persistence' in sys.argv
+print('private diagnostics', file=sys.stderr)
+print('```json')
+print(json.dumps({'guided': [{'start':3, 'end':6, 'title':'A worked case',
+  'text':'A stack returns its last element first. Push 1 and 2, then pop 2 before 1.'}], 'skipped':[]}))
+print('```')
+""", encoding='utf-8')
+        with patch('good_student.agent_backends.locate', return_value=[sys.executable, '-B', str(script)]), \
+                patch.object(self.runner, '_slide_tool_options', side_effect=AssertionError('unexpected Codex probe')):
+            self.assertTrue(self.runner.probe())
+            self.runner.run_job(job)
+        saved = self.runner.jobs.read(self.cid, job['id'])
+        self.assertEqual(saved['status'], 'completed', saved.get('error'))
+        self.assertEqual(saved['model_runs'][0]['framework'], framework)
+        self.assertEqual(saved['progress']['completed'], 4)
+        row, = read_guided_deck(self.service, self.cid, job['source_ids'][0])
+        self.assertEqual((row['start'], row['end']), (3, 6))
+        self.assertNotIn('private diagnostics', (self.marker(job['id']).parent / 'runner.log').read_text())
+        if framework == 'dsh':
+            overlay = Path(script.with_suffix('.path').read_text(encoding='utf-8'))
+            self.assertFalse(overlay.exists())
+
+    def test_claude_slide_cli(self):
+        self._check_alternative_slide_cli('claude')
+
+    def test_dsh_slide_cli(self):
+        self._check_alternative_slide_cli('dsh')
 
     def test_automatic_slide_explanation_reuses_saved_batches_after_failure(self):
         from good_student.slide_analysis import read_guided_deck

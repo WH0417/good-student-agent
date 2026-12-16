@@ -98,6 +98,23 @@ def build_knowledge(sources: dict, focus: dict) -> dict:
         if source.get("status") in ("pending", "failed"):
             continue
         filename = source.get("filename") or source_id
+        if source.get('kind') == 'code':
+            for segment in source.get('segments', []):
+                reference = {'source_id': source_id, 'filename': filename, 'locator': segment['locator']}
+                node = _add_topic(topics, segment['topic_title'], '', reference)
+                # Code is cited by location. Avoid duplicating entire programs in
+                # the shared, free-text topic summary or normalizing indentation.
+                node['content_type'] = 'code'
+            continue
+        if source.get('kind') in _CLASSROOM_KINDS and source.get('segments'):
+            # A raw transcript is not a chapter. Keep a traceable evidence node
+            # without indexing unreviewed remarks as knowledge or exam topics.
+            from .classroom import record_title
+            reference = {'source_id': source_id, 'filename': filename,
+                         'locator': source['segments'][0].get('locator') or {}}
+            node = _add_topic(topics, record_title(source), '', reference)
+            node['content_type'] = 'classroom'
+            continue
         for page in source.get("pages", []):
             text = str(page.get("text") or "")
             locator = {}
@@ -139,6 +156,10 @@ def build_knowledge(sources: dict, focus: dict) -> dict:
 
 def _locator_text(locator: dict) -> str:
     pieces = []
+    if locator.get('cell') is not None:
+        pieces.append('第 %s 个单元格' % locator['cell'])
+    if locator.get('line_end') is not None:
+        pieces.append('第 %s–%s 行' % (locator['line'], locator['line_end']))
     if locator.get("page") is not None:
         pieces.append("第 %s 页" % locator["page"])
     if locator.get("slide") is not None:
@@ -197,8 +218,8 @@ def make_mindmap(topics: dict, focus: dict) -> str:
     return "\n".join(lines) + "\n"
 
 
-_CLASSROOM_KINDS = {"audio", "transcript", "summary"}
-_MATERIAL_KINDS = {"material", "textbook", "syllabus", "scope", "exam_scope"}
+_CLASSROOM_KINDS = {"audio", "transcript", "summary", "classroom"}
+_MATERIAL_KINDS = {"material", "textbook", "syllabus", "scope", "exam_scope", "code"}
 _QUESTION_KINDS = {"exam", "exercise", "solution"}
 
 
@@ -210,7 +231,7 @@ def compute_coverage(state: dict) -> dict:
     """
     sources = state.get("sources") or {}
     counts = {
-        "audio": 0, "transcript": 0, "summary": 0,
+        "audio": 0, "transcript": 0, "summary": 0, "classroom": 0,
         "material": 0, "questions": 0, "incomplete": 0,
     }
     usable_materials = 0
@@ -231,7 +252,7 @@ def compute_coverage(state: dict) -> dict:
             usable_questions += int(usable)
         if source.get("status", "complete") != "complete":
             counts["incomplete"] += 1
-    has_classroom = any(counts[key] for key in ("audio", "transcript", "summary"))
+    has_classroom = any(counts[key] for key in _CLASSROOM_KINDS)
     if usable_materials:
         basis = "course_materials"
         summary = "按课件、教材或考试范围复习，现有课堂记录用于补充；没有录音的章节也照常复习。"

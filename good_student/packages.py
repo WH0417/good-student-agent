@@ -106,10 +106,20 @@ def _position(locator):
     labels = (("page", "第{}页"), ("slide", "第{}张幻灯片"),
               ("text_block", "文本块{}"), ("paragraph", "第{}段"))
     parts = [template.format(locator[key]) for key, template in labels if locator.get(key) is not None]
+    if locator.get("cell"):
+        parts.append(f"第{locator['cell']}个单元格")
+    if locator.get("line"):
+        last = locator.get("line_end")
+        suffix = f"–{last}" if last and last != locator["line"] else ""
+        parts.append(f"第{locator['line']}{suffix}行")
     for key in ("timestamp", "time_start", "start"):
         if locator.get(key) is not None:
             value = locator[key]
-            parts.append(f"时间{value}" + ("秒" if isinstance(value, (int, float)) else ""))
+            end = locator.get("end", locator.get("time_end"))
+            if end is not None:
+                value = locator.get("start", value)
+            duration = f"{value}–{end}" if end is not None else str(value)
+            parts.append(f"时间{duration}" + ("秒" if isinstance(value, (int, float)) else ""))
             break
     return "，".join(parts) or "未提供细分位置"
 
@@ -191,15 +201,16 @@ class PackageManager:
         if any(sid not in state["sources"] for sid in source_ids):
             raise DataError("选定资料不属于当前课程")
         scope = job.get('settings', {}).get('exam_exclusions', '')
+        has_scope = bool(scope or job.get('teacher_exclusions'))
         materials = material_chapters(self.store, course_id, state, source_ids)
         original_ids = [qid for qid, q in state['questions'].items()
                         if q.get('origin') != 'ai_generated' and q.get('source_id') in source_ids]
         def checked(ids, allowed):
-            return excluded_ids([] if ids is None else ids, allowed, scope)
+            return excluded_ids([] if ids is None else ids, allowed, has_scope)
         omitted_chapters = checked(excluded_chapter_ids, {m['id'] for m in materials})
         omitted_questions = checked(excluded_question_ids, set(original_ids))
         omitted_focus = checked(excluded_focus_ids, {f['id'] for f in self._current_focus(state, set(source_ids))})
-        if not isinstance(chapters, list) or (not chapters and not scope):
+        if not isinstance(chapters, list) or (not chapters and not has_scope):
             raise DataError("请先列出本次需要生成的章节")
         plans, seen = [], set()
         for chapter in chapters:
@@ -238,7 +249,14 @@ class PackageManager:
                     "status": "building", "chapters": plans, "source_ids": source_ids, "comparisons_ready": False,
                     "input_sources": snapshots, "created_at": now(), "updated_at": now(), "warnings": [],
                     "original_question_ids": [qid for qid in original_ids if qid not in omitted_questions]}
-        if scope:
+        settings = job.get("settings", {})
+        if settings.get("study_locale"):
+            manifest["study_locale"] = settings["study_locale"]
+        if settings.get("classroom_previous_id"):
+            previous = self._manifest(course_id, settings["classroom_previous_id"])
+            if previous.get("published_at") and set(previous["source_ids"]).intersection(source_ids):
+                manifest["inherited_package_ids"] = [previous["id"], *previous.get("inherited_package_ids", [])]
+        if has_scope:
             scoped_out = {sid for material in materials if material['id'] in omitted_chapters for sid in material['source_ids']}
             scoped_out.update(q['source_id'] for qid, q in state['questions'].items() if qid in omitted_questions
                               and state['sources'][q['source_id']].get('kind') in ('exam', 'exercise'))
@@ -271,6 +289,18 @@ class PackageManager:
             locator = ref.get("locator")
             if not isinstance(locator, dict) or not locator:
                 raise DataError("资料出处需要实际页面、段落或时间戳")
+            if source.get("kind") == "code":
+                from .code_sources import code_excerpt
+                if set(locator).difference(("cell", "line", "line_end")):
+                    raise DataError("代码出处应使用原文件的行号或 Notebook 单元格")
+                original = code_excerpt(source, locator)
+                checked = dict(deepcopy(ref), filename=source.get("relative_path") or source["filename"])
+                if "quote" in checked:
+                    checked["quote"] = original
+                result.append(checked)
+                continue
+            if "cell" in locator or "line_end" in locator:
+                raise DataError("此资料没有代码单元格或行范围")
             known = [p.get("number") for p in source.get("pages", [])]
             for kind in ("page", "slide", "text_block"):
                 if kind in locator and locator[kind] not in known:
@@ -357,7 +387,7 @@ class PackageManager:
             sid = question.get('answer_source_id') or question.get('source_id')
             position = question.get('answer_source') or question.get('source') or {}
             locator = {k: v for k, v in position.items() if k in
-                       ('page', 'slide', 'text_block', 'paragraph', 'timestamp', 'time_start')}
+                       ('page', 'slide', 'text_block', 'paragraph', 'timestamp', 'time_start', 'line', 'line_end', 'cell')}
             kind = state['sources'].get(sid, {}).get('location_type')
             if 'page' in locator and kind in ('slide', 'text_block'):
                 locator[kind] = locator.pop('page')
@@ -716,36 +746,47 @@ class PackageManager:
         manifest = self._manifest(course_id, package_id)
         chapters = self._read_chapters(course_id, manifest, state=state)
         directory = self._directory(course_id, package_id)
+        extra = []
+        if manifest.get("classroom_ready"):
+            from .classroom_package import _read_json
+            extra = _read_json(directory / "classroom.json")["questions"]
         atomic_json(directory / "outline.json", [{k: c[k] for k in ("id", "title", "status", "source_ids")}
                                                 for c in manifest["chapters"]])
         atomic_json(directory / "practice.json", [dict(q, chapter_id=c["id"], chapter_title=c["title"])
-                                                 for c in chapters for q in c["questions"]])
+                                                 for c in chapters for q in c["questions"]] + extra)
         atomic_json(directory / "index.json", [{"chapter_id": c["id"], "title": c["title"],
                                                "text": "\n".join([c["summary"], c["explanation"], *c["pitfalls"],
                                                                     *[q["question"] for q in c["questions"]]])}
                                               for c in chapters])
 
+    @staticmethod
+    def _source_issues(manifest, chapters, state):
+        """Keep file identities even when two inputs share a display name."""
+        covered = {ref["source_id"] for c in chapters for ref in c["source_refs"]}
+        covered.update(manifest.get("processed_source_ids", []))
+        for item in manifest["input_sources"]:
+            if item["id"] in manifest.get('excluded_source_ids', []):
+                continue
+            name = item.get("filename") or item["id"]
+            ref = {"source_id": item["id"], "filename": name}
+            source = state["sources"].get(item["id"])
+            if not source or source.get("sha256") != item.get("sha256"):
+                yield {**ref, "kind": "changed", "message": f"资料版本已变化：{name}"}
+            elif source.get("status") != "complete":
+                message = f"资料未完整处理：{source.get('filename')}（{source.get('status')}）"
+                # Legacy decks can have readable page text with diagrams left in the original.
+                review = source.get("status") == "partial" and source.get("location_type") == "slide" and source.get("segments")
+                yield {**ref, "kind": "review" if review else "incomplete", "message": message}
+            if item["id"] not in covered:
+                yield {**ref, "kind": "unlinked", "message": f"尚无章节覆盖：{name}"}
+
     def _publication_gaps(self, course_id, manifest, chapters, state=None):
         state = self.store.read(course_id) if state is None else state
         gaps = []
         caveats = []
-        covered = {ref["source_id"] for c in chapters for ref in c["source_refs"]}
-        for item in manifest["input_sources"]:
-            if item["id"] in manifest.get('excluded_source_ids', []):
-                continue
-            source = state["sources"].get(item["id"])
-            if not source or source.get("sha256") != item.get("sha256"):
-                gaps.append(f"资料版本已变化：{item.get('filename') or item['id']}")
-            elif source.get("status") != "complete":
-                message = f"资料未完整处理：{source.get('filename')}（{source.get('status')}）"
-                if (source.get("status") == "partial" and source.get("location_type") == "slide"
-                        and source.get("segments")):
-                    # Legacy decks can have readable page text with diagrams left in the original.
-                    caveats.append(message)
-                else:
-                    gaps.append(message)
-            if item["id"] not in covered:
-                gaps.append(f"尚无章节覆盖：{item.get('filename') or item['id']}")
+        for issue in self._source_issues(manifest, chapters, state):
+            target = caveats if issue["kind"] == "review" else gaps
+            target.append(issue["message"])
         for plan in manifest["chapters"]:
             if plan["status"] != "complete":
                 gaps.append(f"章节未完成：{plan['title']}")
@@ -781,6 +822,10 @@ class PackageManager:
                 if partial:
                     raise DataError("已发布的完整复习包不可改为部分完成")
                 return manifest
+            if manifest.get("incremental_from"):
+                latest = self.selected_manifest(course_id, preview=True)
+                if not latest or latest["id"] != manifest["incremental_from"]:
+                    raise DataError("当前课程已有新版本，请重新提交增量内容")
             chapters = self._read_chapters(course_id, manifest)
             gaps, review_only = self._publication_gaps(course_id, manifest, chapters)
             if not partial and gaps:
@@ -790,10 +835,15 @@ class PackageManager:
             manifest.update(status="partial" if gaps or partial else "complete", warnings=gaps, review_only=review_only,
                             updated_at=now(), published_at=now())
             self._write_indexes(course_id, package_id)
+            if manifest.get("classroom_ready"):
+                from .classroom_package import publish_classroom
+                publish_classroom(self, course_id, manifest)
             atomic_json(self._directory(course_id, package_id) / "manifest.json", manifest)
             # Partial previews never replace a previously verified complete package.
             if manifest["status"] == "complete":
                 atomic_json(self._root(course_id) / "current.json", {"package_id": package_id, "updated_at": now()})
+            if manifest.get("incremental_from"):
+                atomic_json(self._root(course_id) / "latest.json", {"package_id": package_id, "updated_at": now()})
             return manifest
 
     def selected_manifest(self, course_id, package_id=None, preview=False):
@@ -860,12 +910,18 @@ class PackageManager:
             exam_status = 'missing'
         manifest['chapters'] = self.chapter_directory(course_id, state, manifest, chapters)
         from .comparison_requests import comparison_items
-        return {"manifest": manifest, "chapters": chapters, "overview": read_text("overview.md"),
+        bundle = {"manifest": manifest, "chapters": chapters, "overview": read_text("overview.md"),
                 "comparisons": comparison_items(self, course_id, manifest),
                 "mindmap": read_text("mindmap.mmd"), "focus": focus, "practice": practice,
                 "mock_exam": exam, "mock_exam_status": exam_status,
                 "focus_methods": [dict(method, chapter_id=c["id"], chapter_title=c["title"])
                                   for c in chapters for method in c.get("focus_methods", [])]}
+        if manifest["status"] == "partial":
+            bundle["source_issues"] = list(self._source_issues(manifest, chapters, state))
+        if manifest.get("classroom_ready"):
+            from .classroom_package import attach_classroom
+            attach_classroom(self, course_id, state, bundle)
+        return bundle
 
     def search(self, course_id, query, package_id=None):
         query = _text(query, "搜索词")
@@ -877,7 +933,9 @@ class PackageManager:
         for chapter in package["chapters"]:
             text = "\n".join((chapter["summary"], chapter["explanation"], *chapter["pitfalls"],
                                *[e["question"] + "\n" + e["solution"] for e in chapter["examples"]],
-                               *[q["question"] for q in chapter["questions"]]))
+                               *[q["question"] for q in chapter["questions"]],
+                               *[item["topic"] + "\n" + item["text"] for item in package.get("classroom", {}).get("items", [])
+                                 if chapter["id"] in item.get("chapter_ids", [])]))
             haystack = (chapter["title"] + "\n" + text).casefold()
             if not all(token in haystack for token in tokens):
                 continue
@@ -1021,6 +1079,7 @@ class PackageManager:
 
     def export(self, course_id, package_id=None):
         from .focus_suggestions import focus_cards, listed_focus
+        from .classroom_package import filter_focus, classroom_markdown
 
         package = self.read(course_id, package_id)
         if package is None:
@@ -1029,8 +1088,12 @@ class PackageManager:
         state = self.store.read(course_id)
         exported_at = now()
         current_focus = self._current_focus(state, set(manifest["source_ids"]))
-        current_focus = [f for f in focus_cards(state, package, current_focus).values()
+        current_focus.extend(f for f in state['focus'].values() if f.get('status', 'active') != 'active')
+        cards = filter_focus(focus_cards(state, package, current_focus), package)
+        allowed_focus = {f["id"] for f in current_focus}
+        current_focus = [f for f in cards.values()
                          if listed_focus(f) and f.get("status", "active") == "active"
+                         and (f["id"] in allowed_focus or f.get("classroom_item_id") or f.get("source_type") == "agent_inferred")
                          and f.get('id') not in manifest.get('excluded_focus_ids', [])]
         export_id = "package_export_" + uuid.uuid4().hex[:12]
         directory = self.store.contained(course_id, f"exports/{export_id}")
@@ -1040,6 +1103,8 @@ class PackageManager:
             notice = "# 本次资料部分完成\n\n" + "\n".join(f"- {w}" for w in manifest["warnings"]) + "\n\n"
         _atomic_text(directory / "overview.md", notice + package["overview"])
         _atomic_text(directory / "mindmap.mmd", package["mindmap"])
+        if package.get("classroom", {}).get("items"):
+            _atomic_text(directory / "classroom.md", classroom_markdown(package))
         if package["comparisons"]:
             _atomic_text(directory / "comparisons.md", _comparisons_markdown(package["comparisons"]))
         for chapter in package["chapters"]:
@@ -1078,7 +1143,8 @@ class PackageManager:
             label = "AI生成练习" if q.get("origin") == "ai_generated" else "原题"
             source_names = []
             for sid in sorted(_sources(q)):
-                refs = [ref for ref in chapter_refs.get(q["chapter_id"], []) if ref["source_id"] == sid]
+                refs = [ref for ref in (q.get("question_source", {}).get("refs") or chapter_refs.get(q["chapter_id"], []))
+                        if ref["source_id"] == sid]
                 source_names.append((filenames.get(sid) or "课程资料") +
                                     ("（" + "；".join(_position(ref["locator"]) for ref in refs) + "）" if refs else ""))
             source_names = "、".join(source_names)

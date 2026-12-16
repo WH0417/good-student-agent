@@ -46,6 +46,292 @@ class StudyLanguageWebTest(unittest.TestCase):
           window.calls = [];
         }""")
 
+    def _open_supplement_course(self, page="chapters", mode="high", locale="zh-CN", library=None):
+        web = Path(__file__).resolve().parents[1] / "web"
+        course = {"id": "demo", "name": "大数据", "mode": mode}
+        chapter = {"id": "ch", "title": "词频统计", "summary": "数次数", "explanation": "以单词为键。",
+                   "chapter_kind": "material", "source_ids": ["slides"], "mindmap": "词频统计"}
+        note_ref = {"source_id": "note", "filename": "课堂记录.txt", "locator": {"paragraph": 7},
+                    "quote": "第一个词要从 0 开始。"}
+        code_ref = {"source_id": "nb", "filename": "counts.ipynb", "locator": {"line": 2, "line_end": 5, "cell": 4}}
+        snippet = "counts = {}\nfor word in words:\n    counts[word] = counts.get(word, 0) + 1\n# 中文注释 <svg onload=alert(0)>"
+        code = {"id": "c01", "kind": "code", "topic": "WordCount", "language": "Python", "snippet": snippet,
+                "text": "先取旧值，缺省时为零。", "brief": "按单词累加", "conditions": "输入 a a",
+                "pitfall": "不能在循环内初始化。", "chapter_ids": ["ch"], "source_refs": [code_ref], "question_ids": ["q"],
+                "steps": [{"label": "初始化", "line": 2, "state": "{}"}, {"label": "第一次", "line": 4, "state": "{a:1}"}]}
+        note = {"id": "lesson", "kind": "tip", "topic": "首次计数", "text": "必须提供初始值。",
+                "brief": "注意初值", "source_refs": [note_ref], "chapter_ids": ["ch"], "code_ids": ["c01"],
+                "page_refs": [{"source_id": "slides", "page": 4}], "question_ids": ["q"]}
+        pending = dict(note, id="pending", reason="来源为转述", topic="考试范围", text="不考初始值")
+        exercise = {"id": "q", "origin": "ai_generated", "type": "open", "question": "写出计数过程。",
+                    "answer": "给出初值", "explanation": "再加一。", "source_refs": [code_ref], "answer_source_refs": [code_ref]}
+        package = {"manifest": {"id": "pkg1", "source_ids": ["note", "nb", "slides"], "chapters": [chapter]},
+                   "chapters": [chapter], "classroom": {"items": [code, note], "candidates": [pending]}, "practice": [exercise]}
+        detail = {"course": course, "package": package, "sources": [{"id": "nb", "filename": "counts.ipynb", "kind": "code"}]}
+        if library:
+            detail["code_library"] = library
+        deck = {"source_id": "slides", "filename": "WordCount.pdf", "format": "pdf", "guidance_ready": True,
+                "guided": [{"start": 3, "end": 4, "title": "计数", "text": "首先明确键和值。"}],
+                "pages": [{"number": n, "source_text": "内容"} for n in (3, 4)]}
+        requests = []
+        self.browser_errors = []
+        self.page.on("pageerror", lambda error: self.browser_errors.append(str(error)))
+
+        def respond(route):
+            url = urlsplit(route.request.url)
+            if not url.path.startswith("/api/"):
+                return route.fulfill(path=str(web / (url.path.lstrip("/") or "index.html")))
+            data = {"/api/courses": [course], "/api/course": detail, "/api/defaults": {}, "/api/reveal": exercise,
+                    "/api/chapter-insights": {"slides": {"status": "ready", "decks": [deck]}, "focus": {"text": "掌握计数"}}}.get(url.path, {})
+            if url.path == "/api/code":
+                requests.append((url.path, parse_qs(url.query)))
+                data = {"text": "words = 'a a'.split()\n" + snippet, "filename": "counts.ipynb", "language": "Python", "cell": 4}
+            if url.path == "/api/code-library/mode":
+                library["mode"] = route.request.post_data_json["mode"]
+                data = {"mode": library["mode"]}
+            if url.path == "/api/code-library/preview":
+                requests.append((url.path, parse_qs(url.query)))
+                data = {"filename":"WordCount.py", "language":"python", "dependencies": [],
+                        "pages":[{"number": 1, "text":"# 原文\ncounts = {}"}]}
+            if url.path == "/api/jobs":
+                body = route.request.post_data_json
+                requests.append((url.path, body))
+                if body.get("kind") == "question":
+                    detail["responses"] = [{"code_id": body["settings"]["code_id"], "request": body["request"], "text": "输入 b b"}]
+                data = {"id": "job", "status": "queued"}
+            if url.path == "/api/classroom/decision":
+                requests.append((url.path, route.request.post_data_json))
+                package["classroom"]["candidates"] = []
+            if url.path == "/api/study-translation":
+                texts = route.request.post_data_json["texts"]
+                data = {"translations": ["Translated" if s == code["text"] else s for s in texts]}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route("http://127.0.0.1:9179/**", respond)
+        if locale == "en":
+            p.add_init_script("localStorage.setItem('goodstudent_language', 'en')")
+        p.goto(f"http://127.0.0.1:9179/?page={page}&course=demo#token=test")
+        return requests
+
+    def test_library_modes_and_local_preview(self):
+        lib = {"mode":"reference", "files":[{"key":"k1","name":"WordCount.py","chapter_ids":["ch"]}]}
+        requests = self._open_supplement_course(page="materials", library=lib)
+        p = self.page
+        select = p.get_by_label("课程代码偏好", exact=True)
+        select.wait_for()
+        self.assertEqual(select.locator("option").all_text_contents(), ["仅供查阅", "按需匹配", "完整讲解"])
+        select.select_option("full")
+        p.get_by_role("button", name="整理已登记的全部代码").wait_for()
+        select.select_option("on_demand")
+        p.get_by_role("button", name="整理已登记的全部代码").wait_for(state="hidden")
+        self.assertFalse(requests)
+        p.get_by_role("button", name="查看原文", exact=True).click()
+        p.locator(".library-source .source-line").first.wait_for()
+        self.assertEqual(requests, [("/api/code-library/preview", {"course_id":["demo"], "key":["k1"]})])
+        p.get_by_role("button", name="生成讲解", exact=True).click()
+        p.wait_for_function("() => document.querySelector('#toast').textContent.includes('单独')")
+        self.assertEqual(requests[-1][1]["kind"], "code_lesson")
+        self.assertEqual(requests[-1][1]["settings"]["code_key"], "k1")
+        self.assertFalse(self.browser_errors)
+
+    def test_download_folder_is_shared_and_retry_reuses_the_archive_in_english(self):
+        from playwright.sync_api import expect
+        web = Path(__file__).resolve().parents[1] / "web"
+        course = {"id": "demo", "name": "Course", "mode": "high"}
+        package = {"manifest": {"id": "pack", "status": "complete"}}
+        default, custom = r"C:\好学生agent", r"D:\复习 资料"
+        settings = {"download_directory": default, "default_download_directory": default}
+        exports, downloads = [], []
+
+        def respond(route):
+            path = urlsplit(route.request.url).path
+            if not path.startswith("/api/"):
+                return route.fulfill(path=str(web / (path.lstrip("/") or "index.html")))
+            data = {"/api/defaults": settings, "/api/courses": [course],
+                    "/api/course": {"course": course, "package": package}}.get(path, {})
+            if path == "/api/pick":
+                self.assertEqual(route.request.post_data_json["kind"], "download")
+                data = {"paths": [custom]}
+            if path == "/api/download-directory":
+                folder = route.request.post_data_json["directory"] or default
+                settings["download_directory"] = folder
+                data = {"directory": folder, "default_directory": default}
+            if path in ("/api/export", "/api/export-offline"):
+                self.assertIs(route.request.post_data_json["save_local"], True)
+                exports.append(path)
+                data = ({"archive_id": "study", "saved_path": custom + r"\study.zip"} if path == "/api/export"
+                        else {"archive_id": "offline", "save_error": "下载目录已移动或不可用，请重新选择文件夹。"})
+            if path == "/api/save-export":
+                self.assertEqual(route.request.post_data_json["archive_id"], "offline")
+                data = {"archive_id": "offline", "saved_path": default + r"\offline.zip", "save_error": ""}
+            return route.fulfill(json={"ok": True, "data": data})
+
+        p = self.page
+        p.route("http://127.0.0.1:9179/**", respond)
+        p.on("download", lambda d: downloads.append(d.suggested_filename))
+        p.add_init_script("localStorage.setItem('goodstudent_language', 'en')")
+        p.goto("http://127.0.0.1:9179/?page=records&course=demo#token=test")
+        folder = p.locator("#download-directory")
+        dialog = p.locator("#download-directory-dialog")
+        expect(folder).to_contain_text(default)
+        folder.get_by_role("button", name="Change").click()
+        dialog.get_by_role("button", name="Choose folder").click()
+        expect(p.locator("#download-path")).to_have_value(custom)
+        dialog.get_by_role("button", name="Save", exact=True).click()
+        expect(folder).to_contain_text(custom)
+        p.reload()
+        expect(folder).to_contain_text(custom)
+        p.get_by_role("button", name="Export course review pack").click()
+        expect(p.locator("#export-result")).to_contain_text(custom + r"\study.zip")
+        p.get_by_role("button", name="Export offline website").click()
+        p.get_by_role("button", name="Create and download ZIP").click()
+        expect(p.locator("#offline-export")).to_contain_text("The download folder has moved")
+        folder.get_by_role("button", name="Change").click()
+        dialog.get_by_role("button", name="Restore default").click()
+        expect(folder).to_contain_text(default)
+        p.get_by_role("button", name="Retry save").click()
+        expect(p.locator("#offline-export")).to_contain_text(default + r"\offline.zip")
+        self.assertEqual(exports, ["/api/export", "/api/export-offline"])
+        self.assertEqual(downloads, [])
+
+    def test_chapter_shows_related_code_without_loading_source(self):
+        lib = {"mode":"on_demand", "files":[{"key":"k1","name":"WordCount.py","chapter_ids":["ch"]},
+                                              {"key":"k2","name":"Other.py","chapter_ids":["other"]}]}
+        requests = self._open_supplement_course(library=lib)
+        self.page.locator("#chapter-section-matched-code > summary").click()
+        self.page.locator("[data-code-key=k1]").wait_for()
+        self.assertFalse(self.page.locator("[data-code-key=k2]").count())
+        self.assertFalse(requests)
+        self.assertFalse(self.browser_errors)
+
+    def test_slide_code_filters_source_and_page_and_opens_only_on_request(self):
+        def row(key, source, page):
+            return {"key": key, "name": "lab/" + key + "/Main.java", "chapter_ids":["ch"],
+                    "page_refs":[{"source_id":source, "page":page, "basis":"exercise"}]}
+        lib = {"mode":"on_demand", "files":[row("first","slides",3),row("other","other",3),row("later","slides",5)]}
+        requests = self._open_supplement_course(library=lib)
+        p = self.page
+        p.locator(".chapter-slides > summary").click()
+        box = p.locator(".slide-lesson .slide-code-links")
+        box.locator("summary").first.wait_for()
+        self.assertFalse(box.evaluate("e => e.open"))
+        box.locator("summary").first.click()
+        box.locator("[data-code-key=first]").wait_for()
+        self.assertEqual(box.locator("[data-code-key]").count(), 1)
+        self.assertIn("第 3 页 · 练习编号", box.inner_text())
+        self.assertFalse(requests)
+        box.get_by_role("button", name="查看原文", exact=True).click()
+        box.locator(".library-source .source-line").first.wait_for()
+        self.assertEqual(requests[0][1]["key"], ["first"])
+        self.assertEqual(len(requests), 1)
+        self.assertFalse(self.browser_errors)
+
+    def test_code_walkthrough_animation_citation_and_followup(self):
+        p = self.page
+        requests = self._open_supplement_course()
+        p.locator("#chapter-section-code > summary").click()
+        lesson = p.locator("#chapter-section-code .code-reading")
+        source = lesson.locator(".source-code").first
+        source.locator(".current[data-line='2']").wait_for()
+        self.assertIn("    counts[word]", source.text_content())
+        self.assertEqual(source.locator("svg").count(), 0)
+        lesson.locator("[data-flow-action=next]").click()
+        source.locator(".current[data-line='4']").wait_for()
+        lesson.locator(".code-extras > .classroom-notes > summary").click()
+        lesson.get_by_text("必须提供初始值。").wait_for()
+        self.assertEqual(requests, [])
+        lesson.locator(".code-extras > .source-ref-group > summary").click()
+        lesson.locator(".code-citation > summary").click()
+        lesson.locator(".code-citation .source-line.cited").first.wait_for()
+        self.assertEqual(lesson.locator(".code-citation .source-line.cited").count(), 4)
+        self.assertEqual(requests[0], ("/api/code", {"course_id": ["demo"], "source_id": ["nb"], "cell": ["4"]}))
+        lesson.get_by_role("button", name="展开整个单元格").click()
+        source.locator(".source-line[data-line='1']").wait_for()
+        source.locator(".current[data-line='4']").wait_for()
+        lesson.get_by_role("button", name="返回片段").click()
+        self.assertEqual(source.locator(".source-line[data-line='1']").count(), 0)
+        self.assertEqual(len(requests), 1)
+        p.set_viewport_size({"width": 390, "height": 850})
+        self.assertLessEqual(p.evaluate("document.documentElement.scrollWidth"), 390)
+        lesson.locator(".code-followup > summary").click()
+        lesson.locator("textarea").fill("换个例子")
+        lesson.get_by_role("button", name="提交答疑问题").click()
+        lesson.get_by_text("换个例子", exact=True).wait_for()
+        self.assertEqual(requests[-1][0], "/api/jobs")
+        self.assertEqual(requests[-1][1]["settings"], {"package_id": "pkg1", "chapter_id": "ch", "code_id": "c01"})
+        self.assertEqual(requests[-1][1]["source_ids"], ["nb"])
+        self.assertEqual(self.browser_errors, [])
+
+    def test_classroom_inline_decision_and_course_scope(self):
+        p = self.page
+        requests = self._open_supplement_course()
+        p.locator(".chapter-slides > summary").click()
+        p.locator(".slide-lesson .classroom-notes > summary").click()
+        p.locator(".slide-lesson").get_by_text("必须提供初始值。").wait_for()
+        p.locator(".classroom-pending > summary").click()
+        card = p.locator(".classroom-pending")
+        card.locator(".source-ref-group > summary").click()
+        card.locator(".source-quote > summary").click()
+        card.get_by_text("第一个词要从 0 开始。").wait_for()
+        card.locator(".supplement-edit > summary").click()
+        card.get_by_role("textbox").fill("高级排序")
+        card.get_by_role("button", name="确认不考").click()
+        card.wait_for(state="detached")
+        self.assertEqual(requests[-1], ("/api/classroom/decision", {
+            "course_id": "demo", "package_id": "pkg1", "candidate_id": "pending", "topic": "高级排序", "action": "exclude"}))
+        self.assertEqual(self.browser_errors, [])
+
+    def test_quick_mode_supplements_do_not_render_full_walkthrough(self):
+        p = self.page
+        self._open_supplement_course(mode="pass")
+        p.get_by_text("注意初值").wait_for()
+        p.get_by_text("按单词累加").wait_for()
+        self.assertEqual(p.locator(".code-lessons, .code-steps, .source-line").count(), 0)
+        self.assertEqual(self.browser_errors, [])
+
+    def test_code_source_preserved_in_english_and_answer(self):
+        p = self.page
+        self._open_supplement_course(locale="en")
+        p.locator("#chapter-section-code > summary").click()
+        p.get_by_text("Static walkthrough").wait_for()
+        self.assertIn("中文注释", p.locator("#chapter-section-code .source-code").first.text_content())
+        p.locator("#chapter-section-code .supplement-practice button").first.click()
+        p.locator(".answer-dropdown > summary").click()
+        p.locator(".answer-panel .code-lessons > summary").click()
+        p.locator(".answer-panel .source-line").first.wait_for()
+        self.assertEqual(self.browser_errors, [])
+
+    def test_code_and_class_upload_types_and_folder_filters(self):
+        p = self.page
+        self._open_supplement_course(page="materials")
+        received = []
+
+        def upload(route):
+            query = parse_qs(urlsplit(route.request.url).query)
+            filename = query["filename"][0]
+            received.append(filename)
+            return route.fulfill(json={"ok": True, "data": {
+                "name": filename, "path": "archive/" + filename,
+                "kind": "classroom" if filename.endswith(".srt") else "code"}})
+
+        p.route("http://127.0.0.1:9179/api/upload?**", upload)
+        with p.expect_file_chooser() as chooser:
+            p.get_by_role("button", name="选择文件", exact=True).click()
+        files = ["实验.py", "任务.ipynb", "笔记.srt", ".env.py", "settings.js", "thirdparty.min.js"]
+        chooser.value.set_files([{"name": filename, "mimeType": "text/plain", "buffer": b"example"} for filename in files])
+        p.locator("#pending-files .file-item").nth(2).wait_for()
+        self.assertEqual(received, files[:3])
+        selects = p.locator("#pending-files .file-item select")
+        self.assertEqual(selects.evaluate_all("items => items.map(x => x.value)"), ["code", "code", "classroom"])
+        picker = p.get_by_label("本轮代码处理", exact=True)
+        self.assertEqual(picker.input_value(), "reference")
+        picker.select_option("full")
+        self.assertIn("本次讲解 2 份", p.locator("#pending-code-count").inner_text())
+        picker.select_option("on_demand")
+        self.assertIn("本次讲解 0 份", p.locator("#pending-code-count").inner_text())
+        self.assertEqual(self.browser_errors, [])
+
     def test_cached_reading_then_setup_and_reversible_dynamic_content(self):
         p = self.page
         p.evaluate("""() => {
@@ -60,6 +346,10 @@ class StudyLanguageWebTest(unittest.TestCase):
             return {translations};
           }, () => 'course-test');
         }""")
+        p.get_by_text("Showing original text", exact=True).wait_for()
+        self.assertEqual(p.locator(".hero-copy h2").inner_text(), "系统简介")
+        self.assertEqual(p.evaluate("calls"), [])
+        p.get_by_role("button", name="Show translation").click()
         p.get_by_text("System overview", exact=True).wait_for()
         p.get_by_role("button", name="Set up local translation").click()
         p.get_by_text("Using commands", exact=True).wait_for()
@@ -77,6 +367,10 @@ class StudyLanguageWebTest(unittest.TestCase):
         p.get_by_text("System overview", exact=True).wait_for()
         p.evaluate("""() => {window.language = 'zh-CN'; const p=document.createElement('p');
           p.className='markdown'; p.textContent='Study plan'; document.querySelector('main').append(p);}""")
+        p.get_by_text("正在显示原文", exact=True).wait_for()
+        p.get_by_text("Study plan", exact=True).wait_for()
+        self.assertNotIn("Study plan", p.evaluate("calls"))
+        p.get_by_role("button", name="显示译文").click()
         p.get_by_text("学习计划", exact=True).wait_for()
         p.get_by_text("系统简介", exact=True).wait_for()
 
@@ -92,6 +386,7 @@ class StudyLanguageWebTest(unittest.TestCase):
             return {translations:body.texts.map(s => words[s])};
           }, () => 'course-test');
         }""")
+        p.get_by_role("button", name="显示译文").click()
         for title in ("网络配置", "学习目标", "权限设置", "TCP/IP", "CPU / GPU", "MAX_SIZE"):
             p.get_by_text(title, exact=True).wait_for()
         self.assertCountEqual(p.evaluate("calls"), ["NETWORK CONFIGURATION", "LEARNING OBJECTIVES", "PERMISSIONS"])
@@ -107,8 +402,12 @@ class StudyLanguageWebTest(unittest.TestCase):
             return Promise.resolve({translations:body.texts.map(() => 'New course')});
           }, () => course);
         }""")
+        p.get_by_role("button", name="Show translation").click()
         p.wait_for_function("typeof window.oldResponse === 'function'")
         p.evaluate("""() => {course='second'; document.querySelector('main').innerHTML='<div class="markdown">第二门课</div>'}""")
+        p.get_by_text("Showing original text", exact=True).wait_for()
+        self.assertEqual(p.locator("main").inner_text(), "第二门课")
+        p.get_by_role("button", name="Show translation").click()
         p.get_by_text("New course", exact=True).wait_for()
         p.evaluate("oldResponse()")
         self.assertEqual(p.locator("main").inner_text(), "New course")
@@ -175,6 +474,12 @@ class StudyLanguageWebTest(unittest.TestCase):
         p.add_init_script("localStorage.setItem('goodstudent_language','en')")
         p.route("http://127.0.0.1:9179/**", respond)
         p.goto("http://127.0.0.1:9179/?page=practice&practice=provided&course=test-course#token=test")
+        p.get_by_text("什么是访问权限？", exact=True).wait_for()
+        p.get_by_role("button", name="Show translation").click()
+        p.get_by_text("What are access permissions?", exact=True).wait_for()
+        p.reload()
+        p.get_by_text("什么是访问权限？", exact=True).wait_for()
+        p.get_by_role("button", name="Show translation").click()
         p.get_by_text("What are access permissions?", exact=True).wait_for()
         p.locator(".answer-dropdown summary").click()
         p.get_by_text("Reading the file is permitted.", exact=True).wait_for()
@@ -657,7 +962,9 @@ class StudyLanguageWebTest(unittest.TestCase):
         card = p.locator(".comparison-card")
         lanes = card.locator(".comparison-lane")
         self.assertEqual(lanes.locator("h4").all_text_contents(), ["HDFS", "HBase"])
-        self.assertAlmostEqual(lanes.first.bounding_box()["y"], lanes.last.bounding_box()["y"], delta=2)
+        # Read both lanes in the same layout frame, even during the tab transition.
+        left, right = lanes.evaluate_all("nodes => nodes.map(node => node.getBoundingClientRect().y)")
+        self.assertAlmostEqual(left, right, delta=2)
         self.assertEqual(lanes.first.locator("li").count(), 2)
         card.get_by_role("button", name="读取", exact=True).press("Enter")
         self.assertEqual(lanes.first.locator(".comparison-stage").count(), 1)
@@ -1209,6 +1516,22 @@ class StudyLanguageWebTest(unittest.TestCase):
         articles.first.locator(".slide-lesson").nth(12).evaluate(
             "node => window.scrollBy({top: node.getBoundingClientRect().top + 35, behavior: 'instant'})")
         titles.nth(12).and_(p.locator('[aria-current="location"]')).wait_for()
+        # The dock header must work independently of the folded page strip.
+        hide = outline.get_by_role("button", name="隐藏课件目录")
+        body = articles.first.locator(".slide-topic-body")
+        docked_width = body.bounding_box()["width"]
+        hide.click()
+        outline.wait_for(state="hidden")
+        self.assertGreater(body.bounding_box()["width"], docked_width + 100)
+        self.assertEqual(toggle.inner_text(), "展开目录")
+        self.assertEqual(toggle.get_attribute("aria-expanded"), "false")
+        self.assertTrue(toggle.evaluate("el => el === document.activeElement"))
+        self.assertFalse(controls.is_visible())
+        toggle.press("Enter")
+        outline.wait_for()
+        self.assertFalse(controls.is_visible())
+        self.assertEqual(titles.nth(12).get_attribute("aria-current"), "location")
+        self.assertAlmostEqual(body.bounding_box()["width"], docked_width, delta=2)
         fold.press("Enter")
         controls.wait_for()
         self.assertEqual(fold.get_attribute("aria-expanded"), "true")
@@ -1220,11 +1543,16 @@ class StudyLanguageWebTest(unittest.TestCase):
           const r=el.parentElement.getBoundingClientRect(); return a.left >= r.left-1 && a.right <= r.right+1;}"""))
 
         fold.click()
+        hide.click()
         p.reload()
         p.get_by_role("navigation", name="本章导航").get_by_role("button", name="PPT 讲解").click()
         fold.wait_for()
         self.assertEqual(fold.get_attribute("aria-expanded"), "false")
         self.assertFalse(controls.is_visible())
+        self.assertFalse(outline.is_visible())
+        self.assertEqual(toggle.inner_text(), "展开目录")
+        self.assertTrue(articles.nth(1).locator(".slide-outline-dock .slide-topic-outline").is_visible())
+        toggle.click()
         self.assertTrue(outline.is_visible())
         p.set_viewport_size({"width": 320, "height": 760})
         second_nav = articles.nth(1).locator(".slide-topic-nav")
@@ -1258,6 +1586,11 @@ class StudyLanguageWebTest(unittest.TestCase):
         mobile_toggle.click()
         drawer.wait_for()
         self.assertTrue(drawer.evaluate("el => el.matches(':modal')"))
+        drawer.get_by_role("button", name="关闭课件目录").click()
+        drawer.wait_for(state="hidden")
+        self.assertTrue(mobile_toggle.evaluate("el => el === document.activeElement"))
+        mobile_toggle.click()
+        drawer.wait_for()
         drawer_titles = drawer.locator(".slide-topic-outline a")
         self.assertEqual(drawer_titles.nth(13).get_attribute("aria-current"), "location")
         drawer_titles.nth(13).focus()
@@ -1320,6 +1653,9 @@ class StudyLanguageWebTest(unittest.TestCase):
         p.route("http://127.0.0.1:9179/**", respond)
         p.goto("http://127.0.0.1:9179/?page=practice&practice=provided&course=test-course#token=test")
         card = p.locator(".review-issue").filter(has_text=deck["filename"])
+        card.get_by_text(deck["message"], exact=True).wait_for()
+        self.assertEqual(translations, [])
+        p.get_by_role("button", name="Show translation").click()
         card.get_by_text("Verify the permissions table.", exact=True).wait_for()
         card.get_by_text("Pages 5–7, 11", exact=True).wait_for()
         card.get_by_text(deck["evidence"][0]["excerpt"], exact=True).wait_for()

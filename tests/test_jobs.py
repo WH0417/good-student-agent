@@ -74,11 +74,18 @@ class JobManagerTest(unittest.TestCase):
         self.time += 11
         projected = self.jobs.read(self.cid, job["id"])
         self.assertEqual(projected["status"], "waiting_agent")
+        self.assertTrue(projected["heartbeat_expired"])
+        self.assertEqual(projected["last_stage"], "第三章")
+        self.assertEqual(projected["last_heartbeat_at"], first["heartbeat_at"])
+        self.assertIsNone(projected["heartbeat_at"])
+        self.assertNotIn("lease_token", projected)
         self.assertEqual(self.jobs.list(self.cid)[0]["status"], "waiting_agent")
         self.assertEqual(projected["progress"]["completed"], 2)
         with self.assertRaises(DataError):
             self.jobs.heartbeat(self.cid, job["id"], first["lease_token"])
         second = self.jobs.claim(self.cid, job["id"], "second")
+        self.assertNotIn("heartbeat_expired", second)
+        self.assertNotIn("last_stage", second)
         self.assertNotEqual(first["lease_token"], second["lease_token"])
         with self.assertRaises(DataError):
             self.jobs.update(self.cid, job["id"], first["lease_token"], stage="stale overwrite")

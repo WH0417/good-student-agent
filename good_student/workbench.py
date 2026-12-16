@@ -9,20 +9,21 @@ import secrets
 import socket
 import subprocess
 import sys
+import threading
 import time
-import uuid
 from urllib.request import urlopen
 from urllib.parse import urlencode
 import webbrowser
 
 from .packages import PackageManager
+from .code_sources import CODE_EXTENSIONS, path_skip_reason, skip_reason, upload_name
 from .service import StudentService
-from .storage import DataError, atomic_json, exam_exclusions_text, file_lock, now
+from .storage import CourseDeleted, DataError, atomic_json, exam_exclusions_text, file_lock, now
 
 SUPPORTED = {'.ppt', '.pptx', '.pdf', '.docx', '.txt', '.md', '.markdown',
              '.png', '.jpg', '.jpeg', '.webp', '.bmp', '.tif', '.tiff',
-             '.mp3', '.m4a', '.wav', '.aac', '.flac', '.ogg', '.mp4'}
-AUDIO = {'.mp3', '.m4a', '.wav', '.aac', '.flac', '.ogg', '.mp4'}
+             '.mp3', '.m4a', '.wav', '.aac', '.flac', '.ogg', '.mp4', '.webm', '.srt', '.vtt'} | set(CODE_EXTENSIONS)
+AUDIO = {'.mp3', '.m4a', '.wav', '.aac', '.flac', '.ogg', '.mp4', '.webm'}
 
 
 def material_kind(path):
@@ -31,30 +32,69 @@ def material_kind(path):
     path = Path(path)
     if path.suffix.lower() in AUDIO:
         return 'audio'
+    if path.suffix.lower() in CODE_EXTENSIONS:
+        return 'code'
     name = path.stem.lower()
-    for words, kind in ((('逐字稿', 'transcript'), 'transcript'), (('纪要',), 'summary')):
-        if any(word in name for word in words):
-            return kind
+    if path.suffix.lower() in ('.srt', '.vtt') or any(word in name for word in (
+            '逐字', '实录', '转写', '豆包', '纪要', '课堂记录', '课堂笔记', '上课笔记', '听课笔记',
+            '手写笔记', '个人笔记', 'transcript', 'lecture notes', 'class notes')):
+        return 'classroom'
     return exam_filename_kind(name) or 'material'
 
 
-def scan_directory(directory):
+def scan_directory(directory, *, skipped=None):
     base = Path(directory).expanduser()
     if not base.is_absolute() or not base.is_dir():
         raise DataError('请选择存在的资料文件夹')
     base = base.resolve()
     result = []
-    for current, directories, files in os.walk(base, followlinks=False):
-        directories[:] = sorted(d for d in directories if not d.startswith('.') and d not in ('node_modules', '__pycache__'))
+
+    def omit(path, reason, folder=False):
+        if skipped is not None:
+            name = path.relative_to(base).as_posix() if path != base else base.name
+            skipped.append({'name': name + ('/' if folder else ''), 'reason': reason})
+
+    if reason := path_skip_reason(base):
+        omit(base, reason, True)
+        return result
+
+    def inaccessible(error):
+        omit(Path(error.filename), '文件不存在或无法读取', True)
+
+    for current, directories, files in os.walk(base, followlinks=False, onerror=inaccessible):
+        descend = []
+        for name in sorted(directories):
+            folder = Path(current) / name
+            if reason := skip_reason(name):
+                omit(folder, reason, True)
+            else:
+                try:
+                    if folder.is_symlink() or getattr(folder, 'is_junction', lambda: False)() or folder.resolve() != folder:
+                        omit(folder, '链接或不安全的路径', True)
+                    else:
+                        descend.append(name)
+                except (OSError, RuntimeError):
+                    omit(folder, '文件不存在或无法读取', True)
+        directories[:] = descend
         for name in sorted(files):
             path = Path(current) / name
-            if path.suffix.lower() not in SUPPORTED or path.is_symlink():
+            if reason := skip_reason(name):
+                omit(path, reason)
                 continue
-            resolved = path.resolve()
-            if not resolved.is_relative_to(base):
+            if path.suffix.lower() not in SUPPORTED:
+                omit(path, '不支持的文件格式')
+                continue
+            try:
+                resolved = path.resolve()
+                if path.is_symlink() or not resolved.is_relative_to(base):
+                    omit(path, '链接或不安全的路径')
+                    continue
+                size = resolved.stat().st_size
+            except (OSError, RuntimeError):
+                omit(path, '文件不存在或无法读取')
                 continue
             result.append({'path': str(resolved), 'name': str(resolved.relative_to(base)),
-                           'size': resolved.stat().st_size, 'kind': material_kind(resolved)})
+                           'size': size, 'kind': material_kind(resolved)})
             if len(result) > 5000:
                 raise DataError('文件较多，请选择具体课程文件夹')
     return result
@@ -64,7 +104,39 @@ def create_job(service, jobs, payload):
     cid = str(payload.get('course_id', ''))
     service.store.course_header(cid)
     with file_lock(service.store.contained(cid, 'jobs/.intake.lock'), timeout=15):
-        return _create_job(service, jobs, payload)
+        skipped = []
+        job = _create_job(service, jobs, payload, skipped)
+        # File names are for this local response only. Do not persist them in a
+        # job, a model request, or a future authorization prompt.
+        return {**job, 'skipped': skipped} if skipped else job
+
+
+def _filter_submission(paths, skipped):
+    accepted = []
+    for raw in paths:
+        if not isinstance(raw, str) or not Path(raw).expanduser().is_absolute():
+            raise DataError('资料文件路径无效')
+        path = Path(raw).expanduser()
+        reason = path_skip_reason(path)
+        if not reason:
+            try:
+                # A Windows 8.3 spelling and the expanded path are the same
+                # file. Compare their safety rules, not their string forms.
+                if path.is_symlink():
+                    reason = '链接或不安全的路径'
+                elif resolved_reason := path_skip_reason(path.resolve()):
+                    reason = resolved_reason
+                elif path.suffix.lower() not in SUPPORTED:
+                    reason = '不支持的文件格式'
+                elif not path.is_file():
+                    reason = '文件不存在或无法读取'
+            except (OSError, RuntimeError):
+                reason = '文件不存在或无法读取'
+        if reason:
+            skipped.append({'name': upload_name(path) or str(path), 'path': raw, 'reason': reason})
+        else:
+            accepted.append(raw)
+    return accepted
 
 
 def _study_locale(value):
@@ -80,18 +152,22 @@ def _review_only_build(packages, job):
     return packages.review_only(cid, packages._manifest(cid, job['package_id']))
 
 
-def _create_job(service, jobs, payload):
+def _create_job(service, jobs, payload, skipped):
     cid = str(payload.get('course_id', ''))
     course = service.store.course_header(cid)
     kind = str(payload.get('kind', 'build'))
-    if kind not in ('build', 'paper', 'media', 'slides', 'slide_explain', 'slide_batch', 'question', 'review', 'challenge'):
+    if kind not in ('build', 'code_lesson', 'paper', 'media', 'slides', 'slide_explain', 'slide_batch', 'question', 'review', 'challenge'):
         raise DataError('任务类型无效')
     settings = payload.get('settings') or {}
     if not isinstance(settings, dict):
         raise DataError('任务设置无效')
+    settings = {k: v for k, v in settings.items() if not k.startswith('classroom_')}
     locale = _study_locale(payload.get('study_locale', settings.get('study_locale')))
     if locale:
         settings = {**settings, 'study_locale': locale}
+    from . import code_library
+    if kind == 'code_lesson':
+        return code_library.queue(service, jobs, cid, settings)
     if 'comparison_action' in settings:
         if kind != 'question':
             raise DataError('对比总结请求的任务类型须为 question')
@@ -118,7 +194,7 @@ def _create_job(service, jobs, payload):
     file_kinds = settings.get('file_kinds', {})
     if not isinstance(file_kinds, dict):
         raise DataError('资料类型设置无效')
-    valid_kinds = {'auto', 'material', 'course_focus', 'exam', 'exercise', 'solution', 'transcript', 'summary', 'audio'}
+    valid_kinds = {'auto', 'material', 'course_focus', 'exam', 'exercise', 'solution', 'transcript', 'summary', 'audio', 'classroom', 'code'}
     if any(kind not in valid_kinds for kind in file_kinds.values()):
         raise DataError('资料类型无效')
     if kind == 'build' and settings.get('resume_job_id'):
@@ -134,7 +210,21 @@ def _create_job(service, jobs, payload):
             retry_modules(service, jobs, resumed, children)
         plan_build(service, jobs, resumed)
         return resumed
-    # Do not import new files into an already frozen active build.
+    paths = payload.get('files', [])
+    if not isinstance(paths, list) or len(paths) > 5000:
+        raise DataError('资料文件列表无效')
+    skipped_result = {'course_id': cid, 'kind': 'skipped', 'status': 'skipped', 'source_ids': []}
+    if paths and kind in ('build', 'media'):
+        paths = _filter_submission(paths, skipped)
+        if skipped:
+            accepted = set(paths)
+            file_kinds = {path: value for path, value in file_kinds.items() if path in accepted}
+            settings['file_kinds'] = file_kinds
+            if not paths and not payload.get('source_ids') and not settings.get('code_keys'):
+                if all(item['reason'] == '不支持的文件格式' for item in skipped):
+                    raise DataError('资料格式暂不支持')
+                return skipped_result
+    # An index-only submission is independent of an active build.
     if kind == 'build':
         explicit_scope = 'exam_exclusions' in payload or 'exam_exclusions' in settings
         exclusions = exam_exclusions_text(payload.get('exam_exclusions',
@@ -142,7 +232,12 @@ def _create_job(service, jobs, payload):
         settings = {**settings, 'exam_exclusions': exclusions}
         existing = next((j for j in jobs.list(cid) if j['kind'] == 'build' and
                          j['status'] in ('queued', 'running', 'waiting_agent')), None)
-        if existing:
+        index_only = (paths and not payload.get('source_ids')
+                      and all(isinstance(p, str) and Path(p).suffix.lower() in CODE_EXTENSIONS for p in paths)
+                      and settings.get('code_mode', code_library.read(service.store, cid)['mode']) != 'full')
+        if existing and not index_only:
+            if settings.get('code_keys'):
+                raise DataError('已有课程整理任务，请先等待完成或取消后再提交完整讲解')
             if existing['settings'].get('exam_exclusions', '') != exclusions:
                 raise DataError('已有整理任务使用其他不考范围，请等待完成或取消后再提交')
             if explicit_scope:
@@ -150,9 +245,6 @@ def _create_job(service, jobs, payload):
             from .build_workflow import plan_build
             plan_build(service, jobs, existing)
             return {**existing, 'reused': True}
-    paths = payload.get('files', [])
-    if not isinstance(paths, list) or len(paths) > 5000:
-        raise DataError('资料文件列表无效')
     validated = []
     for raw in paths:
         path = Path(raw).expanduser()
@@ -160,6 +252,8 @@ def _create_job(service, jobs, payload):
             raise DataError(f'资料不存在或格式暂不支持：{path}')
         resolved = path.resolve()
         requested_kind = file_kinds.get(raw, file_kinds.get(str(resolved), 'auto'))
+        if resolved.suffix.lower() in CODE_EXTENSIONS:
+            requested_kind = 'code'
         if kind == 'media':
             from .media_jobs import supports_media
             if not supports_media({'filename': resolved.name}, settings.get('handwritten_focus') is True):
@@ -169,10 +263,37 @@ def _create_job(service, jobs, payload):
     if ids is not None and (not isinstance(ids, list) or any(not isinstance(s, str) for s in ids)):
         raise DataError('资料选择无效')
     selected = list(ids or [])
+    code_keys = []
+    if kind == 'build':
+        mode = settings.pop('code_mode', None)
+        registered = settings.pop('code_keys', [])
+        if registered:
+            if mode != 'full':
+                raise DataError('请明确选择完整讲解后提交已登记文件')
+            validated.extend((p, 'code') for p in code_library.selected_paths(service.store, cid, registered, skipped=skipped))
+            if skipped and not validated and not selected:
+                return skipped_result
+        code_paths = [p for p, k in validated if k == 'code']
+        before_registration = len(skipped)
+        mode, code_keys = code_library.register(service.store, cid, code_paths, mode, skipped=skipped)
+        if len(skipped) > before_registration:
+            rejected = {item['path'] for item in skipped[before_registration:]}
+            validated = [(p, k) for p, k in validated if str(p) not in rejected]
+            settings['file_kinds'] = {p: k for p, k in file_kinds.items() if p not in rejected}
+            if not validated and not selected:
+                return skipped_result
+        if mode != 'full':
+            validated = [(p, k) for p, k in validated if k != 'code']
+            if 'file_kinds' in settings:
+                settings['file_kinds'] = {p: k for p, k in settings['file_kinds'].items()
+                                          if k != 'code' and Path(p).suffix.lower() not in CODE_EXTENSIONS}
     if validated:
         selected.extend(record['source']['id'] for record in service.import_materials(cid, validated))
-    if not paths and ids is None:
+    if not paths and ids is None and not code_keys and not skipped:
         selected = list(service.store.read(cid)['sources'])
+    if kind == 'build' and mode != 'full' and selected:
+        sources = service.store.read(cid)['sources']
+        selected = [sid for sid in selected if sources.get(sid, {}).get('kind') != 'code']
     exam_ids = settings.get('exam_source_ids', [])
     if (not isinstance(exam_ids, list) or any(not isinstance(sid, str) for sid in exam_ids)
             or exam_ids and (kind not in ('build', 'media') or not set(exam_ids).issubset(selected))):
@@ -181,6 +302,14 @@ def _create_job(service, jobs, payload):
         replaced = service.exam_sources(cid, exam_ids)
         selected = [replaced.get(sid, sid) for sid in selected]
         settings = {**settings, 'exam_source_ids': list(dict.fromkeys(replaced[sid] for sid in exam_ids))}
+    if kind == 'build' and not selected and code_keys:
+        if not course.get('mode'):
+            service.set_mode(cid, 'high')
+        if explicit_scope:
+            service.set_exam_exclusions(cid, exclusions)
+        return {'course_id': cid, 'kind': 'code_index', 'status': 'completed',
+                'indexed': len(set(code_keys)), 'source_ids': [], 'code_keys': code_keys,
+                'stage': '已登记代码文件，可按需生成讲解'}
     if kind == 'build' and not selected:
         raise DataError('请先选择课程资料')
     if kind == 'media':
@@ -190,6 +319,18 @@ def _create_job(service, jobs, payload):
         service.set_mode(cid, 'high')
     if kind == 'build' and explicit_scope:
         service.set_exam_exclusions(cid, exclusions)
+    if kind == 'build':
+        from .classroom_flow import plan_inputs
+        # Newly uploaded files follow archived selections. Keep the last position if the user
+        # intentionally reimports an older version of the same logical source.
+        unique = list(reversed(dict.fromkeys(reversed(selected))))
+        selected, settings = plan_inputs(service, cid, unique, settings, payload.get('request'),
+                                         include_code=mode == 'full')
+    elif settings.get('code_id') is not None:
+        from .classroom_flow import question_item
+        if kind != 'question':
+            raise DataError('请在代码讲解下提交追问')
+        question_item(PackageManager(service), cid, settings, selected)
     job = jobs.create(cid, list(dict.fromkeys(selected)), request=str(payload.get('request', '')),
                       kind=kind, settings=settings)
     if kind == 'build':
@@ -213,9 +354,11 @@ def runtime_build_id(web=None):
 
 
 def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False):
+    from . import course_storage, import_staging
     from fastapi import FastAPI, Request
     from fastapi.responses import JSONResponse, FileResponse
     from fastapi.staticfiles import StaticFiles
+    from . import downloads
     from .jobs import JobManager
     from .exam import exam_source_ids, possible_exams, question_evidence
     from .paper_workflow import read_paper
@@ -264,15 +407,20 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             digest.update(repr(identity).encode())
 
         stamp(content, directory / 'state.json')
+        stamp(content, directory / 'code-library.json')
         stamp(content, consents.path)
+        stamp(content, root / '.workbench/model-settings.json')
         package_root = directory / 'packages'
         for path in (package_root / 'current.json', package_root / 'latest.json',
                      *sorted(package_root.glob('pkg_*/manifest.json')),
+                     *sorted(package_root.glob('pkg_*/classroom.json')),
                      *sorted(package_root.glob('pkg_*/comparison-updates.json'))):
             stamp(content, path)
         for job in snapshot:
             job_dir = directory / 'jobs' / job['id']
             stamp(content, job_dir / 'response.json')
+            if job.get('classroom_stats') is not None:
+                stamp(content, job_dir / 'classroom-usage.json')
             if job['kind'] == 'paper' and job['status'] == 'completed':
                 stamp(content, job_dir / 'paper.json')
             if job['kind'] == 'challenge' and job['status'] == 'completed':
@@ -292,6 +440,11 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
 
     def annotated_job(job, *, course_name=None, snapshot=None, version=None):
         response = consents.annotate(job, course_name=course_name)
+        if job.get('classroom_stats') is not None:
+            response['classroom_stats']['elapsed_seconds'] = job.get('elapsed_seconds')
+            usage = service.store.contained(job['course_id'], f"jobs/{job['id']}/classroom-usage.json")
+            if usage.is_file():
+                response['classroom_stats'].update(json.loads(usage.read_text(encoding='utf-8')))
         if job['kind'] in ('media', 'slides'):
             from .media_jobs import media_steps
             response['steps'] = media_steps(job)
@@ -345,6 +498,10 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         response.headers['Content-Security-Policy'] = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'"
         return response
 
+    @app.exception_handler(CourseDeleted)
+    async def unavailable_course(request, exc):
+        return JSONResponse({'ok': False, 'code': 'course_deleted', 'error': str(exc)}, status_code=410)
+
     @app.exception_handler(DataError)
     @app.exception_handler(ValueError)
     @app.exception_handler(TypeError)
@@ -361,15 +518,71 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     def runner_status():
         return ok(runner.snapshot() if runner else {'available': False, 'status': 'manual', 'message': '由当前 Agent 接手任务'})
 
+    @app.get('/api/model-settings')
+    def model_settings():
+        from .model_policy import describe
+        return ok(describe(service.store))
+
+    @app.post('/api/model-settings')
+    def save_model_settings(payload: dict):
+        from .model_policy import save
+        return ok(save(service.store, payload))
+
     @app.get('/api/defaults')
     def get_defaults():
         path = root / '.workbench/defaults.json'
         saved = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
-        return ok({**saved, **app.state.defaults, 'build_id': app.state.build_id})
+        values = {**saved, **app.state.defaults, 'build_id': app.state.build_id}
+        # A damaged folder preference must not hide the last course or import
+        # settings. Require a new choice before saving an export in that case.
+        try:
+            values['download_directory'] = downloads.settings(service.store)['directory']
+        except DataError:
+            values['download_directory'] = ''
+        values['default_download_directory'] = str(service.store.root.parent)
+        if values.get('course_id'):
+            try:
+                service.store.course_header(values['course_id'])
+            except DataError:
+                for key in ('course_id', 'material_directory', 'recording_paths'):
+                    values.pop(key, None)
+        return ok(values)
+
+    @app.get('/api/download-directory')
+    def download_directory():
+        return ok(downloads.settings(service.store))
+
+    @app.post('/api/download-directory')
+    def set_download_directory(payload: dict):
+        return ok(downloads.configure(service.store, payload.get('directory')))
 
     @app.get('/api/courses')
     def courses():
         return ok(service.store.list_courses())
+
+    @app.get('/api/courses/deleted')
+    def deleted_courses():
+        return ok(service.store.deleted_courses())
+
+    @app.post('/api/courses/delete')
+    def delete_course(payload: dict):
+        return ok(consents.delete_course(payload.get('course_id'), payload.get('name')))
+
+    @app.post('/api/courses/restore')
+    def restore_course(payload: dict):
+        return ok(service.store.restore_course(payload.get('course_id')))
+
+    @app.post('/api/courses/purge')
+    def purge_course(payload: dict):
+        return ok(course_storage.purge(service.store, consents, app.state.defaults, payload))
+
+    @app.get('/api/storage')
+    def storage_report():
+        return ok(course_storage.report(service.store, jobs))
+
+    @app.post('/api/storage/clean')
+    def clean_storage(payload: dict):
+        return ok(course_storage.clean(service.store, jobs, payload.get('course_id'), payload.get('kinds')))
 
     @app.post('/api/courses')
     def add_course(payload: dict):
@@ -441,6 +654,34 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         from .source_preview import source_page_image
         return Response(source_page_image(service, course_id, source_id, page, paragraph), media_type='image/png')
 
+    @app.get('/api/code')
+    def original_code(course_id: str, source_id: str, cell: int | None = None):
+        from .code_sources import code_text
+        source = service.store.read(course_id)['sources'].get(source_id)
+        if not source or source['kind'] != 'code' or (cell is not None and cell < 1):
+            raise DataError('代码文件或单元格无效')
+        return ok({'text': code_text(source, cell), 'filename': source['filename'],
+                   'language': source.get('language', ''), 'cell': cell})
+
+    @app.get('/api/code-library/preview')
+    def code_preview(course_id: str, key: str):
+        from .code_library import preview
+        return ok(preview(service.store, course_id, key))
+
+    @app.post('/api/code-library/mode')
+    def library_mode(payload: dict):
+        from .code_library import register
+        cid = payload['course_id']
+        service.store.course_header(cid)
+        with file_lock(service.store.contained(cid, 'jobs/.intake.lock'), timeout=15):
+            mode, _ = register(service.store, cid, [], payload['mode'])
+        return ok({'mode': mode})
+
+    @app.post('/api/classroom/decision')
+    def decide_classroom(payload: dict):
+        from .classroom_flow import decide
+        return ok(decide(service, packages, payload))
+
     @app.get('/api/course')
     def course(course_id: str):
         course_jobs = jobs.list(course_id)
@@ -495,16 +736,25 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         response['runner'] = runner.snapshot() if runner else {'available': False, 'status': 'manual'}
         response['package'] = packages.read(course_id, state=state)
         response['preview'] = packages.read(course_id, preview=True, state=state)
+        from .code_library import view as library_view
+        response['code_library'] = library_view(service.store, course_id, course_jobs,
+                                               response['preview'] or response['package'], sources=state['sources'])
+        indexed = {row['key'] for row in response['code_library']['files']}
+        for source in response['sources']:
+            if source.get('code_key') in indexed:
+                source['library_copy'] = True
         for bundle in (response['package'], response['preview']):
             if bundle:
                 bundle['focus'] = [item for item in bundle['focus']
                                    if state['focus'].get(item['id'], item).get('status', 'active') == 'active']
         visible = response['package'] or response['preview']
         from .focus_suggestions import focus_cards
-        response['focus'] = focus_cards(state, visible, response['focus'].values())
+        from .classroom_package import filter_focus, filter_questions
+        response['focus'] = filter_focus(focus_cards(state, visible, response['focus'].values()), visible or {})
+        response['original_questions'] = filter_questions(originals, visible or {})
         preview = response['preview']
         if (preview and visible and preview['manifest']['id'] != visible['manifest']['id']):
-            response['preview_focus'] = focus_cards(state, preview, state['focus'].values())
+            response['preview_focus'] = filter_focus(focus_cards(state, preview, state['focus'].values()), preview)
         versions = {q['id']: q.get('reference_version') for q in (visible or {}).get('practice', [])}
         for topic_id, progress in response['progress'].items():
             qid = progress.get('question_id')
@@ -516,30 +766,65 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             path = service.store.contained(course_id, f"jobs/{job['id']}/response.json")
             if path.exists():
                 responses.append(json.loads(path.read_text(encoding='utf-8')))
-        response['responses'] = responses
+        response['responses'] = list(responses)
+        seen = set()
+        for bundle in (visible, preview):
+            if not bundle or bundle['manifest']['id'] in seen:
+                continue
+            pid = bundle['manifest']['id']
+            seen.add(pid)
+            parents = bundle['manifest'].get('inherited_package_ids', [])
+            code_ids = {i['id'] for i in bundle.get('classroom', {}).get('items', []) if i['kind'] == 'code'}
+            ch_ids = {ch['id'] for ch in bundle['manifest']['chapters']}
+            for answer in responses:
+                if answer.get('package_id') not in parents:
+                    continue
+                if answer.get('code_id') and answer['code_id'] not in code_ids:
+                    continue
+                chapter = answer.get('chapter_id')
+                if chapter and chapter not in ch_ids:
+                    chapter = bundle['manifest'].get('inherited_chapter_ids', {}).get(chapter, chapter)
+                if chapter and chapter not in ch_ids and not answer.get('code_id'):
+                    continue
+                response['responses'].append({**answer, 'package_id': pid, 'chapter_id': chapter})
         # Course state, packages and job projections already contain JSON values.
         # Serialize once here instead of recursively copying the whole study pack again.
         return JSONResponse(ok(response))
 
     @app.post('/api/scan')
     def scan(payload: dict):
+        if payload.get('include_skipped') is True:
+            skipped = []
+            files = scan_directory(payload.get('path', ''), skipped=skipped)
+            return ok({'files': files, 'skipped': skipped})
         return ok(scan_directory(payload.get('path', '')))
 
     @app.post('/api/pick')
     def pick(payload: dict):
         kind = payload.get('kind', 'files')
-        if kind not in ('directory', 'files', 'audio'):
+        if kind not in ('directory', 'files', 'audio', 'download'):
             raise DataError('选择类型无效')
         from .filepicker import choose
+        if kind == 'download':
+            return ok({'paths': choose(kind, initial=downloads.picker_start(service.store))})
         return ok({'paths': choose(kind)})
 
     @app.post('/api/upload')
-    async def upload(request: Request, course_id: str, filename: str):
+    async def upload(request: Request, course_id: str, filename: str, relative_path: str = ''):
         service.store.course_header(course_id)
         safe_name = filename.replace('\\', '/').rsplit('/', 1)[-1]
-        if not safe_name or Path(safe_name).suffix.lower() not in SUPPORTED or len(safe_name) > 220:
+        if not safe_name or len(safe_name) > 220 or ':' in safe_name:
             raise DataError('文件名或资料格式暂不支持')
-        folder = root / '.workbench' / 'imports' / uuid.uuid4().hex
+        parts = (relative_path or safe_name).replace('\\', '/').split('/')
+        if (parts[-1] != safe_name or len(parts) > 60 or
+                any(not p or ':' in p or p in ('.', '..') or p != p.rstrip('. ') for p in parts)):
+            raise DataError('已跳过依赖、隐藏文件或不安全的相对路径')
+        if reason := next((why for p in parts if (why := skip_reason(p))), ''):
+            return ok({'skipped': [{'name': '/'.join(parts), 'reason': reason}]})
+        if Path(safe_name).suffix.lower() not in SUPPORTED:
+            raise DataError('文件名或资料格式暂不支持')
+        folder = import_staging.new_folder(service.store, course_id)
+        folder = folder.joinpath(*parts[:-1])
         folder.mkdir(parents=True)
         target = folder / safe_name
         count = 0
@@ -552,10 +837,11 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
                     output.write(block)
             if not count:
                 raise DataError('不能添加空文件')
+            service.store.course_header(course_id)
         except BaseException:
             target.unlink(missing_ok=True)
             raise
-        return ok({'path': str(target), 'name': safe_name, 'size': count, 'kind': material_kind(safe_name)})
+        return ok({'path': str(target), 'name': '/'.join(parts), 'size': count, 'kind': material_kind(safe_name)})
 
     @app.post('/api/dictation')
     async def dictation(request: Request):
@@ -572,7 +858,8 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
 
     @app.post('/api/jobs')
     def queue(payload: dict):
-        return ok(annotated_job(create_job(service, jobs, payload)))
+        job = create_job(service, jobs, payload)
+        return ok(job if job['kind'] in ('code_index', 'skipped') else annotated_job(job))
 
     @app.post('/api/jobs/cancel')
     def cancel(payload: dict):
@@ -581,6 +868,10 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             from .build_workflow import reconcile_build
             reconcile_build(service, jobs, jobs.read(job['course_id'], job['settings']['parent_build_id']))
         return ok(annotated_job(job))
+
+    @app.post('/api/jobs/cancel-all')
+    def cancel_all(payload: dict):
+        return ok({'cancelled': jobs.cancel_all(payload['course_id'])})
 
     @app.post('/api/isbn')
     def isbn(payload: dict):
@@ -598,7 +889,7 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
     @app.post('/api/consent')
     def permission(payload: dict):
         if payload.get('allow') is True:
-            granted = consents.grant(payload['course_id'], payload['job_id'])
+            granted = consents.grant(payload['course_id'], payload['job_id'], payload.get('framework', 'codex'))
             job = jobs.read(payload['course_id'], payload['job_id'])
             if job['kind'] == 'slide_batch':
                 from .slide_guidance import plan_slide_batch
@@ -735,11 +1026,43 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         return HTMLResponse(printable_paper(paper, _study_locale(study_locale)),
                             headers={'Content-Disposition': f'attachment; filename="{paper["id"]}.html"'})
 
+    # An export is a local file operation, independent of the Agent job queue.
+    # Keep counters in memory only while its download is being prepared.
+    shares, share_lock = {}, threading.Lock()
+
+    @app.get('/api/export-offline/status')
+    def offline_status(course_id: str):
+        with share_lock:
+            return ok(shares.get(course_id, {}))
+
+    @app.post('/api/export-offline')
+    def export_offline_web(payload: dict):
+        from .offline_export import export_offline
+        cid = payload['course_id']
+        destination = downloads.destination(service.store, payload)
+        with share_lock:
+            if cid in shares:
+                raise DataError('这门课程正在打包，请等待当前导出完成。')
+            shares[cid] = {'stage': 'course'}
+
+        def update(**progress):
+            with share_lock:
+                shares[cid] = progress
+        try:
+            result = export_offline(service, packages, web, payload, update)
+            if destination:
+                result.update(downloads.save_archive(service.store, cid, result['archive_id'], destination))
+            return ok(result)
+        finally:
+            with share_lock:
+                shares.pop(cid, None)
+
     @app.post('/api/export')
     def export(payload: dict):
         from .localized_export import write_study_archive
         cid = payload['course_id']
         locale = _study_locale(payload.get('study_locale'))
+        destination = downloads.destination(service.store, payload)
         result = packages.export(cid, payload.get('package_id'))
         directory = Path(result['directory'])
         course = service.store.course_dir(cid)
@@ -748,7 +1071,15 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
                                       lambda texts, target: translation_setup.translate(course, texts, target), filenames)
         relative = archive.relative_to(service.store.course_dir(cid)).as_posix()
         result['download_url'] = f'/api/download?course_id={cid}&path={relative}'
+        result['archive_id'] = result['export_id']
+        if destination:
+            result.update(downloads.save_archive(service.store, cid, result['archive_id'], destination))
         return ok(result)
+
+    @app.post('/api/save-export')
+    def save_export(payload: dict):
+        return ok(downloads.save_archive(service.store, payload['course_id'], payload.get('archive_id'),
+                                         downloads.settings(service.store)['directory']))
 
     @app.get('/api/download')
     def download(course_id: str, path: str):

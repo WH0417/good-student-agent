@@ -25,17 +25,38 @@ def retry_modules(service, jobs, build, retry):
         jobs.resume(cid, child['id'])
 
 
+def stop_pending_modules(store, cid, snapshot):
+    """Called under both intake and job locks. Do not restart modules on a late callback."""
+    from .jobs import ACTIVE_STATUSES
+    for job in snapshot:
+        if job['kind'] != 'build' or job['status'] not in ACTIVE_STATUSES | {'cancelled'}:
+            continue
+        path = store.contained(cid, f"jobs/{job['id']}/modules.json")
+        # A cancelled build without a plan cannot start modules. Corrupt
+        # plans cannot be scheduled either and must not block other stops.
+        try:
+            plan = json.loads(path.read_text(encoding='utf-8'))
+        except (FileNotFoundError, ValueError):
+            continue
+        if (not isinstance(plan, dict) or not plan or plan.get('stop_scheduling')
+                or (plan.get('scheduled') and plan.get('slides_reconciled'))):
+            continue
+        atomic_json(path, {**plan, 'stop_scheduling': True})
+
+
 def plan_build(service, jobs, build):
     """Called under the intake lock. Return the local job blocking generation, if any."""
     cid, jid = build['course_id'], build['id']
     path = service.store.contained(cid, f'jobs/{jid}/modules.json')
     plan = json.loads(path.read_text(encoding='utf-8')) if path.exists() else {}
+    if plan.get('stop_scheduling'):
+        return None
     from .slide_guidance import queue_build_slides
 
     if plan.get('scheduled'):
         # Older active builds may have a saved plan from before full deck
         # scheduling. Only reconcile the slide jobs; preserve other modules.
-        if not plan.get('slides_reconciled'):
+        if not plan.get('slides_reconciled') and not build['settings'].get('classroom_base_id'):
             queue_build_slides(service, jobs, build)
             atomic_json(path, {**plan, 'slides_reconciled': True})
         return None
@@ -44,7 +65,8 @@ def plan_build(service, jobs, build):
         return None
     if 'media_job_id' not in plan:
         state = service.store.read(cid)
-        ids = [sid for sid in build['source_ids'] if supports_media(state['sources'][sid])
+        selected = build['settings'].get('classroom_new_ids', build['source_ids'])
+        ids = [sid for sid in selected if supports_media(state['sources'][sid])
                and (supports_media(state['sources'][sid], handwritten=True)
                     or needs_recognition(state['sources'][sid]))]
         media = None
@@ -62,8 +84,9 @@ def plan_build(service, jobs, build):
             return media
 
     from .paper_workflow import queue_build_paper
-    queue_build_slides(service, jobs, build)
-    queue_build_paper(service, jobs, build)
+    if not build['settings'].get('classroom_base_id'):
+        queue_build_slides(service, jobs, build)
+        queue_build_paper(service, jobs, build)
     atomic_json(path, {**plan, 'scheduled': True, 'slides_reconciled': True})
     return None
 
