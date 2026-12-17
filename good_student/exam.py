@@ -83,6 +83,10 @@ def question_evidence(question, state, source_ids=None):
         kind = state['sources'].get(question.get('source_id'), {}).get('kind') or (question.get('source') or {}).get('kind')
         label = {'exam': '试卷原题', 'exercise': '练习原题', 'homework': '练习原题'}.get(kind, '资料原题')
         refs = [_question_ref(question, state['sources'])]
+        ref = question.get('source') or {}
+        if refs[0] and question.get('exam_transcript') and ref.get('end_page') and 'page' in refs[0]['locator']:
+            for page in range(ref['page'] + 1, ref['end_page'] + 1):
+                refs.append({**refs[0], 'locator': {'page': page}})
 
     active = _active_focus(state, scope)
     foci = [fid for fid in question.get('focus_ids', []) if fid in active]
@@ -139,6 +143,11 @@ def exam_blueprint(state, sid):
     source = state['sources'].get(sid, {})
     if source.get('kind') != 'exam' or source.get('status') not in ('complete', 'partial'):
         return []
+    index = state.get('exam_reviews', {}).get(sid)
+    if index and not index.get('legacy'):
+        return [{'title': row['title'], 'question_count': row.get('expected') or len(row['questions']),
+                 'exact': bool(row.get('expected')), **({'points': row['points']} if row.get('points') else {})}
+                for row in index['sections']]
     heads = {}
     for q in state['questions'].values():
         if q.get('source_id') != sid or q.get('origin') == 'ai_generated' or not q.get('label'):
@@ -206,7 +215,16 @@ def exam_blueprint(state, sid):
 
 def exam_source_ids(state, source_ids):
     """Only a readable and recognizably structured exam enables full simulation."""
-    return [sid for sid in source_ids if exam_blueprint(state, sid)]
+    available = []
+    for sid in source_ids:
+        layout = exam_blueprint(state, sid)
+        if layout:
+            try:
+                exam_originals(state, sid, layout)
+            except DataError:
+                continue
+            available.append(sid)
+    return available
 
 
 _STUDY_DOCUMENT = re.compile(
@@ -216,11 +234,35 @@ _NUMBERED_ITEM = re.compile(r'^(?:(?:第\s*[\d一二三四五六七八九十]+\s
                             r'|(?:\(\d{1,3}\))|(?:(?:question|problem|q)\s*[.#]?\s*\d+))\s*\S', re.I)
 
 
+def marked_exam_evidence(source):
+    """An answer-bearing PDF must show an exam cover AND scored question sections."""
+    if (source.get('kind') not in ('material', 'solution') or not source.get('filename', '').lower().endswith('.pdf')
+            or source.get('status') not in ('complete', 'partial')):
+        return None
+    pages = source.get('pages') or []
+    first = re.sub(r'\s+', '', (pages[0].get('text') or '')[:1200]) if pages else ''
+    if (not re.search('考试试卷|期末试卷|期末考试', first)
+            or re.search('模拟|仿真|样卷|样题|题库|习题|练习|讲评|复习提纲', first[:160] + source['filename'])):
+        return None
+    evidence = {}
+    for page in pages[:5]:
+        text = unicodedata.normalize('NFKC', (page.get('text') or '')[:10000])
+        if not re.search(r'(?:^|\s)(?:第?\d{1,2}[.、题])\s*\S', text):
+            continue
+        for m in re.finditer(r'([一二三四五六七八九十])\s*[.、(]\s*[^\n]{0,32}?\d+\s*分', text):
+            evidence.setdefault(m[1], {'page': page['number'], 'heading': m[0]})
+            if len(evidence) == 2:
+                return {'id': source['id'], 'filename': source['filename'], 'evidence': list(evidence.values())}
+    return None
+
+
 def possible_exam(source, store, cid):
     """Require two scored sections with actual question numbers before suggesting a paper."""
     from .chapter_sources import presentation_format
 
     name = source.get('filename') or ''
+    if candidate := marked_exam_evidence(source):
+        return candidate
     if (source.get('kind') != 'material' or source.get('status') not in ('complete', 'partial')
             or Path(name).suffix.lower() not in ('.pdf', '.docx', '.txt', '.md', '.markdown')
             or source.get('location_type') == 'slide' or _STUDY_DOCUMENT.search(name)
@@ -301,7 +343,7 @@ def _is_structure_ref(ref, state):
 
 
 def _fits_question_type(title, question):
-    if re.search(r'选择|multiple choice', title, re.I):
+    if re.search(r'选择|单选|多选|multiple choice', title, re.I):
         options = question.get('options') or []
         if not isinstance(options, list) or len(options) < 2 or any(not isinstance(option, str) for option in options):
             return False
@@ -317,6 +359,12 @@ def _fits_question_type(title, question):
 def exam_originals(state, sid, layout):
     """Resolve the complete ordered set of recognizable questions in one sample."""
     source = state['sources'][sid]
+    index = state.get('exam_reviews', {}).get(sid)
+    if index and not index.get('legacy'):
+        from .exam_review import ordered
+        if layout != exam_blueprint(state, sid):
+            raise DataError('试卷分区已变化，请重新组卷')
+        return ordered(state, sid, index)
     heads = {}
     found = {part['title']: [] for part in layout}
     for question in state['questions'].values():

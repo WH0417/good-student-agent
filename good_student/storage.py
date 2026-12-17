@@ -170,7 +170,8 @@ class Store:
                 raise DataError(f"题目记录 {qid} 损坏，已保留原文件")
             sid = question.get("source_id")
             source = state["sources"].get(sid) if isinstance(sid, str) else None
-            if question.get("origin") == "original" and isinstance(source, dict) and source.get("kind") == "exam":
+            if (question.get("origin") == "original" and isinstance(source, dict)
+                    and source.get("kind") == "exam" and not question.get("exam_transcript")):
                 restore_exam_choice(question)
         return state
 

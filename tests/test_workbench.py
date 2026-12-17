@@ -204,6 +204,31 @@ class WorkbenchTest(unittest.TestCase):
         self.assertTrue(response.json()["ok"], response.text)
         return response.json()["data"]
 
+    def test_archived_pdf_can_switch_role_without_a_new_job(self):
+        pdf = self.materials / '网络.pdf'
+        pdf.write_bytes(b'pdf placeholder')
+        service = self.app.state.service
+        src = service.import_material(self.cid, pdf, 'pdf_book', auto_process=False)['source']
+        sid = src['id']
+        with service.store.transaction(self.cid) as state:
+            state['sources'][sid].update(pages=[{'number':1, 'text':'分组交换'}], status='complete')
+        payload = dict(course_id=self.cid, source_id=sid, pdf_role='slides')
+        self.post('/api/pdf-role', payload)
+        course = self.get('/api/course', course_id=self.cid)
+        self.assertEqual(course['sources'][0]['pdf_display'], 'slides')
+        self.assertEqual(course['slide_coverage']['decks'][0]['status'], 'pending')
+        self.assertEqual(course['jobs'], [])
+        for change in ({'course_id': self.other}, {'pdf_role': 'exam'}):
+            result = self.client.post('/api/pdf-role', json={**payload, **change})
+            self.assertEqual(result.status_code, 400)
+        self.post('/api/pdf-role', dict(payload, pdf_role='book'))
+        self.assertEqual(self.get('/api/course', course_id=self.cid)['slide_coverage']['total'], 0)
+        job = self.post('/api/jobs', {'course_id':self.cid,'files':[str(pdf)],'kind':'build',
+                                       'settings':{'file_kinds':{str(pdf):'pdf_slides'}}})
+        self.assertEqual(job['source_ids'], [sid])
+        self.assertEqual(service.store.read(self.cid)['sources'][sid]['pdf_role'], 'slides')
+        self.assertEqual(self.client.post('/api/pdf-role', json=dict(payload, pdf_role='book')).status_code, 400)
+
     def queue(self):
         return self.post("/api/jobs", {"course_id": self.cid, "files": [str(self.source)],
                                        "request": "生成全科复习包"})

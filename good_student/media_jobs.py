@@ -6,6 +6,7 @@ import time
 
 from .ingest import AUDIO, IMAGES
 from .storage import DataError
+from .watermarks import needs_cleanup
 
 
 def supports_media(source, handwritten=False):
@@ -15,6 +16,8 @@ def supports_media(source, handwritten=False):
 
 def needs_recognition(source):
     """Low-confidence text stays reviewable. Retry only genuinely missing work."""
+    if needs_cleanup(source):
+        return True
     if source.get('status') == 'complete':
         return False
     if source.get('status') == 'partial' and (source.get('segments') or source.get('segment_count')):
@@ -123,14 +126,15 @@ def run_media_job(service, jobs, job, stop_event):
                                                        whole_image_focus=job['settings'].get('whole_image_focus', False)
                                                        or (integrated and source.get('kind') == 'course_focus'))
                 elif not needs_recognition(source) or (not integrated and source.get('status') == 'partial'
-                                                        and source.get('segments')):
+                                                        and source.get('segments') and not needs_cleanup(source)):
                     result = {'source': source, 'reused': True}
                 else:
-                    options = {'retry_missing_only': True} if integrated else {}
+                    options = {'retry_missing_only': True} if integrated or needs_cleanup(source) else {}
                     result = service.process_source(cid, sid, on_progress=on_progress, **options)
                 status = result['source']['status']
                 step['status'] = {'complete': 'completed', 'partial': 'partial'}.get(status, 'failed')
                 warnings = result['source'].get('warnings') or []
+                removed = result['source'].get('processing', {}).get('watermark_lines')
                 if warnings and step['status'] != 'completed':
                     step['message'] = str(warnings[0])
                 if step['status'] == 'failed':
@@ -138,6 +142,8 @@ def run_media_job(service, jobs, job, stop_event):
                                    'message': step.get('message') or '尚未读取到可用内容'})
                 if result.get('candidates'):
                     step['message'] = f"识别到 {len(result['candidates'])} 条待确认重点"
+                elif removed and step['status'] == 'completed':
+                    step['message'] = f"已过滤 {removed} 行水印"
             except (OSError, ValueError, RuntimeError) as exc:
                 step.update(status='failed', message=str(exc))
                 errors.append({'stage': module_name, 'source_id': sid, 'filename': step['title'], 'message': str(exc)})

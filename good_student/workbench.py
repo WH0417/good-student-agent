@@ -16,6 +16,7 @@ from urllib.parse import urlencode
 import webbrowser
 
 from .packages import PackageManager
+from .ingest import PDF_ROLES
 from .code_sources import CODE_EXTENSIONS, path_skip_reason, skip_reason, upload_name
 from .service import StudentService
 from .storage import CourseDeleted, DataError, atomic_json, exam_exclusions_text, file_lock, now
@@ -161,7 +162,7 @@ def _create_job(service, jobs, payload, skipped):
     settings = payload.get('settings') or {}
     if not isinstance(settings, dict):
         raise DataError('任务设置无效')
-    settings = {k: v for k, v in settings.items() if not k.startswith('classroom_')}
+    settings = {k: v for k, v in settings.items() if not k.startswith('classroom_') and k != 'exam_reread'}
     locale = _study_locale(payload.get('study_locale', settings.get('study_locale')))
     if locale:
         settings = {**settings, 'study_locale': locale}
@@ -194,8 +195,8 @@ def _create_job(service, jobs, payload, skipped):
     file_kinds = settings.get('file_kinds', {})
     if not isinstance(file_kinds, dict):
         raise DataError('资料类型设置无效')
-    valid_kinds = {'auto', 'material', 'course_focus', 'exam', 'exercise', 'solution', 'transcript', 'summary', 'audio', 'classroom', 'code'}
-    if any(kind not in valid_kinds for kind in file_kinds.values()):
+    valid_kinds = {'auto', 'material', 'course_focus', 'exam', 'exercise', 'solution', 'transcript', 'summary', 'audio', 'classroom', 'code', *PDF_ROLES}
+    if any(not isinstance(kind, str) or kind not in valid_kinds for kind in file_kinds.values()):
         raise DataError('资料类型无效')
     if kind == 'build' and settings.get('resume_job_id'):
         from .build_workflow import plan_build, retry_modules, retryable_modules
@@ -252,6 +253,8 @@ def _create_job(service, jobs, payload, skipped):
             raise DataError(f'资料不存在或格式暂不支持：{path}')
         resolved = path.resolve()
         requested_kind = file_kinds.get(raw, file_kinds.get(str(resolved), 'auto'))
+        if requested_kind in PDF_ROLES and resolved.suffix.lower() != '.pdf':
+            raise DataError('仅 PDF 资料可以指定为课件或教材。')
         if resolved.suffix.lower() in CODE_EXTENSIONS:
             requested_kind = 'code'
         if kind == 'media':
@@ -677,10 +680,40 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             mode, _ = register(service.store, cid, [], payload['mode'])
         return ok({'mode': mode})
 
+    @app.post('/api/pdf-role')
+    def pdf_role(payload: dict):
+        from .jobs import ACTIVE_STATUSES
+        cid, sid = payload['course_id'], payload.get('source_id')
+        with file_lock(service.store.contained(cid, 'jobs/.intake.lock'), timeout=15):
+            if any(job['status'] in ACTIVE_STATUSES and sid in job['source_ids'] and
+                   job['kind'] in ('build', 'slide_batch', 'slides', 'slide_explain') for job in jobs.list(cid)):
+                raise DataError('这份 PDF 正在整理，请在任务结束后更改。')
+            return ok(service.set_pdf_role(cid, sid, payload.get('pdf_role')))
+
     @app.post('/api/classroom/decision')
     def decide_classroom(payload: dict):
         from .classroom_flow import decide
         return ok(decide(service, packages, payload))
+
+    @app.get('/api/exam-review')
+    def exam_review(course_id: str, source_id: str):
+        from .exam_review import report
+        return ok(report(service.store.read(course_id), source_id, jobs.list(course_id), detail=True))
+
+    @app.post('/api/exam-review')
+    def edit_exam(payload: dict):
+        from .exam_review import update
+        with file_lock(service.store.contained(payload['course_id'], 'jobs/.intake.lock'), timeout=15):
+            result = update(service, jobs, payload)
+        if 'job' in result:
+            result['job'] = consents.annotate(result['job'])
+        return ok(result)
+
+    @app.get('/api/paper')
+    def saved_paper(course_id: str, paper_id: str):
+        if not paper_id:
+            raise DataError('请选择仿真卷')
+        return ok(read_paper(service, jobs, course_id, paper_id))
 
     @app.get('/api/course')
     def course(course_id: str):
@@ -717,6 +750,10 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
                                           version=versions['content_version']) for j in course_jobs]
         from .slide_guidance import slide_coverage
         response['slide_coverage'] = slide_coverage(service, state, course_jobs)
+        decks = {deck['source_id'] for deck in response['slide_coverage']['decks']}
+        for source in response['sources']:
+            if source['kind'] == 'material' and source['filename'].lower().endswith('.pdf'):
+                source['pdf_display'] = 'slides' if source['id'] in decks else 'book'
         from .handwriting import list_handwritten_candidates
         response['focus_candidates'] = list_handwritten_candidates(state)
         response['paper'] = read_paper(service, jobs, course_id, snapshot=course_jobs)
@@ -732,6 +769,9 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
             for sid in exam_source_ids(state, list(state['sources']))
         ]
         response['exam_candidates'] = possible_exams(state, service.store)
+        from .exam_review import report
+        response['exam_reports'] = [report(state, sid, course_jobs) for sid, item in state['sources'].items()
+                                    if item.get('kind') == 'exam']
         response['consent'] = consents.describe(course_id)
         response['runner'] = runner.snapshot() if runner else {'available': False, 'status': 'manual'}
         response['package'] = packages.read(course_id, state=state)
@@ -1023,7 +1063,9 @@ def create_app(data_dir, token, *, web_dir=None, defaults=None, test_mode=False)
         if not paper_id:
             raise DataError('请选择要导出的仿真卷')
         paper = read_paper(service, jobs, course_id, paper_id)
-        return HTMLResponse(printable_paper(paper, _study_locale(study_locale)),
+        from .source_preview import source_page_image
+        return HTMLResponse(printable_paper(paper, _study_locale(study_locale),
+                            original_page=lambda sid, page: source_page_image(service, course_id, sid, page)),
                             headers={'Content-Disposition': f'attachment; filename="{paper["id"]}.html"'})
 
     # An export is a local file operation, independent of the Agent job queue.

@@ -24,6 +24,78 @@ class ChapterSourcesTest(unittest.TestCase):
                 'pages': [{'number': i, 'text': text} for i, text in enumerate(texts, 1)]}
         return self.svc.store.contained(self.cid, path)
 
+    def test_pdf_without_exporter_reopens_existing_book_as_slides_without_rewriting(self):
+        try:
+            from pypdf import PdfWriter
+        except ImportError:
+            self.skipTest("pypdf fixture unavailable")
+        from good_student.slide_guidance import slide_coverage
+        pages = ['数据链路层\n帧的封装\n接收端如何判断帧边界？'] * 6
+        for sid, name, size, texts in (
+            ('ch2', 'CH2-2ed 示例通信.pdf', (842, 595), pages),
+            ('dense', '横向论文.pdf', (842, 595), ['长段落' * 201] * 6),
+            ('normal', '笔记.pdf', (595, 842), pages),
+            ('book', '网络教材.pdf', (842, 595), pages),
+            ('exam', '期末真题.pdf', (842, 595), pages),
+        ):
+            path = self.add(sid, name, texts)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            writer = PdfWriter()
+            for i in range(6):
+                writer.add_blank_page(*size)
+            writer.write(path)
+        manifest = {'id':'pkg_000000000001', 'course_id':self.cid, 'source_ids':['ch2'],
+                    'chapters':[{'id':'original', 'title':'示例通信', 'source_ids':['ch2'], 'status':'pending',
+                                 'material_bindings':[{'source_id':'ch2','format':'book','start_page':2,'end_page':4}]}]}
+        target = self.svc.store.contained(self.cid, 'packages/' + manifest['id'] + '/manifest.json')
+        atomic_json(target, manifest)
+        original = target.read_bytes()
+        state = self.svc.store.read(self.cid)
+        self.assertEqual(slide_sources(state, self.svc.store), ['ch2'])
+        coverage = slide_coverage(self.svc, state, [])
+        self.assertEqual([(d['source_id'], d['status']) for d in coverage['decks']], [('ch2', 'pending')])
+        def decks():
+            return chapter_insights(self.svc, self.cid, manifest['id'], 'original')['slides']['decks']
+        self.assertEqual([p['ref']['locator'] for p in decks()[0]['pages']], [{'page':i} for i in (2,3,4)])
+        self.svc.set_pdf_role(self.cid, 'ch2', 'book')
+        self.assertEqual(decks(), [])
+        self.svc.set_pdf_role(self.cid, 'ch2', 'auto')
+        self.assertEqual(len(decks()), 1)
+        self.svc.set_pdf_role(self.cid, 'normal', 'slides')
+        self.assertIn('normal', slide_sources(self.svc.store.read(self.cid), self.svc.store))
+        self.assertEqual(target.read_bytes(), original)
+
+    def test_unbound_pdf_can_be_added_to_old_directory_but_other_sources_stay_out(self):
+        self.add('main', '网络.pptx', ['网络'])
+        self.add('extra', '分组交换.pdf', ['数据包'])
+        self.add('excluded', '不考课件.pdf', ['附件'])
+        self.add('later', '后补课件.pdf', ['其他'])
+        self.svc.set_pdf_role(self.cid, 'extra', 'slides')
+        state = self.svc.store.read(self.cid)
+        plans = material_chapters(self.svc.store, self.cid, state, ['main'])
+        manifest = {'chapters': plans, 'source_ids': ['main', 'extra', 'excluded'],
+                    'excluded_source_ids': ['excluded']}
+        projected = chapter_directory(self.svc.store, self.cid, state, manifest)
+        self.assertEqual([p['primary_source_id'] for p in projected], ['main', 'extra'])
+        self.assertEqual(projected[1]['status'], 'source')
+        self.assertEqual(len(manifest['chapters']), 1)
+
+    def test_import_pdf_role_reuses_content_and_rejects_wrong_types(self):
+        pdf = self.svc.store.root.parent / '竖版.PDF'
+        pdf.write_bytes(b'pdf fixture')
+        def register(role):
+            return self.svc.import_material(self.cid, pdf, role, auto_process=False)['source']
+        source = register('material')
+        slides = register('pdf_slides')
+        self.assertEqual((slides['id'], slides['pdf_role'], slides['kind']), (source['id'], 'slides', 'material'))
+        self.assertEqual(register('material')['pdf_role'], 'slides')
+        self.assertEqual(register('pdf_book')['pdf_role'], 'book')
+        self.assertEqual(len(self.svc.store.read(self.cid)['sources']), 1)
+        with self.assertRaises(DataError):
+            self.svc.set_pdf_role(self.cid, register('exam')['id'], 'slides')
+        with self.assertRaises(DataError):
+            self.svc.import_material(self.cid, pdf.with_suffix('.txt'), 'pdf_slides')
+
     def test_old_topic_citations_do_not_become_its_decks(self):
         self.add('src_a', '文件系统.pdf', ['文件系统', '数据块'], kind='material')
         # Use actual exporter metadata, without relying on the filename or geometry.

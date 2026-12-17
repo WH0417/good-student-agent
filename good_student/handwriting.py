@@ -10,6 +10,7 @@ import unicodedata
 
 from .ingest import stable_id
 from .ocr import IMAGE_SUFFIXES
+from .watermarks import is_stamp, needs_cleanup
 from .storage import DataError
 
 
@@ -146,7 +147,7 @@ def _recheck_markers(service, cid, source, state, on_progress):
                     crop.close()
                     sx, sy = width / original.width, height / original.height
                 for row in rows:
-                    if (row["confidence"] or 0) < 0.75 or not row["box"]:
+                    if (row["confidence"] or 0) < 0.75 or not row["box"] or is_stamp(row["text"]):
                         continue
                     refined.append({"text": row["text"], "locator": {
                         **locator, "ocr_pass": "annotation_crop", "ocr_confidence": row["confidence"],
@@ -167,7 +168,11 @@ def process_handwritten_focus(service, cid, sid, on_progress=None, *, whole_imag
         raise DataError("请先在当前课程归档需要识别手写重点的图片")
 
     reused_ocr = source.get("status") in ("complete", "partial") and bool(source.get("segments"))
-    if not reused_ocr:
+    if reused_ocr and needs_cleanup(source):
+        service.process_source(cid, sid, on_progress=on_progress, retry_missing_only=True)
+        state = service.store.read(cid)
+        source = state["sources"][sid]
+    elif not reused_ocr:
         service.process_source(cid, sid, on_progress=on_progress)
         state = service.store.read(cid)
         source = state["sources"][sid]

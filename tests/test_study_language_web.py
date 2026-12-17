@@ -686,6 +686,8 @@ class StudyLanguageWebTest(unittest.TestCase):
         self.assertEqual(index_button.get_attribute("aria-expanded"), "true")
         sidebar = p.locator("#workbench-sidebar")
         toggle = p.locator("#sidebar-toggle")
+        beside_brand = sidebar.locator(".brand + #sidebar-toggle")
+        self.assertTrue(beside_brand.is_visible())
         width = p.locator(".chapter-content").bounding_box()["width"]
         index_button.press("Enter")
         self.assertFalse(index.is_visible())
@@ -694,6 +696,8 @@ class StudyLanguageWebTest(unittest.TestCase):
         self.assertGreater(p.locator(".chapter-content").bounding_box()["width"], width + 100)
         toggle.press("Space")
         self.assertFalse(sidebar.is_visible())
+        self.assertTrue(p.locator(".topbar > #sidebar-toggle").is_visible())
+        self.assertTrue(toggle.evaluate("el => el === document.activeElement"))
         self.assertEqual(p.locator(".workspace").bounding_box()["x"], 0)
         p.reload()
         body.get_by_role("button", name="显示全部待核对内容").wait_for()
@@ -704,6 +708,10 @@ class StudyLanguageWebTest(unittest.TestCase):
         self.assertEqual(toggle.get_attribute("aria-label"), "Expand navigation")
         toggle.click()
         sidebar.wait_for()
+        self.assertTrue(beside_brand.is_visible())
+        self.assertEqual(toggle.get_attribute("aria-label"), "Collapse navigation")
+        self.assertLessEqual(toggle.bounding_box()["x"] + toggle.bounding_box()["width"],
+                             p.locator(".course-switcher").bounding_box()["x"])
         p.get_by_role("button", name="Show chapter list").click()
         index.wait_for()
         body.get_by_role("button", name="Show all review notes").click()

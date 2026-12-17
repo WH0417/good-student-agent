@@ -1,10 +1,12 @@
 """Printable offline copy of one saved paper and its separate answer key."""
 from html import escape
+from base64 import b64encode
 
 from .packages import answer_basis_label
+from .storage import DataError
 
 
-def printable_paper(result, locale):
+def printable_paper(result, locale, *, original_page=None):
     en = locale == 'en'
 
     def label(zh, english):
@@ -36,6 +38,7 @@ def printable_paper(result, locale):
         questions.append(f'<p>{label("总分", "Total points")} {safe(sheet["total_points"])}</p>')
     answers = [f'<h1>{label("参考答案与解析", "Answers and explanations")}</h1>']
     number = 0
+    figures = {}
     for section in sheet['sections']:
         heading = safe(section['title'])
         if section.get('points') is not None:
@@ -47,6 +50,22 @@ def printable_paper(result, locale):
             item = bank[qid]
             options = ''.join(f'<p>{safe(option)}</p>' for option in item.get('options', []))
             source = references(item.get('question_source', {}).get('refs'))
+            if original_page and item.get('requires_original_page'):
+                for ref in item.get('question_source', {}).get('refs', []):
+                    page = ref['locator'].get('page')
+                    if not page or not ref.get('filename', '').lower().endswith('.pdf'):
+                        continue
+                    key = ref['source_id'], page
+                    if key not in figures:
+                        caption = label(f'第 {page} 页原图', f'Original page {page}')
+                        try:
+                            png = original_page(*key)
+                            img = f'<img alt="{caption}" src="data:image/png;base64,{b64encode(png).decode()}">'
+                        except (DataError, OSError):
+                            img = label('此页未能嵌入，请参考原文件。', 'See the original file for this page.')
+                        figures[key] = f'<figure id="source-{page}"><figcaption>{caption}</figcaption>{img}</figure>'
+                    source += f'<a href="#source-{page}">' + label(
+                        f'查看第 {page} 页图表（可能含答案）', f'View page {page} (may include answers)') + '</a> '
             questions.append(f'<article><p><b>{number}.</b> {safe(item["question"])}</p>{options}{source}</article>')
             evidence = references(item.get('answer_source_refs'))
             explanation_refs = references(item.get('explanation_source_refs'))
@@ -56,6 +75,8 @@ def printable_paper(result, locale):
                            f'<p>{safe(item["answer"])}</p><p>{safe(item["explanation"])}</p>{evidence}</article>')
     style = ('body{font:1rem/1.6 system-ui,sans-serif;max-width:54rem;margin:2rem auto;padding:0 1rem}'
              'p,small{white-space:pre-wrap;overflow-wrap:anywhere}article{margin-bottom:1.6rem}'
-             'small{color:#44535b}.answers{margin-top:4rem}@media print{.answers{break-before:page}h2{break-after:avoid}}')
+             'small{color:#44535b}.answers{margin-top:4rem}img{max-width:100%}figure{margin:2rem 0}'
+             '@media print{.answers,figure{break-before:page}h2{break-after:avoid}}')
     return (f'<!doctype html><html lang="{label("zh-CN", "en")}"><meta charset="utf-8"><title>{title}</title>'
-            f'<style>{style}</style><main>{"".join(questions)}<section class="answers">{"".join(answers)}</section></main></html>')
+            f'<style>{style}</style><main>{"".join(questions)}<section class="answers">{"".join(answers)}</section>'
+            f'{"".join(figures.values())}</main></html>')

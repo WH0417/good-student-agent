@@ -12,9 +12,9 @@ import os
 from pathlib import Path
 import re
 
+from .watermarks import LOW_CONFIDENCE, UNCERTAIN, clean_document, is_legacy_ocr, is_stamp
 
 IMAGE_SUFFIXES = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
-LOW_CONFIDENCE = 0.75
 
 
 def _sequence(value):
@@ -109,7 +109,8 @@ def _text_from_pdf_page(page):
 
 
 def _usable_native_text(text):
-    # Page numbers or a repeated footer are not evidence that a scan was read.
+    # A searchable scanner stamp on top of a page image must not bypass OCR.
+    text = "\n".join(line for line in text.splitlines() if not is_stamp(line))
     meaningful = re.sub(r"\s|[^\w\u3400-\u9fff]", "", text)
     chinese = re.findall(r"[\u3400-\u9fff]", meaningful)
     return len(chinese) >= 8 or (len(meaningful) >= 24 and bool(re.search(r"[A-Za-z]", meaningful)))
@@ -117,6 +118,20 @@ def _usable_native_text(text):
 
 class ProgressCallbackError(ValueError):
     """A reporting failure must not be mistaken for a broken document page."""
+
+
+def clean_archived(source):
+    """Reuse the already loaded snapshot unless actual page recognition is needed."""
+    if not is_legacy_ocr(source):
+        return None
+    from .media_jobs import needs_recognition
+    clean_document(source)
+    if needs_recognition(source):
+        return None
+    native = {p["page"] for p in source["page_results"] if p.get("method") == "native_text"}
+    if any(p["number"] in native and not _usable_native_text(p["text"]) for p in source["pages"]):
+        return None
+    return source
 
 
 def process_document(path: Path, work_dir: Path, *, engine=None, on_progress=None, retry_missing_only=False) -> dict:
@@ -180,8 +195,14 @@ def process_document(path: Path, work_dir: Path, *, engine=None, on_progress=Non
             return False
         record, page, segments = saved.get('record'), saved.get('page'), saved.get('segments')
         if (not isinstance(record, dict) or record.get('page') != number or not isinstance(page, dict)
-                or page.get('number') != number or not isinstance(segments, list)):
+                or page.get('number') != number or not isinstance(page.get('text'), str)
+                or not isinstance(segments, list)
+                or any(not isinstance(s, dict) or not isinstance(s.get('text'), str)
+                       or not isinstance(s.get('locator'), dict) or s['locator'].get('page') != number
+                       for s in segments)):
             return False
+        if record.get('method') == 'native_text' and not _usable_native_text(page.get('text') or ''):
+            return False  # An older checkpoint may have accepted a watermark as the entire page.
         # Automatic recovery fills real gaps. An explicit OCR retry may improve low confidence text.
         reviewable = (retry_missing_only and record.get('status') == 'partial' and record.get('method') == 'ocr'
                       and segments and isinstance(page.get('text'), str) and page['text'].strip())
@@ -216,9 +237,10 @@ def process_document(path: Path, work_dir: Path, *, engine=None, on_progress=Non
                 if not lines:
                     record["status"] = "partial"
                     record["warnings"].append("本页未识别到文字，需要查看原图")
-                elif any(line["confidence"] is None or line["confidence"] < LOW_CONFIDENCE for line in lines):
+                elif any((line["confidence"] is None or line["confidence"] < LOW_CONFIDENCE)
+                         and not is_stamp(line["text"]) for line in lines):
                     record["status"] = "partial"
-                    record["warnings"].append("本页存在低置信或未返回置信度的文字，需核对原图")
+                    record["warnings"].append(UNCERTAIN)
             except (ImportError, ModuleNotFoundError) as exc:
                 record["status"] = "pending"
                 record["warnings"].append("OCR 依赖未就绪：" + str(exc))
@@ -307,6 +329,7 @@ def process_document(path: Path, work_dir: Path, *, engine=None, on_progress=Non
             result["page_results"].append({"page": len(result["page_results"]) + 1,
                                             "status": "failed", "method": "unreadable", "warnings": [str(exc)]})
 
+    clean_document(result)
     records = result["page_results"]
     has_text = any(page["text"].strip() for page in result["pages"])
     if records and all(page["status"] == "complete" for page in records) and has_text:

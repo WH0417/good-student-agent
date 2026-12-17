@@ -24,6 +24,9 @@ def _scope(service, job):
     sources = job['source_ids']
     if any(sid not in frozen or state['sources'].get(sid, {}).get('sha256') != frozen[sid] for sid in sources):
         raise DataError('本轮资料版本已变化，请重新选择资料')
+    revision = job['settings'].get('exam_revision')
+    if revision and revision != state.get('exam_reviews', {}).get(selected, {}).get('revision'):
+        raise DataError('原卷校对内容已更新，请重新组卷')
     layout = exam_blueprint(state, selected) if selected in sources else []
     if not layout:
         filename = state['sources'].get(selected, {}).get('filename', '')
@@ -79,7 +82,9 @@ def _prepare_answer(manager, original, state, manifest, item):
     question = manager._answer_evidence(state, manifest, manifest, question, prepared, refs or [])
     question.update(question_evidence(question, state, manifest['source_ids']))
     question = _flag_visible_answer(question)
-    if _CONTEXT_CUE.search(question['question']):
+    if question.get('requires_original_page'):
+        question['independent_eligible'] = False
+    elif _CONTEXT_CUE.search(question['question']):
         note = '原题引用图表或共用材料，请对照标注的原卷页作答。'
         question['practice_note'] = ' '.join(filter(None, [question.get('practice_note'), note]))
         question['requires_original_page'] = True
@@ -163,7 +168,7 @@ def prepare_paper(service, job):
         needed = [qid for qid in ids if qid not in answers]
         if needed:
             missing.append({'title': title, 'count': len(needed), 'original_question_ids': needed})
-    paper = {'title': f"{state['course']['name']} · 往年卷原题",
+    paper = {'title': f"{state['course']['name']} · {state['sources'][sample]['filename']} · 往年卷原题",
              'source_refs': [_sample_reference(state, sample)], 'sections': sections,
              'policy': PAST_EXAM_POLICY}
     if all('points' in section for section in sections):

@@ -212,6 +212,10 @@ def grade_answer(question: dict, answer: str, tolerance=None) -> dict:
     key = question_tools.answer_key(normalized_question)
     if key is None:
         return {"result": "unsure", "reference_answer": reference, "reason": "缺少参考答案或需要根据过程进行人工或 Agent 评阅"}
+    if key[0] == 'choice' and question.get('multiple_choice') and re.fullmatch(r'[A-Ha-h]+', answer.strip()):
+        # The checkbox group posts a compact sequence (e.g. AC), while the
+        # upstream grader expects separate tokens to avoid matching prose.
+        answer = ' '.join(answer.strip().upper())
     if key[0] == "number":
         expected = _number(question_tools._first_line(reference), strict=True)
         actual = _number(answer, strict=False)

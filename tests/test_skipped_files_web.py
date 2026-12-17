@@ -90,6 +90,36 @@ class SkippedFilesWebTest(unittest.TestCase):
             panel.locator("summary").click()
         return panel
 
+    def test_pdf_role_on_import_and_archived_materials(self):
+        p = self.page
+        self.scan_result["files"].append({"name":"课程.PDF", "path":"D:/project/课程.PDF",
+                                         "kind":"material", "size":1245})
+        self.scan()
+        pdf = p.get_by_label("课程.PDF 的资料类型", exact=True)
+        expect(pdf).to_have_value("material")
+        expect(p.get_by_label("lesson.md 的资料类型", exact=True).locator("option[value=pdf_slides]")).to_have_count(0)
+        pdf.select_option(label="按 PPT 讲解")
+        p.get_by_role("button", name="提交整理任务", exact=True).click()
+        p.wait_for_function("() => !document.querySelector('#toast').hidden")
+        self.assertEqual(self.jobs[0]["settings"]["file_kinds"]["D:/project/课程.PDF"], "pdf_slides")
+        source = {"id":"s1", "kind":"material", "filename":"课堂资料.pdf", "pdf_display":"slides", "status":"complete"}
+        def reclassify(route):
+            payload = route.request.post_data_json
+            self.assertEqual(payload['source_id'], "s1")
+            source['pdf_role'] = payload['pdf_role']
+            route.fulfill(json={"ok":True,"data":payload})
+        p.route(BASE + 'api/course?*', lambda route: route.fulfill(json={"ok": True, "data": {
+            "course":self.courses["Linux"], "sources":[source], "jobs":[]}}))
+        p.route(BASE + 'api/pdf-role', reclassify)
+        p.reload()
+        select = p.locator(".pdf-role")
+        expect(select.locator("option:checked")).to_contain_text("自动 · PPT 课件")
+        select.select_option(label="作为教材")
+        expect(p.locator("#toast")).to_contain_text("已保存 PDF 用途")
+        p.reload()
+        expect(select).to_have_value("book")
+        self.assertEqual(len(self.jobs), 1)
+
     def test_scan_submit_and_clear_preserve_valid_files(self):
         self.scan()
         panel = self.details()

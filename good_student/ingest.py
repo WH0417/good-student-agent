@@ -11,7 +11,8 @@ from .storage import DataError
 from .code_sources import CODE_EXTENSIONS, extract_code, file_key, upload_name
 from .vendor.coach import extract
 
-KINDS = ("transcript", "summary", "classroom", "code", "material", "course_focus", "scope", "exam", "exercise", "solution", "audio")
+PDF_ROLES = {"pdf_slides": "slides", "pdf_book": "book"}
+KINDS = ("transcript", "summary", "classroom", "code", "material", "course_focus", "scope", "exam", "exercise", "solution", "audio", *PDF_ROLES)
 AUDIO = {".wav", ".mp3", ".m4a", ".aac", ".ogg", ".flac", ".webm", ".mp4"}
 IMAGES = {".png", ".jpg", ".jpeg", ".webp", ".tif", ".tiff", ".bmp"}
 TEXT = {".txt", ".md", ".markdown", ".srt", ".vtt"}
@@ -98,6 +99,12 @@ def split_segments(text, suffix=".txt"):
 def identify(path, kind):
     path = Path(path).expanduser().resolve()
     suffix = path.suffix.lower()
+    pdf_role = PDF_ROLES.get(kind)
+    if pdf_role:
+        if suffix != '.pdf':
+            raise DataError('仅 PDF 资料可以指定为课件或教材。')
+        # The role changes display and lesson planning, never the source ID.
+        kind = 'material'
     if kind == 'classroom' and suffix in AUDIO:
         kind = 'audio'
     if suffix in CODE_EXTENSIONS and kind == 'material':
@@ -125,6 +132,8 @@ def identify(path, kind):
               "stored_path": "sources/" + source_id + path.suffix.lower(),
               "location_type": "page" if path.suffix.lower() == ".pdf" else
                                "slide" if path.suffix.lower() == ".pptx" else "text_block"}
+    if pdf_role:
+        source['pdf_role'] = pdf_role
     if kind == 'classroom':
         from .classroom import record_type
         source['record_type'] = record_type(source)

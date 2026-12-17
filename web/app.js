@@ -279,10 +279,19 @@
   function syncSidebar() {
     const control = $('#sidebar-toggle');
     const label = folds.sidebar ? ui('展开功能区', 'Expand navigation') : ui('收起功能区', 'Collapse navigation');
-    $('#workbench-sidebar').hidden = folds.sidebar;
+    const sidebar = $('#workbench-sidebar');
+    const focused = document.activeElement === control;
+    // Keep the same keyboard-accessible control outside the sidebar while hidden.
+    const host = folds.sidebar ? $('.topbar') : $('.sidebar-heading');
+    if (control.parentElement !== host) {
+      if (folds.sidebar) host.prepend(control);
+      else host.append(control);
+    }
+    sidebar.hidden = folds.sidebar;
     control.setAttribute('aria-expanded', String(!folds.sidebar));
     control.setAttribute('aria-label', label);
     control.title = label;
+    if (focused && document.activeElement !== control) control.focus({ preventScroll: true });
   }
   const state = {
     token: '', courses: [], defaults: {}, courseId: stored('course'), page: stored('page', 'overview'),
@@ -406,7 +415,8 @@
   };
   const runningJob = job => ['running', 'processing'].includes(jobStatus(job));
   const cancellableJob = job => ['awaiting_authorization', 'waiting_agent', 'queued', 'pending', 'running', 'processing'].includes(jobStatus(job));
-  const jobKindLabel = job => ({ build: t('章节整理'), code_lesson: t('代码讲解'), media: t('资料识别'), paper: t('独立出卷'), slides: t('课件原页索引'), slide_explain: t('课件主题讲解'), slide_batch: t('安排课件讲解'), question: t('知识答疑'), review: t('作答评阅'), challenge: t('答案重审') }[job.kind] || t('课程任务'));
+  const jobKindLabel = job => job.settings?.exam_reread ? ui('原题重读', 'Reread question')
+    : ({ build: t('章节整理'), code_lesson: t('代码讲解'), media: t('资料识别'), paper: t('独立出卷'), slides: t('课件原页索引'), slide_explain: t('课件主题讲解'), slide_batch: t('安排课件讲解'), question: t('知识答疑'), review: t('作答评阅'), challenge: t('答案重审') }[job.kind] || t('课程任务'));
   const progressFor = id => state.detail?.workbench?.reading?.[id] || state.detail?.progress?.[id] || {};
   const hasRead = id => ['read', 'self_assessed', 'practice_passed', 'explained'].includes(progressFor(id).status);
   function directoryProgress(chapter) {
@@ -1398,11 +1408,38 @@
     if (/\.(m4a|mp3|wav|ogg|flac|aac|wma|mp4|webm)$/i.test(file.path || file.name)) return 'audio';
     return 'auto';
   }
+  function pdfRoleSelect(source) {
+    const auto = source.pdf_role ? t('自动识别') : source.pdf_display === 'slides'
+      ? ui('自动 · PPT 课件', 'Auto · Slides') : ui('自动 · 教材', 'Auto · Textbook');
+    const choices = { auto, slides: t('按 PPT 讲解'), book: t('作为教材') };
+    const select = el('select', { class: 'pdf-role', 'data-pdf-role': source.id,
+      'aria-label': msg`${source.filename} 的资料类型` },
+      ...Object.entries(choices).map(([value, text]) => el('option', { value, text })));
+    select.value = source.pdf_role || 'auto';
+    select.onchange = () => runCourseAction(select, async context => {
+      try {
+        await api('/api/pdf-role', { course_id: context.id, source_id: source.id, pdf_role: select.value });
+      } catch (error) {
+        select.value = source.pdf_role || 'auto';
+        throw error;
+      }
+      if (context !== courseActionContext) return;
+      state.chapterInsights = state.chapterInsightsRequest = null;
+      await refreshCourse();
+      if (context !== courseActionContext) return;
+      const pending = list(state.detail?.slide_coverage?.decks).some(d => d.source_id === source.id && d.status === 'pending');
+      toast(pending ? ui('已加入 PPT 讲解，可点「补齐课件讲解」生成。', 'Added to slides. Select “Finish missing slide explanations” to generate lessons.')
+        : ui('已保存 PDF 用途。', 'PDF preference saved.'));
+    });
+    return select;
+  }
   function archivedKind(source) {
     const kind = t(kindNames[source.kind]) || source.kind || t('课程资料');
     if (['exam', 'audio', 'code', 'classroom', 'summary', 'transcript'].includes(source.kind)) return kind;
     const marked = state.examSources.has(source.id);
-    return el('div', { class: 'archive-kind' }, el('span', { text: marked ? t('往年试卷（本轮）') : kind }), el('button', {
+    const pdf = source.kind === 'material' && /\.pdf$/i.test(source.filename);
+    return el('div', { class: 'archive-kind' }, pdf && !marked ? pdfRoleSelect(source)
+      : el('span', { text: marked ? t('往年试卷（本轮）') : kind }), el('button', {
       type: 'button', class: 'button text small', text: marked ? t('取消标记') : t('设为往年卷'),
       'aria-label': `${marked ? t('取消往年卷标记') : t('设为往年卷')} ${source.filename || source.name || ''}`,
       'aria-pressed': String(marked), onclick: () => {
@@ -1470,7 +1507,15 @@
       error: t('需要检查') }[source.status] || source.status || t('已留存');
   }
   function pendingFileRow(file) {
-    const select = el('select', { 'aria-label': msg`${file.name} 的资料类型`, onchange: e => { state.fileKinds[file.path] = e.target.value; } }, ...Object.entries(selectableKindNames).map(([value, title]) => el('option', { value, text: t(title) }))); select.value = kindFor(file);
+    const choices = { ...selectableKindNames };
+    if (/\.pdf$/i.test(file.name || file.path)) {
+      choices.material = '课件 / 教材（自动）';
+      choices.pdf_slides = '按 PPT 讲解';
+      choices.pdf_book = '作为教材';
+    }
+    const select = el('select', { 'aria-label': msg`${file.name} 的资料类型`, onchange: e => { state.fileKinds[file.path] = e.target.value; } },
+      ...Object.entries(choices).map(([value, title]) => el('option', { value, text: t(title) })));
+    select.value = kindFor(file);
     return el('div', { class: 'file-item' }, el('label', {}, el('input', { type: 'checkbox', 'data-pending-path': file.path, checked: state.selectedFiles.has(file.path), onchange: e => { e.target.checked ? state.selectedFiles.add(file.path) : state.selectedFiles.delete(file.path); updateScopeSummary(); } }), el('span', { class: 'type-icon', text: (file.name || file.path).split('.').pop().slice(0, 4).toUpperCase() }), el('span', {}, el('span', { class: 'file-name', text: file.name || file.path.split(/[\\/]/).pop(), title: file.path }), el('span', { class: 'file-size', text: humanSize(file.size) }))), select);
   }
   function pendingFilesPanel() {
@@ -2173,24 +2218,29 @@
       refs(item.source_refs, `comparison:${key}`, { previewPages: true }), supplements.forLink('comparison_ids', item.id), footer);
   }
 
-  function cleanNodeLabel(text) { return plain(text).trim().replace(/^[-*#]+\s*/, '').replace(/^([\w\u4e00-\u9fff-]+)?\(\((.+)\)\)$/, '$2').replace(/^[\w-]+\["?(.*?)"?\]$/, '$1').replace(/^"|"$/g, '').replace(/<[^>]*>/g, '').trim(); }
+  function cleanNodeLabel(text) {
+    return plain(text).trim().replace(/^[-*#]+\s+/, '').replace(/^([\w\u4e00-\u9fff-]+)?\(\((.+)\)\)$/, '$2')
+      .replace(/^[\w-]+\["?(.*?)"?\]$/, '$1').replace(/^"|"$/g, '').replace(/<br\s*\/?>/gi, ' ')
+      .replace(/<\/?(?:em|b|strong|i|u|span|code)>/gi, '').trim();
+  }
   function mapTree(source, fallbackTitle) {
     if (source && typeof source === 'object') {
-      const convert = item => ({ label: item.label || item.title || item.text || item.name || t('知识点'), chapter_id: item.chapter_id, focus_ids: list(item.focus_ids), importance: item.importance, children: list(item.children).map(convert) });
+      const convert = item => ({ label: typeof item === 'string' ? item : item.label || item.title || item.text || item.name || t('知识点'), chapter_id: item.chapter_id, focus_ids: list(item.focus_ids), importance: item.importance, children: list(item.children).filter(Boolean).map(convert) });
       if (Array.isArray(source)) return { label: fallbackTitle || currentCourse().name, children: source.map(convert) };
       return convert(source);
     }
     let text = plain(source).replace(/^\s*```(?:mermaid)?\s*\n?/i, '').replace(/\n?\s*```\s*$/, '').replace(/\r\n?/g, '\n');
     if (/^\s*(?:flowchart|graph)\b/m.test(text)) {
-      const nodes = new Map(); const edges = []; const children = new Set();
+      const nodes = new Map(); const edges = new Map(); const children = new Set();
       const pattern = /([\w\u4e00-\u9fff-]+)\s*(?:\[([^\]]+)\]|\(\(([^)]+)\)\)|\(([^)]+)\)|\{([^}]+)\})/g; let match;
       while ((match = pattern.exec(text))) nodes.set(match[1], cleanNodeLabel(match[2] || match[3] || match[4] || match[5]));
       for (const row of text.split(/[\n;]/)) {
-        if (!/(?:-->|---|-.->|==>)/.test(row)) continue;
-        const ids = row.split(/-->|---|-.->|==>/).map(part => part.trim().replace(/^\|[^|]*\|\s*/, '').match(/^([\w\u4e00-\u9fff-]+)/)?.[1]).filter(Boolean);
+        if (!/(?:-->|---|-\.->|==>)/.test(row)) continue;
+        const ids = row.split(/-->|---|-\.->|==>/).map(part => part.trim().replace(/^\|[^|]*\|\s*/, '').match(/^([\w\u4e00-\u9fff-]+)/)?.[1]).filter(Boolean);
         for (let n = 0; n < ids.length - 1; n++) {
           const [from, to] = [ids[n], ids[n + 1]];
-          if (!edges.some(edge => edge[0] === from && edge[1] === to)) edges.push([from, to]); children.add(to);
+          if (!edges.has(from)) edges.set(from, new Set());
+          edges.get(from).add(to); children.add(to);
           if (!nodes.has(from)) nodes.set(from, from); if (!nodes.has(to)) nodes.set(to, to);
         }
       }
@@ -2202,13 +2252,14 @@
         function allocate(id) { const node = { label: nodes.get(id) || id, children: [], related: [] }; allocated.set(id, node); queue.push(id); return node; }
         roots.forEach(id => { if (!allocated.has(id)) forest.push(allocate(id)); });
         function drain() {
-          while (queue.length) {
-            const id = queue.shift(); const node = allocated.get(id);
-            for (const [, to] of edges.filter(edge => edge[0] === id)) {
+          for (let i = 0; i < queue.length; i++) {
+            const id = queue[i]; const node = allocated.get(id);
+            for (const to of edges.get(id) || []) {
               if (!allocated.has(to)) node.children.push(allocate(to));
               else if (to !== id) node.related.push(nodes.get(to) || to);
             }
           }
+          queue.length = 0;
         }
         drain();
         for (const id of nodes.keys()) if (!allocated.has(id)) { forest.push(allocate(id)); drain(); }
@@ -2226,44 +2277,116 @@
     if (root.children.length) return root;
     return root;
   }
+  // Preserve case, operators and subscripts in labels (Mb/MB, C/C++, H₂/H).
+  const mapKey = text => plain(text).normalize('NFC').trim().replace(/\s+/g, ' ')
+    .replace(/([\u4e00-\u9fff]) | (?=[\u4e00-\u9fff])/g, '$1').replace(/[。；]+$/, '');
+  const mapChapterKey = text => plain(text).trim().replace(/\.(?:pdf|pptx?)$/i, '')
+    .replace(/^(?:第\s*[一二三四五六七八九十百\d]+\s*[章节讲]|(?:chapter|ch)\s*\d+(?:[-_]\d+ed)?\b|\d+(?=[\s、_-]))[\s：:、._-]*/i, '')
+    .replace(/\s+/g, '');
+  function attachChapterMaps(root, chapters) {
+    const byId = new Map(), byName = new Map(), claimed = new Map();
+    function index(node) {
+      if (node.chapter_id) byId.set(node.chapter_id, node);
+      const key = mapChapterKey(node.label);
+      if (key) byName.set(key, byName.has(key) ? null : node);
+      node.children.forEach(index);
+    }
+    root.children.forEach(index);
+    // A deck title may include a chapter number and edition while its map just
+    // says “物理层”. Only attach by name when both ends identify a single branch.
+    const links = chapters.map(chapter => {
+      const tree = mapTree(chapter.mindmap_nodes || chapter.mindmap, chapter.title);
+      const key = mapChapterKey(chapter.title);
+      const candidate = byName.get(key) || (tree.children.length && byName.get(mapChapterKey(tree.label)));
+      if (candidate) claimed.set(candidate, (claimed.get(candidate) || 0) + 1);
+      return { chapter, key, tree, candidate };
+    });
+    for (const { chapter, key, tree, candidate } of links) {
+      let anchor = byId.get(chapter.id);
+      if (!anchor && claimed.get(candidate) === 1 && !candidate.chapter_id) anchor = candidate;
+      if (!anchor) {
+        anchor = { label: chapter.title, children: [] };
+        root.children.push(anchor);
+      }
+      anchor.chapter_id = chapter.id;
+      const rootKey = mapChapterKey(tree.label);
+      if (rootKey === key || rootKey === mapChapterKey(anchor.label)) {
+        anchor.children.push(...tree.children);
+        anchor.focus_ids = [...list(anchor.focus_ids), ...list(tree.focus_ids)];
+        anchor.importance ||= tree.importance;
+      } else anchor.children.push(tree);
+    }
+  }
+  function mapBoilerplate(label) {
+    return /^(?:封面|目录|本章目录|课程目录|学习目标|教学目标|本章小结|本章总结|课堂小结|参考文献|参考资料|谢谢(?:大家|聆听)?|感谢聆听|扫码关注|仅供学习交流|禁止转载|版权所有|table of contents|contents|thank you|references)[!！。:：\s]*$/i.test(label)
+      || /^(?:第\s*)?\d+(?:\s*[-–~至]\s*\d+)?\s*页(?:\s*[/共]\s*\d+\s*页?)?$|^(?:page|slide|幻灯片|页码)\s*[:：]?\s*\d+(?:\s*(?:of|\/)\s*\d+)?$/i.test(label)
+      || /^(?:https?:\/\/|www\.)\S+$|^(?:©|copyright\b|水印[：:])/i.test(label)
+      || /^(?:知识点|要点|例题|示例|例子|练习题|步骤|标题|小节|内容)\s*[\d一二三四五六七八九十.-]*[:：]?$/.test(label)
+      || /^[图表]\s*[\d一二三四五六七八九十][\d一二三四五六七八九十.-]*[:：]?$/.test(label)
+      || /^[\s.…·•_|-]+$/.test(label);
+  }
+  const mapValue = label => /^\d+(?:[.,]\d+)*%?$/.test(label);
+  function tidyMap(parent, focusLabels) {
+    const byKey = new Map(), details = new Set();
+    const parentKey = mapKey(parent.label);
+    // A lone numeric leaf may be a threshold. Long lists of bare sample
+    // values remain readable together, without spawning a node per value.
+    const denseValues = parent.children.filter(child => !child.children.length && mapValue(child.label)).length >= 5;
+    function add(node) {
+      const label = mapKey(node.label);
+      const marked = node.chapter_id || node.importance || list(node.focus_ids).length || focusLabels.has(label);
+      if (!marked && (!label || label === parentKey || mapBoilerplate(label))) {
+        // Empty wrappers and page headings can still have valuable descendants.
+        node.children.forEach(add);
+        return;
+      }
+      if (!marked && !node.children.length && !list(node.related).length &&
+          ((denseValues && mapValue(label)) || /^(?:例如|举例|示例|例题\s*\d*|e\.g\.|example)\s*[:：,，]/i.test(label)
+           || /^\d{4}[-./年]\d{1,2}[-./月]\d{1,2}日?$/.test(label)
+           || (label.length > 70 && /[。！？；.!?]/.test(label)))) {
+        details.add(node.label);
+        return;
+      }
+      const key = JSON.stringify([node.chapter_id, label]);
+      const existing = byKey.get(key);
+      if (!existing) { byKey.set(key, node); return; }
+      existing.focus_ids = [...new Set([...list(existing.focus_ids), ...list(node.focus_ids)])];
+      existing.related = [...new Set([...list(existing.related), ...list(node.related)])];
+      existing.importance ||= node.importance;
+      existing.children.push(...node.children);
+    }
+    parent.children.forEach(add);
+    parent.children = [...byKey.values()];
+    parent.details = [...details];
+    parent.related = list(parent.related).filter(label => focusLabels.has(mapKey(label)) || !mapBoilerplate(label));
+    for (const child of parent.children) tidyMap(child, focusLabels);
+  }
   const mapExpansions = new Map();
   let mapBranchId = 0;
   function mindmap(source, title = '', courseChapters = [], scope = '') {
     const root = mapTree(source, title);
-    const known = new Map();
-    function indexNodes(node) {
-      known.set(node.chapter_id || focusKey(node.label), node);
-      for (const child of node.children) indexNodes(child);
+    if (courseChapters.length) attachChapterMaps(root, courseChapters);
+    const byFocusId = new Map(), byFocusTitle = new Map();
+    for (const item of allFocus()) {
+      const type = focusType(item);
+      if (!confirmedFocus(item) && !['suggested', 'agent'].includes(type)) continue;
+      if (item.id) byFocusId.set(item.id, type);
+      const titleKey = mapKey(focusTitle(item));
+      if (!byFocusTitle.has(titleKey)) byFocusTitle.set(titleKey, new Set());
+      byFocusTitle.get(titleKey).add(type);
     }
-    function mergeNodes(target, additions) {
-      const byLabel = new Map(target.map(node => [focusKey(node.label), node]));
-      for (const item of additions) {
-        const label = focusKey(item.label);
-        const existing = byLabel.get(label);
-        if (!existing) { target.push(item); byLabel.set(label, item); continue; }
-        existing.focus_ids = [...new Set([...list(existing.focus_ids), ...list(item.focus_ids)])];
-        existing.related = [...new Set([...list(existing.related), ...list(item.related)])];
-        existing.importance ||= item.importance;
-        mergeNodes(existing.children, item.children);
-      }
+    // Leave embedded Mermaid examples in answers and lesson text untouched.
+    if (scope) {
+      if (title && mapBoilerplate(root.label) && !byFocusTitle.has(mapKey(root.label))) root.label = title;
+      tidyMap(root, byFocusTitle);
     }
-    indexNodes(root);
-    for (const chapter of courseChapters) {
-      const tree = mapTree(chapter.mindmap_nodes || chapter.mindmap, chapter.title);
-      const chapterNodes = focusKey(tree.label) === focusKey(chapter.title) ? tree.children : [tree];
-      const existing = known.get(chapter.id) || known.get(focusKey(chapter.title));
-      if (existing && existing !== root) {
-        existing.chapter_id = chapter.id;
-        mergeNodes(existing.children, chapterNodes);
-      } else root.children.push({ label: chapter.title, chapter_id: chapter.id, children: chapterNodes });
-    }
-    const focus = allFocus().filter(item => confirmedFocus(item) || ['suggested', 'agent'].includes(focusType(item)));
     const branches = [];
     const collapsed = mapExpansions.get(scope) || new Set();
     if (scope) mapExpansions.set(scope, collapsed);
     function buildNode(node, depth, branchKey) {
       const children = list(node.children);
-      const keys = new Set(focus.filter(item => list(node.focus_ids).includes(item.id) || focusKey(focusTitle(item)) === focusKey(node.label)).map(focusType));
+      const keys = new Set(byFocusTitle.get(mapKey(node.label)));
+      for (const id of list(node.focus_ids)) if (byFocusId.has(id)) keys.add(byFocusId.get(id));
       if (node.importance === 'suggested') keys.add('suggested');
       const labels = el('span', { class: 'map-labels' }, ...(keys.size ? [...keys].map(key => badge(t(focusTypes[key].short), key)) : [badge(t('普通'), 'outlined')]));
       const content = [el('span', { text: node.label || t('知识点') }), labels];
@@ -2296,6 +2419,9 @@
         row.append(leaf);
         if (list(node.related).length) row.append(el('span', { class: 'map-related', text: t('关联：') + node.related.join('、') }));
       }
+      if (node.details?.length) row.append(el('details', { class: 'small-text' },
+        el('summary', { text: ui('补充细节', 'Supporting details') + ' (' + node.details.length + ')' }),
+        ...node.details.map(text => el('p', { 'data-study-text': '', text }))));
       return row;
     }
     const tree = el('ul', { class: 'map-tree' }, buildNode(root, 0, 'root'));
@@ -3327,7 +3453,7 @@
   function questionKey(question) { return `${question.id}:${question.reference_version || ''}:${question.paper_id || questionPackageId(question) || ''}`; }
   function reviewKey(question) { return `${question.paper_id || currentBundle()?.manifest?.id || ''}:${question.id}`; }
   function reviewVersions() {
-    const paper = state.detail?.paper;
+    const paper = displayedPaper();
     const entries = allQuestions().map(q => [reviewKey(q), q.reference_version]);
     for (const q of list(paper?.questions)) entries.push([`${paper.id}:${q.id}`, q.reference_version]);
     return new Map(entries);
@@ -3381,12 +3507,38 @@
   function recognizedExams() {
     return list(state.detail?.exam_sources).filter(item => item.id && item.filename);
   }
+  function displayedPaper() {
+    const latest = state.detail?.paper;
+    const selected = courseActionContext?.selectedPaper;
+    if (selected && selected.id !== latest?.id && list(state.detail?.exam_reports).some(item => item.paper_id === selected.id)) return selected;
+    return latest?.id ? latest : null;
+  }
+  async function selectPaper(context, item) {
+    const sequence = context.paperRequest = Symbol();
+    const paper = displayedPaper()?.id === item.paper_id ? displayedPaper() : await api(url('/api/paper', { paper_id: item.paper_id }));
+    if (context !== courseActionContext || sequence !== context.paperRequest || state.page !== 'practice' || state.practiceOrigin !== 'paper') return;
+    if (paper.id !== item.paper_id || !list(state.detail?.exam_reports).some(row => row.id === item.id && row.paper_id === paper.id)) {
+      throw new Error(ui('仿真卷已更新，请重新选择。', 'The paper changed. Select it again.'));
+    }
+    context.selectedPaper = paper;
+    render();
+    focusPracticeTarget($('#current-paper'));
+  }
   async function submitPaper(context, sampleId, confirmCandidate = false) {
-    const sourceIds = [...new Set([...selectedSourceIds(), sampleId])];
+    const otherPapers = new Set([...list(state.detail?.exam_candidates).map(item => item.id), ...state.examSources]);
+    const materials = sources().filter(source => source.kind !== 'exam' && !otherPapers.has(source.id) && state.sourceSelection.has(source.id));
+    const sourceIds = [...new Set([...materials.map(item => item.id), sampleId])];
     const settings = { exam_source_id: sampleId };
     if (confirmCandidate) settings.confirm_exam_candidate = true;
-    const result = await api('/api/jobs', { course_id: context.id, kind: 'paper', source_ids: sourceIds, settings });
+    let result;
+    try { result = await api('/api/jobs', { course_id: context.id, kind: 'paper', source_ids: sourceIds, settings }); }
+    catch (error) {
+      // A candidate can have been archived before a structural problem was found.
+      if (context === courseActionContext) await refreshCourse();
+      throw error;
+    }
     if (context !== courseActionContext) return;
+    context.paperRequest = context.selectedPaper = null;
     if (confirmCandidate && result.settings?.exam_source_id && result.settings.exam_source_id !== sampleId) {
       state.sourceSelection.delete(sampleId);
       state.examSources.delete(sampleId);
@@ -3404,21 +3556,233 @@
     if (elapsed < 3600) return msg`${Math.floor(elapsed / 60)} 分 ${Math.floor(elapsed % 60)} 秒`;
     return msg`${Math.floor(elapsed / 3600)} 小时 ${Math.floor(elapsed % 3600 / 60)} 分`;
   }
+  function examIssues(issues) {
+    const notes = list(issues).filter(Boolean);
+    return notes.length && el('ul', { class: 'exam-issues' }, ...notes.map(issue => el('li', { text: systemText(issue) }))) || null;
+  }
+  function examOriginal(item, question) {
+    if (!/\.(pdf|jpe?g|png|bmp|tiff?|webp)$/i.test(item.filename)) {
+      return notice(ui('请打开原文件核对文字，工作台暂不支持此格式的原页预览。', 'Open the original to compare the text. Page previews are unavailable for this format.'));
+    }
+    const start = Number(question?.page) || 1;
+    const end = Number(question?.end_page) || start;
+    const max = Math.max(end, Number(item.page_count) || 0);
+    const number = el('input', { type: 'number', min: 1, max, step: 1, value: start, 'aria-label': ui('原卷页码', 'Source page') });
+    const column = el('select', { 'aria-label': ui('原卷视图', 'Page view') },
+      ...[ui('整页', 'Full page'), ui('左栏', 'Left column'), ui('右栏', 'Right column')].map((name, i) => el('option', { value: i, text: name })));
+    const frame = el('div', { class: 'exam-page-frame' });
+    const prev = button(ui('上一页', 'Previous'), () => show(page - 1), 'secondary small');
+    const next = button(ui('下一页', 'Next'), () => show(page + 1), 'secondary small');
+    let page;
+    function align() {
+      frame.classList.toggle('zoom', column.value !== '0');
+      frame.scrollLeft = column.value === '2' ? frame.scrollWidth : 0;
+    }
+    function show(n) {
+      page = Number.isInteger(n) ? Math.max(1, Math.min(max, n)) : page;
+      number.value = page;
+      prev.disabled = page <= 1; next.disabled = page >= max;
+      column.value = page === start && [0, 1].includes(question?.column) ? question.column + 1 : 0;
+      const image = pageImage(url('/api/source-page-image', { source_id: item.id, page }), item.filename + ' · ' + reviewPageLabel([[page, page]]));
+      frame.replaceChildren(image.node);
+      frame.scrollTop = 0;
+      image.node.addEventListener('load', align, { capture: true, once: true });
+      queueMicrotask(() => { align(); image.load(); });
+    }
+    number.onchange = () => show(number.valueAsNumber);
+    column.onchange = align;
+    show(start);
+    return el('div', { class: 'exam-original' },
+      el('div', { class: 'inline-row exam-page-toolbar' }, prev, number, '/ ' + max, next,
+        question?.answer_page && question.answer_page !== start &&
+          button(ui('答案页', 'Key page'), () => show(question.answer_page), 'text small'), column), frame);
+  }
+  async function openExamReview(context, item, readOnly) {
+    const report = await api(url('/api/exam-review', { source_id: item.id }));
+    if (context !== courseActionContext || $('dialog[open]') || state.page !== 'practice' || state.practiceOrigin !== 'paper') return;
+    const body = el('div', { class: 'exam-review-body' });
+    const feedback = el('p', { role: 'status', class: 'exam-feedback' });
+    let edited = false, pending = false;
+    const discard = () => !pending && (!edited || window.confirm(ui('本题修改尚未保存，放弃修改吗？', 'Discard unsaved edits to this question?')));
+    const dialog = el('dialog', { id: 'exam-review', 'aria-labelledby': 'exam-review-title',
+      oncancel: e => { if (!discard()) e.preventDefault(); }, onclose: () => dialog.remove() },
+      el('header', {}, el('h2', { id: 'exam-review-title', text: ui('校对原卷', 'Check source') }),
+        el('strong', { translate: 'no', text: item.filename }),
+        button(ui('关闭', 'Close'), () => { if (discard()) dialog.close(); }, 'secondary small')),
+      feedback, body);
+    function draw(data, targetId, priorIndex) {
+      edited = false;
+      const entries = list(data.sections).flatMap(section => list(section.questions).map(q => ({ ...q, section: section.title })));
+      const flagged = q => !!(q.suggestion || list(q.issues).length);
+      // Correcting the transcription changes the question ID, but not its position.
+      const question = entries.find(q => q.id === targetId) || entries[priorIndex] || entries.find(q => q.suggestion) || entries.find(flagged) || entries[0];
+      const side = el('div', { class: 'exam-editor' }, examIssues(data.issues));
+      body.replaceChildren(examOriginal(data, question), side);
+      if (!question) {
+        side.append(notice(ui('没有定位到题目。请核对文件和原卷页码，再重新识别。', 'No questions found. Check the file and pages, then read it again.')));
+        return;
+      }
+      const picker = el('select', { 'aria-label': ui('选择题目', 'Select a question') },
+        ...entries.map(q => el('option', { value: q.id, text: (flagged(q) ? '● ' : '') + q.section + ' · ' + ui('第 ' + q.label + ' 题', 'Q' + q.label) + ' · ' + reviewPageLabel([[q.page, q.end_page || q.page]]) })));
+      picker.value = question.id;
+      function move(id) {
+        if (!discard()) { picker.value = question.id; return; }
+        feedback.textContent = '';
+        draw(data, id);
+        $('.exam-editor select', body)?.focus({ preventScroll: true });
+      }
+      picker.onchange = () => move(picker.value);
+      const index = entries.indexOf(question);
+      const nextIssue = [...entries.slice(index + 1), ...entries.slice(0, index)].find(flagged);
+      side.append(picker, el('div', { class: 'inline-row' },
+        index > 0 && button(ui('上一题', 'Previous question'), () => move(entries[index - 1].id), 'text small'),
+        index + 1 < entries.length && button(ui('下一题', 'Next question'), () => move(entries[index + 1].id), 'text small'),
+        nextIssue && button(ui('下一处待核对', 'Next issue'), () => move(nextIssue.id), 'ghost small')));
+      const issues = examIssues(question.issues);
+      if (issues) side.append(issues);
+      if (question.note) side.append(notice(systemText(question.note)));
+      if (readOnly) side.append(notice(ui('此卷有任务进行中，完成后可修改。', 'Edits are available when the task finishes.')));
+      const stem = el('textarea', { rows: 5, required: true, value: question.question || '' });
+      const options = el('textarea', { rows: 4, value: list(question.options).join('\n') });
+      const answer = el('textarea', { rows: 3, value: question.answer || '', placeholder: ui('原卷未给答案时留空', 'Leave blank if the paper has no key') });
+      const form = el('fieldset', { disabled: readOnly, translate: 'no', oninput: () => { edited = true; feedback.textContent = ''; } });
+      const suggestion = question.suggestion;
+      if (suggestion) form.append(el('div', { class: 'exam-suggestion' },
+        el('strong', { text: ui('重读建议', 'Suggested reading') }), suggestion.note && el('p', { text: suggestion.note }),
+        el('p', { text: [suggestion.question, ...list(suggestion.options), suggestion.answer].filter(Boolean).join('\n') }),
+        button(ui('填入建议，核对后保存', 'Apply for review'), () => {
+          if (!discard()) return;
+          stem.value = suggestion.question ?? question.question;
+          options.value = list(suggestion.options ?? question.options).join('\n');
+          answer.value = suggestion.answer ?? question.answer ?? '';
+          edited = true;
+          stem.focus();
+        }, 'secondary small')));
+      const save = button(ui('确认并保存', 'Confirm and save'), () => submit('correct'), 'primary small');
+      const retry = button(ui('仅重识别此题', 'Retry question'), () => submit('retry'), 'secondary small');
+      const agent = button(ui('请 Agent 重读此题', 'Ask Agent to reread'), () => submit('agent'), 'text small');
+      form.append(field(ui('题干', 'Question'), stem), field(ui('选项，每行一项', 'Options, one per line'), options),
+        field(ui('原卷答案', 'Answer on paper'), answer),
+        el('p', { class: 'small-text muted', text: ui('请照原卷校对。保存后需重新出卷，原文件不变。', 'Transcribe only the original. Generate a new paper to use the changes. The file stays intact.') }));
+      if (!readOnly) form.append(el('div', { class: 'inline-row exam-save' }, save, retry, data.revision && agent));
+      side.append(form);
+      async function submit(action) {
+        if (readOnly || pending || (action === 'correct' ? !stem.reportValidity() : !discard())) return;
+        const keepOptions = list(question.options);
+        const correction = action === 'correct' ? { question: stem.value,
+          options: options.value === keepOptions.join('\n') ? keepOptions
+            : options.value.trim().split(/\n(?=[A-H][.、．:：)）]\s*)/).filter(line => line.trim()),
+          answer: answer.value } : {};
+        pending = true;
+        body.inert = true;
+        feedback.textContent = ui('正在处理…', 'Working…');
+        try {
+          const result = await api('/api/exam-review', { course_id: context.id, source_id: item.id, action, question_id: question.id, revision: data.revision, ...correction });
+          if (context !== courseActionContext || !dialog.open) return;
+          if (action === 'agent') {
+            dialog.close();
+            await refreshCourse();
+            if (context === courseActionContext) {
+              toast(ui('重读任务已提交。完成后可在此卷查看建议。', 'Request saved. Check this paper for suggestions when it finishes.'));
+              maybeOpenConsent(result.job);
+            }
+          } else {
+            draw(result, question.id, index);
+            feedback.textContent = action === 'correct' ? ui('校对已保存。', 'Correction saved.') : ui('本题已重新识别，请对照原页核对。', 'Question reread. Check the source page.');
+            await refreshCourse();
+          }
+        } catch (error) { feedback.textContent = error.message; }
+        finally { pending = false; body.inert = false; }
+      }
+    }
+    draw(report);
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+  function paperTaskStatus(job) {
+    const status = jobStatus(job);
+    const gaps = list(job.paper_missing).filter(gap => Number(gap.count) > 0);
+    const summary = gaps.map(gap => msg`${gap.title}缺 ${gap.count} 题`).join(ui('、', ', '));
+    const done = ['complete', 'completed'].includes(status);
+    return el('div', { class: 'paper-run-status', 'aria-live': 'polite' },
+      badge(jobLabel(job), done ? 'teal' : ['failed', 'error'].includes(status) ? 'orange' : 'blue'),
+      cancellableJob(job) && jobProgress(job), jobSteps(job),
+      summary && !done && el('p', { class: 'small-text muted section-spacer', text: summary }), jobErrors(job));
+  }
+  function examManagementRow(item, current, work) {
+    const count = Number(item.review_count) || 0;
+    const checked = item.can_generate ?? item.status === 'ready';
+    const status = {
+      ready: [ui('可出卷', 'Ready'), 'teal'],
+      review: [count ? ui(count + ' 处待核对', count + ' to review') : checked ? ui('可出卷 · 有提示', 'Ready with notes') : ui('待核对', 'Check needed'), 'orange'],
+      failed: [ui('未识别成功', 'Could not read'), 'red'],
+      unread: [ui('待识别', 'Not read yet'), 'outlined'],
+    }[item.status] || [ui('待核对', 'Check needed'), 'orange'];
+    const matching = work.filter(job => job.settings?.exam_source_id === item.id);
+    const task = matching.find(job => job.settings.exam_reread && cancellableJob(job));
+    const active = matching.find(job => job.kind === 'paper' && cancellableJob(job));
+    const latest = matching.find(job => job.kind === 'paper' && job.settings.exam_revision === item.revision);
+    const failed = latest && ['error', 'failed'].includes(jobStatus(latest));
+    const inUse = active || task;
+    const selected = !!item.paper_id && item.paper_id === current?.id;
+    const actions = el('div', { class: 'inline-row exam-actions' });
+    if (item.status !== 'unread') {
+      const reviewLabel = item.suggestion_count ? ui('查看建议', 'Review suggestions')
+        : count || !checked ? ui('查看问题', 'Check issues') : ui('校对原卷', 'Check source');
+      actions.append(button(reviewLabel, event => runCourseAction(event.currentTarget, context => openExamReview(context, item, !!inUse)), 'secondary small'));
+    }
+    const recognize = button(item.status === 'unread' ? ui('识别试卷', 'Read paper') : ui('重新识别', 'Read again'),
+      event => runCourseAction(event.currentTarget, async context => {
+        const control = event.currentTarget;
+        control.textContent = ui('正在识别…', 'Reading…');
+        try {
+          const result = await api('/api/exam-review', { course_id: context.id, source_id: item.id, action: 'recognize', revision: item.revision });
+          if (context !== courseActionContext) return;
+          await refreshCourse();
+          if (context === courseActionContext) toast(ui('识别结果已更新，共 ' + result.question_count + ' 题。', 'Updated. Questions found: ' + result.question_count));
+        } finally { control.textContent = ui('重新识别', 'Read again'); }
+      }), checked ? 'text small' : 'secondary small');
+    recognize.disabled = !!inUse;
+    actions.append(recognize);
+    if (active) {
+      if (active.authorization_required) actions.append(button(t('授权补充解析'), () => openConsentDialog(active), 'secondary small'));
+      actions.append(cancelJobButton(active));
+    } else if (checked) {
+      const submit = button(item.paper_id ? t('重新出卷') : t('生成仿真卷'),
+        event => runCourseAction(event.currentTarget, context => submitPaper(context, item.id)), item.paper_id ? 'secondary small' : 'primary small');
+      actions.append(submit);
+    }
+    if (item.paper_id) actions.append(button(selected ? ui('定位本卷', 'Go to paper') : ui('打开试卷', 'Open paper'),
+      event => runCourseAction(event.currentTarget, context => selectPaper(context, item)), selected ? 'ghost small' : 'primary small'));
+    const summary = ui(item.section_count + ' 大题 · ' + item.question_count + ' 题', item.section_count + ' sections · ' + item.question_count + ' questions');
+    return el('div', { class: 'exam-record', 'data-exam': item.id, 'aria-current': selected ? 'true' : null },
+      el('div', { class: 'exam-record-info' },
+        el('strong', { translate: 'no', text: item.filename }),
+        el('div', { class: 'inline-row' }, badge(...status),
+          item.status !== 'unread' && el('span', { class: 'small-text muted', text: summary }),
+          selected && badge(ui('当前试卷', 'Current paper'), 'blue'),
+          task && badge(ui('Agent 重读中', 'Agent review') + ' · ' + jobLabel(task), 'blue'),
+          task?.authorization_required && button(consentAction(task), () => openConsentDialog(task), 'text small')),
+        examIssues(item.issues)), actions, (active || failed) && paperTaskStatus(active || latest));
+  }
   function paperRunCard(current, legacyPaper) {
     const exams = recognizedExams();
-    const candidates = !current && !legacyPaper ? list(state.detail?.exam_candidates) : [];
-    const latestJob = jobs().find(job => job.kind === 'paper');
-    const latestBuild = jobs().find(job => job.kind === 'build');
-    const displayedJob = current && jobs().find(job => job.id === current.id);
-    const olderPaper = (current || legacyPaper) && latestBuild && displayedJob?.settings?.parent_build_id !== latestBuild.id
-      && (!displayedJob || displayedJob.created_at < latestBuild.created_at);
-    if (!exams.length && !candidates.length && !latestJob && !current) return null;
-    const status = latestJob && jobStatus(latestJob);
-    const active = ['awaiting_authorization', 'waiting_agent', 'queued', 'pending', 'running', 'processing'].includes(status);
+    const reports = list(state.detail?.exam_reports);
+    const candidates = list(state.detail?.exam_candidates);
+    const work = jobs();
+    const latestJob = !reports.length && work.find(job => job.kind === 'paper');
+    const latestBuild = work.find(job => job.kind === 'build');
+    const displayedJob = current && work.find(job => job.id === current.id);
+    const olderPaper = reports.length
+      ? (current || legacyPaper) && !reports.some(report => report.paper_id && report.paper_id === current?.id)
+      : (current || legacyPaper) && latestBuild && displayedJob?.settings?.parent_build_id !== latestBuild.id
+        && (!displayedJob || displayedJob.created_at < latestBuild.created_at);
+    if (!reports.length && !exams.length && !candidates.length && !latestJob && !current) return null;
+    const active = !!latestJob && cancellableJob(latestJob);
     const sampleId = [state.paperSourceId, latestJob?.settings?.exam_source_id, current?.paper?.source_refs?.[0]?.source_id, legacyPaper?.source_refs?.[0]?.source_id]
       .find(id => exams.some(exam => exam.id === id)) || exams[0]?.id;
     const actions = el('div', { class: 'inline-row paper-run-actions' });
-    if (exams.length) {
+    if (exams.length && !reports.length) {
       const selector = el('select', { class: 'scope-select', 'aria-label': t('样卷'), disabled: active, onchange: event => { state.paperSourceId = event.target.value; } },
         ...exams.map(exam => el('option', { value: exam.id, text: exam.filename })));
       selector.value = sampleId;
@@ -3428,14 +3792,13 @@
     }
     if (latestJob?.authorization_required && active) actions.append(button(t('授权补充解析'), () => openConsentDialog(latestJob), 'secondary small'));
     if (active) actions.append(cancelJobButton(latestJob));
-    const gaps = list(latestJob?.paper_missing).filter(gap => Number(gap.count) > 0);
-    const gapSummary = gaps.map(gap => msg`${gap.title}缺 ${gap.count} 题`).join(ui('、', ', '));
-    const metrics = current?.metrics || (current && latestJob?.id === current.id ? latestJob.paper_metrics : null);
+    const metrics = current?.metrics || displayedJob?.paper_metrics;
     const elapsed = paperDuration(metrics?.elapsed_seconds);
     const added = metrics?.added ?? metrics?.generated;
     const stats = [metrics?.reused != null && msg`复用 ${metrics.reused} 题`, added != null && msg`补齐 ${added} 题`, elapsed && msg`用时 ${elapsed}`].filter(Boolean);
     return el('section', { class: 'card practice-paper paper-run', 'aria-label': t('独立出卷') },
       section(t('独立出卷'), t('按所选往年卷原题编排，缺答案或解析时补齐。')),
+      ...reports.map(item => examManagementRow(item, current, work)),
       ...candidates.map(candidate => {
         const evidence = list(candidate.evidence).map(row => ui(`第 ${row.page} 页`, `Page ${row.page}`) + ' · ' + row.heading);
         const confirm = button(ui('确认为往年卷并出卷', 'Confirm past paper and generate'),
@@ -3444,19 +3807,20 @@
         return el('div', { class: 'section-spacer' }, el('strong', { text: ui('疑似试卷', 'Possible past paper') + ' · ' + candidate.filename }),
           el('p', { class: 'small-text', text: evidence.join(' / ') }), confirm);
       }),
-      olderPaper && el('p', { class: 'action-note', text: t('下方显示的是上次保存的仿真卷。') }),
+      olderPaper && notice(reports.length ? ui('下方是历史版本。请重新出卷以应用最新校对结果。', 'An older paper is shown below. Generate it again to apply recent corrections.')
+        : t('下方显示的是上次保存的仿真卷。'), 'warning'),
       actions.children.length > 0 && actions,
-      latestJob && el('div', { class: 'paper-run-status', 'aria-live': 'polite' },
-        badge(jobLabel(latestJob), ['complete', 'completed'].includes(status) ? 'teal' : ['failed', 'error'].includes(status) ? 'orange' : 'blue'),
-        active && jobProgress(latestJob), jobSteps(latestJob),
-        gapSummary && !['complete', 'completed'].includes(status) && el('p', { class: 'small-text muted section-spacer', text: gapSummary }),
-        jobErrors(latestJob)),
+      latestJob && paperTaskStatus(latestJob),
       stats.length > 0 && el('p', { class: 'small-text muted section-spacer', text: stats.join(' · ') }));
   }
   function paperEmpty(bundle, currentPaper) {
     if (currentPaper?.scope_empty) return [ui('这份试卷的原题均在不考范围内', 'All questions in this paper are outside the exam scope'),
       ui('可以换一份往年卷，或在「资料与设置」调整不考范围后重新出卷。', 'Choose another past paper, or edit the exclusions in Materials and generate it again.')];
     const status = bundle?.mock_exam_status;
+    const reports = list(state.detail?.exam_reports);
+    if (reports.length) return reports.some(item => item.can_generate ?? item.status === 'ready')
+      ? [t('全仿真卷尚未生成'), ui('选择上方一份往年卷，按原题顺序出卷。', 'Choose one of the papers above to practice in the original order.')]
+      : [t('试卷结构待确认'), ui('点击上方「查看问题」核对题目，或重新识别原卷。', 'Review any flagged questions, or read a paper again.')];
     const latest = jobs().find(job => job.kind === 'paper');
     if (latest && ['failed', 'error'].includes(jobStatus(latest))) {
       return [ui('上次出卷未完成', 'The last paper could not be assembled'), latest.error || t('请选择题型和题号清晰的往年卷。')];
@@ -3639,7 +4003,7 @@
     const bank = new Map(questions.map(question => [question.id, question]));
     const active = allFocus().filter(item => ['exam', 'user', 'agent'].includes(focusType(item)));
     const focusByQuestion = new Map(questions.map(question => [question.id, questionFocus(question, active, bank)]));
-    const currentPaper = state.detail?.paper?.id ? state.detail.paper : null;
+    const currentPaper = displayedPaper();
     const legacyPaper = (bundle?.manifest?.exam_exclusions || '') === (currentCourse().exam_exclusions || '') ? bundle?.mock_exam : null;
     const paperSheet = currentPaper?.paper || legacyPaper;
     const paperBank = currentPaper ? new Map(list(currentPaper.questions).map(question => [question.id, { ...question, paper_id: currentPaper.id }])) : bank;
@@ -3706,7 +4070,7 @@
         agent: [t('模拟题库为空'), t('整理资料后生成模拟题。')],
         key: [t('暂无重点模拟题'), t('题目须关联已确认的教师或用户重点。')],
       }[tab];
-      const action = tab === 'paper' ? !recognizedExams().length && !list(state.detail?.exam_candidates).length && button(t('去资料页添加往年卷'), () => navigate('materials'), 'primary') :
+      const action = tab === 'paper' ? !recognizedExams().length && !list(state.detail?.exam_candidates).length && !list(state.detail?.exam_reports).length && button(t('去资料页添加往年卷'), () => navigate('materials'), 'primary') :
         filteredScope ? button(ui('查看全部题目', 'Show all questions'), resetFilters, 'secondary') :
         button(tab === 'key' ? t('查看重点') : t('查看资料'), () => navigate(tab === 'key' ? 'focus' : 'materials'), 'secondary');
       panel.append(el('div', { class: 'card' }, offline && !filteredScope
@@ -3732,7 +4096,10 @@
         const query = new URLSearchParams({course_id: state.courseId, paper_id: currentPaper.id, study_locale: window.workbenchI18n.locale});
         return downloadExport('/api/paper-export?' + query, `${paperSheet.title}_${currentPaper.id}.html`);
       }), 'secondary small', 'download');
-      panel.append(el('section', { class: 'card practice-paper' }, section(paperSheet.title, amount, el('div', {class: 'inline-row'}, sectionSelect, exportPaper)), refs(paperSheet.source_refs, `paper:${currentPaper?.id || bundle?.manifest?.id}`, { previewPages: true })));
+      const file = list(state.detail.exam_reports).find(row => row.paper_id && row.paper_id === currentPaper?.id || row.id === currentPaper?.exam_source_id);
+      panel.append(el('section', { id: 'current-paper', tabindex: -1, class: 'card practice-paper' },
+        file && el('p', { class: 'exam-active-file', translate: 'no', text: file.filename }),
+        section(paperSheet.title, amount, el('div', {class: 'inline-row'}, sectionSelect, exportPaper)), refs(paperSheet.source_refs, `paper:${currentPaper?.id || bundle?.manifest?.id}`, { previewPages: true })));
       for (const [position, part] of paper.sections.entries()) {
         const partQuestions = originQuestions.slice(part.start, part.start + part.count);
         questionList.append(el('section', { id: `practice-section-${position + 1}`, class: 'practice-section', tabindex: -1, 'aria-labelledby': `practice-section-title-${position + 1}` },
@@ -3775,15 +4142,30 @@
     const key = questionKey(question); const latest = latestAttempt(question); const viewed = alreadyViewed(question);
     const leaked = question.answer_visible_in_stem === true || typeof question.answer_visible_in_stem !== 'boolean' && (/(?:\([A-Fa-f]\)|\[[A-Fa-f]\]|（[A-Fa-f]）|【[A-Fa-f]】)/.test(plain(question.question)) || /(?:参考答案|正确答案|答案)\s*[:：]\s*\S/.test(plain(question.question)));
     const status = el('span', { class: 'badge outlined', hidden: !latest && !viewed, text: latest || viewed ? answerStatus(latest, leaked) : '' });
-    const top = el('div', { class: 'question-topline' }, el('div', { class: 'inline-row' }, badge(question.type === 'choice' || list(question.options).length ? t('选择题') : question.type === 'true_false' ? t('判断题') : question.type === 'fill_blank' ? t('填空题') : t('开放题'), 'outlined'), ...focus.map(item => badge(t(focusTypes[focusType(item)].short), focusType(item))), status),
+    const multiple = question.multiple_choice || question.type === 'multiple_choice';
+    const top = el('div', { class: 'question-topline' }, el('div', { class: 'inline-row' }, badge(multiple ? ui('多选题', 'Choose all that apply') : question.type === 'choice' || list(question.options).length ? t('选择题') : question.type === 'true_false' ? t('判断题') : question.type === 'fill_blank' ? t('填空题') : t('开放题'), 'outlined'), ...focus.map(item => badge(t(focusTypes[focusType(item)].short), focusType(item))), status),
       el('span', { class: 'question-number', text: msg`第 ${number} 题${paperSection && question.points != null ? msg` · ${question.points} 分` : ''}` }));
     const pendingReview = pendingChallenge(question);
     const sourceRefs = list(source.refs).map(ref => ({ ...ref, position_pending: true }));
+    const { page, end_page: end } = question.source || {};
+    if (paperSection && Number.isSafeInteger(page) && Number.isSafeInteger(end) && end > page && end - page <= 100) {
+      const first = sourceRefs.find(ref => ref.source_id === question.source_id && (ref.locator || ref).page === page);
+      if (first) for (let p = page + 1; p <= end; p++) {
+        if (!sourceRefs.some(ref => ref.source_id === question.source_id && (ref.locator || ref).page === p)) {
+          sourceRefs.push({ source_id: question.source_id, filename: first.filename, locator: { page: p } });
+        }
+      }
+    }
     const stem = el('div', { class: 'question-stem' }, markdown(safeQuestionText(question)));
     const practiceNote = question.practice_note?.split(/(?<=。)\s+/u).map(systemText).join(' ') || (question.requires_original_page ? t('本题需要参照来源页的图表或共用材料。') : t('题干已含答案，按讲解题记录。'));
     const chapterOnly = source.label === t('Agent 编写') && question.answer_reference_precision === 'chapter';
     const citationList = sourceRefs.length ? refs(sourceRefs, `question:${key}`, { previewPages: !chapterOnly })
       : questionOriginKey(question) === 'provided' && el('span', { class: 'subtle', text: t(' · 位置待核对') });
+    if (paperSection && citationList?.tagName === 'DETAILS' && $('.citation-decks', citationList)) {
+      const summary = $('summary', citationList);
+      if (question.requires_original_page) summary.textContent = ui('查看原卷图表与资料引用', 'Show figures and sources');
+      summary.append(el('span', { class: 'small-text muted', text: ui(' · 原页可能含答案', ' · Pages may include answers') }));
+    }
     const card = el('article', { id: `practice-question-${number}`, class: 'card question-card', 'data-practice-question': question.id, 'aria-label': msg`第 ${number} 题`, tabindex: -1 }, top, el('div', { class: 'question-source' }, el('strong', { text: msg`题目出处：${source.label}` }), citationList), (leaked || question.requires_original_page) && notice(practiceNote, 'warning'), question.answer_status === 'needs_review' && notice(t('资料答案有疑点，待复核。'), 'warning'), state.answerRevisions.has(reviewKey(question)) && notice(t('答案已更新，请重新查看解析。'), 'warning'), pendingReview && notice(pendingReview.authorization_required ? t('答案重审等待授权。') : t('答案待重审。'), 'warning'), stem);
     const checks = list(question.review_details);
     const answerMessages = new Set(checks.filter(item => item.scope === 'answer').map(item => item.message));
@@ -3798,10 +4180,13 @@
       const opts = list(question.options); const optionBox = el('div', { class: 'question-options' });
       opts.forEach((option, index) => {
         const text = typeof option === 'string' ? option : option.text || option.label || option.value || plain(option); const letter = /^[A-H][.、．:：)）\s]/.test(text) ? text.charAt(0) : String.fromCharCode(65 + index);
-        const radio = el('input', { type: 'radio', name: 'response', value: letter, checked: draft.response === letter, required: true, onchange: () => saveDraft({ response: letter }) });
+        const radio = el('input', { type: multiple ? 'checkbox' : 'radio', name: 'response', value: letter,
+          checked: multiple ? draft.response?.includes(letter) : draft.response === letter,
+          required: !multiple, onchange: () => saveDraft({ response: getResponse() }) });
         const prefix = text.match(/^[A-H][.、．:：)）\s]+/);
         optionBox.append(el('label', { class: 'question-option' }, radio, el('span', {}, el('span', { translate: 'no', text: prefix?.[0] || `${letter}. ` }), inline(el('span'), prefix ? text.slice(prefix[0].length) : text))));
-      }); form.append(optionBox); getResponse = () => form.querySelector('input[name=response]:checked')?.value || '';
+      }); form.append(optionBox);
+      getResponse = () => [...optionBox.querySelectorAll('input:checked')].map(option => option.value).join('');
     } else if (question.type === 'true_false') {
       const select = el('select', { 'aria-label': t('选择判断结果'), required: true, onchange: event => saveDraft({ response: event.target.value }) }, el('option', { value: '', text: t('请选择判断结果') }), el('option', { value: '正确', text: t('正确') }), el('option', { value: '错误', text: t('错误') })); select.value = draft.response || '';
       form.append(el('div', { class: 'section-spacer' }, select)); getResponse = () => select.value;
@@ -4122,7 +4507,7 @@
   function recordsPage() {
     const attempts = list(state.detail.attempts).slice().reverse(); const read = chapters().filter(c => hasRead(c.id)); const responses = list(state.detail.responses).slice().reverse(); const notes = list(state.detail.notes).slice().reverse();
     const bank = new Map(allQuestions().map(question => [question.id, question]));
-    const paper = state.detail.paper;
+    const paper = displayedPaper();
     const paperBank = new Map(list(paper?.questions).map(question => [question.id, { ...question, paper_id: paper.id }]));
     const history = el('section', { class: 'card' }, section(t('练习与学习记录'), ''));
     if (attempts.length || read.length) {
@@ -4292,6 +4677,7 @@
   // Bind delayed actions to the course selection that started them, even after A → B → A.
   let courseActionContext = null;
   function resetCourseActions(id) {
+    $('#exam-review')?.close();
     state.practiceReturn = null;
     courseActionContext = { id, disclosures: new Map(), skippedFiles: new Map(), failedUploads: new Map(), uploading: new Set(), comparisonDrafts: new Map() };
     state.materialPath = state.defaults.material_directory || '';

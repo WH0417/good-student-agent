@@ -205,15 +205,30 @@ def _mermaid_label(value: str) -> str:
     return "".join("&#%d;" % ord(c) if c in dangerous or ord(c) < 32 else c for c in text)
 
 
+# Structural indexing deliberately keeps all source excerpts. File furniture
+# can remain in the outline without becoming a standalone revision concept.
+_MAP_NOISE = re.compile(
+    r"(?:封面|目录|本章目录|课程目录|学习目标|教学目标|本章小结|本章总结|课堂小结|参考文献|参考资料|"
+    r"谢谢(?:大家|聆听)?|感谢聆听|扫码关注|仅供学习交流|禁止转载|版权所有|table of contents|contents|thank you|references)[!！。:：\s]*"
+    r"|(?:第\s*)?\d+(?:\s*[-–~至]\s*\d+)?\s*页(?:\s*[/共]\s*\d+\s*页?)?"
+    r"|(?:page|slide|幻灯片|页码)\s*[:：]?\s*\d+(?:\s*(?:of|/)\s*\d+)?"
+    r"|(?:https?://|www\.)\S+|(?:©|copyright\b|水印[：:]).*"
+    r"|(?:知识点|要点|例题|示例|例子|练习题|步骤|标题|小节|内容)\s*[\d一二三四五六七八九十.-]*[:：]?"
+    r"|[图表]\s*[\d一二三四五六七八九十][\d一二三四五六七八九十.-]*[:：]?"
+    r"|[\s.…·•_|-]+", re.I)
+
+
 def make_mindmap(topics: dict, focus: dict) -> str:
     lines = ["mindmap", '  root["课程知识脉络"]']
     for number, (identifier, item) in enumerate(topics.items(), 1):
         labels = focus_labels(focus, identifier)
         text = item.get("title") or identifier
+        if not labels and (item.get("content_type") == "classroom" or _MAP_NOISE.fullmatch(text.strip())):
+            continue
         if labels:
             text += " — " + "、".join(labels)
         lines.append('    n%d["%s"]' % (number, _mermaid_label(text)))
-    if not topics:
+    if len(lines) == 2:
         lines.append('    empty["尚无知识节点"]')
     return "\n".join(lines) + "\n"
 

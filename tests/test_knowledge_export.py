@@ -134,6 +134,21 @@ class KnowledgeTest(unittest.TestCase):
         self.assertIn("课程知识脉络", diagram)
         self.assertIn("知识脉络", make_outline(topics, {}))
 
+    def test_mindmap_ignores_page_furniture_without_changing_the_outline(self):
+        names = ['封面', '目录', '第 4 页', 'Page 2 of 6', '幻灯片 7', '水印：仅限本班', 'www.example.edu',
+                 '表3', 'C++', '锁', 'IP', '/24', '第3层转发', '目录结构', '课堂纪要']
+        topics = {name: {'title': name} for name in names}
+        topics['课堂纪要']['content_type'] = 'classroom'
+        focus = {'one': {'topic_id': '表3', 'source_type': 'user_designated', 'status': 'active'}}
+        result = make_mindmap(topics, focus)
+        for name in names[:7] + ['课堂纪要']:
+            self.assertNotIn('["' + name + '"]', result)
+        for name in names[7:-1]:
+            self.assertIn(name, result)
+        self.assertIn("表3 — 用户重点", result)
+        self.assertIn('第 4 页', make_outline(topics, focus))
+        self.assertIn('尚无知识节点', make_mindmap({'cover': topics['封面']}, {}))
+
 
 class ExportTest(unittest.TestCase):
     def test_export_has_both_lectures_sources_candidates_and_answers_separate(self):

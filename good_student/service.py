@@ -18,6 +18,12 @@ from .vendor.coach.text import pack
 
 
 def _merge_ocr_retry(previous, result):
+    from .watermarks import clean_document, needs_cleanup
+    if needs_cleanup(previous):
+        # Do not bring a legacy watermark back when preserving older readable
+        # lines on pages that could not be re-read in this attempt.
+        previous = deepcopy(previous)
+        clean_document(previous)
     old_pages = {p['number']: p for p in previous.get('pages', [])}
     pages = {p['number']: p for p in result.get('pages', [])}
     old_records = {r.get('page', r.get('number')): r for r in previous.get('page_results', [])}
@@ -141,7 +147,15 @@ class StudentService:
                                    and source["status"] in ("complete", "partial")
                                    for source in state["sources"].values())
         originals = build_bank(state["sources"]) if can_supply_questions else {}
-        state["questions"] = {**originals, **generated}
+        from .exam_review import refresh_bank
+        state["questions"] = {**refresh_bank(state, originals), **generated}
+
+    def _index_exams(self, state, ids):
+        from .exam_review import recognize
+        for sid in ids:
+            source = state['sources'].get(sid)
+            if source and source['kind'] == 'exam' and source['status'] in ('complete', 'partial'):
+                recognize(self.store, state, sid)
 
     def _merge_focus(self, state, item):
         key = item["id"]
@@ -202,9 +216,9 @@ class StudentService:
             nonlocal snapshot, pending_bytes
             if not pending:
                 return
-            # Archived sources are content-addressed. Nothing to migrate or write on a cache hit.
+            # Reusing an archive must still honor a new explicit PDF role.
             if all((old := snapshot["sources"].get(source["id"])) is not None
-                   and not self._media_defaults(old, source) for source, _ in pending):
+                   and not self._import_updates(old, source) for source, _ in pending):
                 results.extend(self._duplicate(snapshot["sources"][source["id"]], lecture_id)
                                for source, _ in pending)
             else:
@@ -217,7 +231,7 @@ class StudentService:
                         try:
                             if existing is not None:
                                 result = self._duplicate(existing, lecture_id)
-                                defaults = self._media_defaults(existing, source)
+                                defaults = self._import_updates(existing, source)
                                 existing.update(defaults)
                                 result['source'].update(defaults)
                                 changed |= bool(defaults)
@@ -232,6 +246,7 @@ class StudentService:
                         results.append(result)
                     if added:
                         self._refresh(state)
+                        self._index_exams(state, new_ids)
                 snapshot = state
                 if file_error:
                     raise file_error
@@ -259,10 +274,26 @@ class StudentService:
         return results
 
     @staticmethod
-    def _media_defaults(existing, source):
-        if not source.get("media_task"):
-            return {}
-        return {key: source[key] for key in ("media_task", "location_type") if key not in existing}
+    def _import_updates(existing, source):
+        updates = {}
+        if source.get('media_task'):
+            updates.update({key: source[key] for key in ("media_task", "location_type") if key not in existing})
+        if source.get('pdf_role') and source['pdf_role'] != existing.get('pdf_role'):
+            updates['pdf_role'] = source['pdf_role']
+        return updates
+
+    def set_pdf_role(self, course_id, sid, role):
+        if not isinstance(sid, str) or role not in ('auto', 'book', 'slides'):
+            raise DataError('PDF 资料类型无效。')
+        with self.store.transaction(course_id) as state:
+            source = state['sources'].get(sid)
+            if not source or source['kind'] != 'material' or Path(source['filename']).suffix.lower() != '.pdf':
+                raise DataError('请选择本课程已归档的 PDF 课件或教材。')
+            if role == 'auto':
+                source.pop('pdf_role', None)
+            else:
+                source['pdf_role'] = role
+            return {'source_id': sid, 'pdf_role': role}
 
     def _duplicate(self, existing, lecture_id):
         if lecture_id and existing.get("lecture_id") != lecture_id:
@@ -362,11 +393,13 @@ class StudentService:
                 output = (transcribe_audio(original, work, language=language, on_progress=report)
                           if on_progress else transcribe_audio(original, work, language=language))
             else:
-                from .ocr import process_document
+                from .ocr import clean_archived, process_document
                 options = {'retry_missing_only': True} if retry_missing_only else {}
                 if on_progress:
                     options['on_progress'] = report
-                output = process_document(original, work, **options)
+                output = clean_archived(source) if retry_missing_only else None
+                if output is None:
+                    output = process_document(original, work, **options)
         if output.get("status") not in ("complete", "partial", "pending", "failed"):
             raise DataError("媒体处理器返回了无效状态，原资料仍已保存")
         if on_progress:
@@ -379,6 +412,13 @@ class StudentService:
             for key in ("pages", "segments", "status", "warnings", "processing", "page_results", "completed_ranges", "failed_ranges"):
                 if key in output:
                     current[key] = deepcopy(output[key])
+            if task == "ocr" and current.get("processing", {}).get("watermark_lines"):
+                # Retire only old automatic suggestions. Never touch confirmed user priorities.
+                from .watermarks import is_stamp
+                for item in state["candidates"].values():
+                    if (item.get("origin") == "handwritten_ocr" and item.get("source_id") == source_id
+                            and item.get("status") == "pending" and is_stamp(item.get("quote"))):
+                        item["status"] = "filtered"
             current["processed_at"] = now()
             kind = "transcript" if task == "transcribe" else current["kind"]
             formal, candidates = focus_tools.extract_focus(source_id, current["segments"], kind,
@@ -407,6 +447,7 @@ class StudentService:
                 else:
                     lecture["summary_stale"] = True
             self._refresh(state)
+            self._index_exams(state, [source_id])
             self._event(state, "media_processed", source_id=source_id, status=current["status"])
             result = {"source": self._source_metadata(current), "lecture_id": lecture_id,
                       "new_focus": added, "new_candidates": len(candidates)}
@@ -414,7 +455,7 @@ class StudentService:
 
     def exam_sources(self, course_id, source_ids):
         """Create equivalent exam archives and reuse prior media recognition."""
-        from .exam import exam_filename_kind
+        from .exam import exam_filename_kind, marked_exam_evidence
 
         if not isinstance(source_ids, list) or any(not isinstance(sid, str) for sid in source_ids):
             raise DataError('指定试卷应为已选资料的编号列表')
@@ -433,6 +474,7 @@ class StudentService:
                 suffix = Path(source['stored_path']).suffix.lower()
                 if (source['kind'] in ('audio', 'transcript', 'summary', 'classroom', 'code')
                         or source['kind'] == 'solution' and exam_filename_kind(source['filename']) != 'exam'
+                        and not marked_exam_evidence(source)
                         or suffix in ingest.AUDIO or suffix in ('.srt', '.vtt')):
                     raise DataError(f'该资料不能作为试卷：{source["filename"]}')
                 original = self.store.contained(course_id, source['stored_path'])
@@ -449,6 +491,7 @@ class StudentService:
                     changed = True
             if changed:
                 self._refresh(state)
+                self._index_exams(state, mapping.values())
         return mapping
 
     def add_focus(self, course_id, title, note):
@@ -617,7 +660,7 @@ class StudentService:
 
     def show_question(self, course_id, question_id, show_answer=False, reference=None):
         with self.store.transaction(course_id) as state:
-            question = state["questions"].get(question_id)
+            question = state["questions"].get(question_id) or state.get("exam_archive", {}).get(question_id)
             if not question:
                 raise DataError("题目不存在或不属于当前课程")
             result = self._reference_question(question, reference)
@@ -636,7 +679,7 @@ class StudentService:
         if not response.strip():
             raise DataError("作答不能为空")
         with self.store.transaction(course_id) as state:
-            question = state["questions"].get(question_id)
+            question = state["questions"].get(question_id) or state.get("exam_archive", {}).get(question_id)
             if not question:
                 raise DataError("题目不存在或不属于当前课程")
             question = self._reference_question(question, reference)

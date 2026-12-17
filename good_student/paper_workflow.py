@@ -141,17 +141,25 @@ def queue_paper(service, jobs, cid, payload, settings, *, parent_build_id=None):
             state = service.store.read(cid)
     if state['sources'].get(sid, {}).get('kind') != 'exam':
         raise DataError('请选择已标为往年试卷的归档资料')
+    if not state.get('exam_reviews', {}).get(sid) and state['sources'][sid]['status'] in ('partial', 'complete'):
+        with service.store.transaction(cid) as state:
+            service._index_exams(state, [sid])
+    revision = state.get('exam_reviews', {}).get(sid, {}).get('revision')
     if not parent_build_id and not exam_blueprint(state, sid):
         raise DataError(f'往年卷《{state["sources"][sid]["filename"]}》已归档，尚未读到可核对的分区和题号，请在资料页检查识别结果')
     for old in jobs.list(cid):
         if not parent_build_id and old['kind'] == 'paper' and old['status'] in ('queued', 'running', 'waiting_agent'):
             if (old['settings'].get('exam_source_id') == sid and set(old['source_ids']) == set(ids)
+                    and old['settings'].get('exam_revision') == revision
                     and old['settings'].get('exam_exclusions', '') == exclusions):
                 return {**old, 'reused': True}
-            raise DataError('本课程已有独立出卷任务，请先完成当前任务')
+            if old['settings'].get('exam_source_id') == sid:
+                raise DataError('本卷已有出卷任务，请先完成或取消当前任务')
     # Block background pickup until the local plan is available. Writing both
     # plan and progress under the lease makes a retry reuse the same gaps.
     paper_settings = {k: settings[k] for k in ('exam_source_id', 'study_locale') if k in settings}
+    if revision:
+        paper_settings['exam_revision'] = revision
     paper_settings['exam_exclusions'] = exclusions
     if parent_build_id:
         paper_settings['parent_build_id'] = parent_build_id

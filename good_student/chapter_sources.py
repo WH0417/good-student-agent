@@ -11,16 +11,47 @@ from .vendor.coach.text import tokenize
 _PRESENTATION = re.compile(r'powerpoint|wps\s*(?:演示|presentation)|keynote|libreoffice\s+impress|google\s+slides|beamer', re.I)
 _ANCILLARY = re.compile(r'试卷|试题|真题|习题|自测|参考答案|考试说明|复习资料[-_ ]*(?:题目|答案)|\b(?:exam|quiz|solutions?)\b', re.I)
 _TITLE_MARK = re.compile(r'\bchapter\s*\d+\b|第\s*[\d一二三四五六七八九十百]+\s*章', re.I)
+_SLIDE_NAME = re.compile(r'课件|幻灯片|演示文稿|(?<![a-z])(?:slides?|pptx?)(?![a-z])', re.I)
+_BOOK_NAME = re.compile(r'教材|教科书|课本|电子书|讲义合集|textbook|e[-_ ]?book|手册|manual', re.I)
+
+
+def _sample_indices(count):
+    # Include the body, not just a cover or the table of contents.
+    size = min(9, count)
+    return [i * (count - 1) // max(1, size - 1) for i in range(size)]
+
+
+def _slide_layout(count, size_at):
+    if count < 3:
+        return False
+    shapes = []
+    for i in _sample_indices(count):
+        width, height = size_at(i)
+        if height and 1.22 <= width / height <= 2.1:
+            shapes.append(width / height)
+    # Permit a portrait cover. Mixed page sizes are common in merged handouts.
+    return any(sum(abs(other - shape) < .06 for other in shapes) >= min(count, 9) * .75
+               for shape in shapes)
 
 
 @lru_cache(maxsize=256)
-def _pdf_presentation(path, size, modified):
-    # Cache only a boolean; no open document or course text survives this read.
+def _pdf_profile(path, size, modified):
+    """Cache only structural evidence, never course text or open documents."""
     try:
         from pypdf import PdfReader
         with path.open('rb') as stream:
-            metadata = PdfReader(stream, strict=False).metadata or {}
-            return any(_PRESENTATION.search(str(metadata.get(k, ''))) for k in ('/Creator', '/Producer'))
+            reader = PdfReader(stream, strict=False)
+            metadata = reader.metadata or {}
+            if any(_PRESENTATION.search(str(metadata.get(k, ''))) for k in ('/Creator', '/Producer')):
+                return 'exporter'
+
+            def size_at(i):
+                page = reader.pages[i]
+                rect = page.cropbox
+                size = (float(rect.width), float(rect.height))
+                return size[::-1] if page.rotation % 180 else size
+
+            return 'landscape' if _slide_layout(len(reader.pages), size_at) else None
     except Exception:
         # The media-only installation may use PDFium instead of pypdf.
         try:
@@ -28,9 +59,23 @@ def _pdf_presentation(path, size, modified):
             from contextlib import closing
             with closing(pypdfium2.PdfDocument(str(path))) as doc:
                 metadata = doc.get_metadata_dict()
-                return any(_PRESENTATION.search(metadata.get(k, '') or '') for k in ('Creator', 'Producer'))
+                if any(_PRESENTATION.search(metadata.get(k, '') or '') for k in ('Creator', 'Producer')):
+                    return 'exporter'
+                return 'landscape' if _slide_layout(len(doc), doc.get_page_size) else None
         except Exception:
-            return False
+            return None
+
+
+def _slide_text(pages):
+    # Text density is a veto on layout alone. A scanned deck can have no text
+    # yet; recognition will revisit the same decision once OCR has run.
+    samples = []
+    for i in _sample_indices(len(pages)):
+        lines = [re.sub(r'\s+', '', line) for line in (pages[i].get('text') or '').splitlines()]
+        lines = [line for line in lines if line]
+        if lines:
+            samples.append(sum(map(len, lines)) <= 460 and max(map(len, lines)) <= 165)
+    return not samples or sum(samples) >= .66 * len(samples)
 
 
 def presentation_format(source, store=None, cid=None):
@@ -38,15 +83,23 @@ def presentation_format(source, store=None, cid=None):
     suffix = Path(name).suffix.lower()
     if suffix in ('.ppt', '.pptx'):
         return suffix[1:]
-    if suffix != '.pdf' or source.get('kind') != 'material' or _ANCILLARY.search(name):
+    if suffix != '.pdf' or source.get('kind') != 'material':
         return None
-    if re.search(r'课件|幻灯片|\bslides?\b', Path(name).stem, re.I):
+    role = source.get('pdf_role')
+    if role == 'slides':
+        return 'pdf'
+    if role == 'book' or _ANCILLARY.search(name):
+        return None
+    if _SLIDE_NAME.search(Path(name).stem):
         return 'pdf'
     if store and cid and source.get('stored_path'):
         path = store.contained(cid, source['stored_path'])
         if path.parent == store.contained(cid, 'sources') and path.is_file():
             stat = path.stat()
-            if _pdf_presentation(path, stat.st_size, stat.st_mtime_ns):
+            profile = _pdf_profile(path, stat.st_size, stat.st_mtime_ns)
+            if profile == 'exporter':
+                return 'pdf'
+            if profile == 'landscape' and not _BOOK_NAME.search(name) and _slide_text(source.get('pages') or []):
                 return 'pdf'
     return None
 
@@ -117,7 +170,8 @@ def material_chapters(store, cid, state, ids):
     for sid in ids:
         source = state['sources'].get(sid, {})
         filename = source.get('filename') or ''
-        if source.get('kind') != 'material' or not filename or _ANCILLARY.search(filename):
+        if source.get('kind') != 'material' or not filename or (
+                _ANCILLARY.search(filename) and source.get('pdf_role') not in ('slides', 'book')):
             continue
         fmt = presentation_format(source, store, cid)
         stem = _deck_title(source, Path(filename).stem) if fmt else Path(filename).stem
@@ -126,7 +180,7 @@ def material_chapters(store, cid, state, ids):
             sections = deck_sections(source)
         elif not fmt and Path(filename).suffix.lower() in ('.pdf', '.docx'):
             sections = _book_sections(source)
-            if not sections and not (number_from_name(filename) or re.search(r'教材|课本|教科书|textbook', stem, re.I)):
+            if not sections and not (number_from_name(filename) or _BOOK_NAME.search(stem) or source.get('pdf_role') == 'book'):
                 continue
         elif not fmt:
             continue
@@ -249,7 +303,34 @@ def _link_saved_topics(directory, topics, saved_chapters, sources):
 def chapter_directory(store, cid, state, manifest, saved_chapters=()):
     plans = manifest['chapters']
     if all(p.get('material_bindings') for p in plans):
-        return plans
+        # Old packages can have valid chapter IDs and ranges but stale book
+        # bindings. Project today's PDF role without rewriting saved lessons.
+        formats = {}
+
+        def current(binding):
+            sid = binding['source_id']
+            if binding.get('format') not in ('book', 'pdf'):
+                return binding
+            if sid not in formats:
+                source = state['sources'].get(sid, {})
+                if Path(source.get('filename') or '').suffix.lower() != '.pdf':
+                    return binding
+                formats[sid] = presentation_format(source, store, cid) or 'book'
+            return {**binding, 'format': formats[sid]}
+        result = [{**p, 'material_bindings': [current(b) for b in p['material_bindings']]} for p in plans]
+        # Earlier versions could treat an unnumbered PDF as a supporting
+        # attachment and omit it from every binding. Only project decks in
+        # the saved scope, never an excluded chapter or a later upload.
+        bound = {b['source_id'] for p in result for b in p['material_bindings']}
+        omit = set(manifest.get('excluded_source_ids', []))
+        missing = [sid for sid in manifest.get('source_ids', []) if sid not in bound and sid not in omit
+                   and presentation_format(state['sources'].get(sid, {}), store, cid) == 'pdf']
+        if missing:
+            blocked = {p['id'] for p in plans} | set(manifest.get('excluded_chapter_ids', []))
+            result.extend({**entry, 'chapter_kind': 'material', 'status': 'source', 'question_count': 0,
+                           'related_chapter_ids': []} for entry in material_chapters(store, cid, state, missing)
+                          if entry['id'] not in blocked)
+        return result
     materials = material_chapters(store, cid, state, manifest['source_ids'])
     if not materials:
         return plans

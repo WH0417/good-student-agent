@@ -222,6 +222,15 @@ def dispatch(args):
             return create_job(service, jobs, {'course_id': cid, 'settings': {'resume_job_id': jid}})
         return jobs.resume(cid, jid)
     job = jobs.read(cid, jid)
+    if job['settings'].get('exam_reread'):
+        from .exam_reread import context, suggest
+        if args.command == 'context':
+            return context(service, job)
+        if args.command == 'respond':
+            with jobs.owned_commit(cid, jid, args.lease) as owned:
+                return suggest(service, owned, _json(args.file))
+        if args.command not in ('heartbeat', 'checkpoint', 'release'):
+            raise DataError('重读任务只能查看指定原题并提交校对建议')
     if ((job['kind'] == 'code_lesson' or job['settings'].get('classroom_base_id')) and args.command not in
             ('context', 'heartbeat', 'release', 'checkpoint', 'classroom-save')):
         raise DataError('增量任务仅通过 classroom-save 更新，不重建章节或试卷')
