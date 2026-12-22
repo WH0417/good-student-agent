@@ -14,6 +14,7 @@ from .storage import DataError
 
 
 _ASSETS = ('good-student.ico', 'styles.css', 'i18n.js', 'study-language.js',
+           'vendor/katex.min.js', 'vendor/KATEX-LICENSE', 'study-math.js',
            'supplements.js', 'code-library.js', 'offline-progress.js', 'offline.js', 'app.js')
 _ENTRY = '双击打开.html'
 _POLICY = ("default-src 'none'; script-src 'self' file:; style-src 'self' file: 'unsafe-inline'; "
@@ -55,7 +56,9 @@ def _translations(course_dir, snapshot):
                 visit(child)
         elif isinstance(value, str):
             for line in value.splitlines():
-                for part in [line, *re.split(r'\*\*|[|`]', line)]:
+                # The reader translates the surrounding prose as separate text
+                # nodes and leaves the contents of formulas untouched.
+                for part in [line, *re.split(r'\*\*|[|`]|(?<!\\)\$\$?[^$]+\$\$?|\\\(.*?\\\)|\\\[.*?\\\]', line)]:
                     text = re.sub(r'^\s*(?:#{1,6}\s+|[-*>]\s+|\d+[.)]\s+)', '', part).strip()
                     if 1 < len(text) <= 6000 and re.search('[a-zA-Z\u3400-\u9fff]', text):
                         keys.add(text)

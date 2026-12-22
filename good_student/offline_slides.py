@@ -13,7 +13,7 @@ from zipfile import ZIP_STORED
 
 from .chapter_sources import presentation_format
 from .slide_analysis import _card, _lesson_content
-from .slide_preview import _convert_to_pdf
+from .slide_preview import _convert_to_pdf, preview_cache
 from .storage import DataError
 
 
@@ -155,7 +155,7 @@ def write_slides(archive, service, course_id, source_ids, include_originals=Fals
             if include_originals:
                 deck['original'] = f'originals/{index}.{fmt}'
                 archive.write(path, deck['original'])
-            cache = service.store.course_dir(course_id) / 'processing' / 'slide-previews' / source['sha256']
+            cache = service.store.course_dir(course_id) / preview_cache(path, source['sha256'])
             if cache.resolve() == cache:
                 with TemporaryDirectory(prefix='gs-slides-') as temporary:
                     images = _preview_images(path, cache, set(pages), Path(temporary), timed_out)

@@ -138,6 +138,7 @@ class _Line:
     text: str
     page: int
     column: int | None
+    literal: bool = False
 
 
 _NOISE = re.compile(
@@ -157,6 +158,7 @@ def _lines(source, path, issues):
             native = {}
         if not native:
             issues.append('PDF 版面读取失败，已改用归档文字')
+    fence = None
     for n in sorted(archived.keys() | native.keys()):
         cols = native.get(n) or []
         saved = archived.get(n, '')
@@ -165,6 +167,13 @@ def _lines(source, path, issues):
         for k, col in enumerate(cols):
             for line in col.splitlines():
                 text = line.strip()
+                if fence or text.startswith(('~~~', '```')):
+                    yield _Line(line, n, k if len(cols) == 2 else None, True)
+                    if not fence:
+                        fence = text[:3]
+                    elif text.startswith(fence):
+                        fence = None
+                    continue
                 plain = unicodedata.normalize('NFKC', _plain(text))
                 if plain and not _NOISE.fullmatch(re.sub(r'\s+', '', plain)) and not is_stamp(plain):
                     yield _Line(text, n, k if len(cols) == 2 else None)
@@ -175,19 +184,35 @@ _HEADING = re.compile(
     rf'^(?:得\s*分\s*:?\s*)?(?:第\s*)?({_ZH})\s*(?:[.、:]\s*|题\s*|(?=\())(.+)')
 _CONVENTIONAL = re.compile(
     r'^(?:[\u3400-\u9fff]{1,15}题|填空|(?:单项|多项)?选择|判断|简答|问答|综合|计算|论述)(?=\s|[(:，,]|$)')
-_SCORE = re.compile(r'(?:共|合计|总分|满分|计|\()\s*:?\s*(\d+(?:\.\d+)?)\s*(?:分|points?|marks?)', re.I)
+_SCORE = re.compile(r'(?:共|合计|总分|满分|计|[(\[])\s*:?\s*(\d+(?:\.\d+)?)\s*(?:分|points?|marks?)', re.I)
 _COUNT = re.compile(r'共\s*(\d+)\s*(?:道|小)?题|(\d+)\s+questions?\b', re.I)
 _ITEM = re.compile(r'每\s*(?:小)?题\s*(\d+(?:\.\d+)?)\s*分')
-_SIMPLE = re.compile(r'选择|单选|多选|判断|填空|简答|名词解释|问答|论述|计算题|multiple choice|true or false', re.I)
+# Use the same section identity and type in layout extraction and legacy validation.
+# Bare labels are allowed; a sentence like "Part A describes ..." is not a heading.
+CHOICE = re.compile(r'选择|单选|多选|\b(?:(?:multiple|single)[ \t-]+choice|mcqs?)\b', re.I)
+TRUTH = re.compile(r'判断|\btrue(?:[ \t]+or[ \t]+|[ \t]*/[ \t]*)false\b', re.I)
+FILL = re.compile(r'填空|\bfill[ \t-]+(?:in[ \t-]+)?(?:the[ \t-]+)?blanks?\b', re.I)
+SHORT = re.compile(r'简答|名词解释|问答|论述|计算题|\b(?:short[ \t-]+answers?|essays?)\b', re.I)
+_TYPES = '|'.join(t.pattern for t in (CHOICE, TRUTH, FILL, SHORT))
+_SIMPLE = re.compile(_TYPES, re.I)
+EN_SECTION = (
+    r'(?:part|section)[ \t]+(?:[a-z]|\d{1,3}|[ivxlcdm]{1,7})\b'
+    rf'(?:[ \t.:：—–-]*(?:{_TYPES})(?:题|[ \t]+questions?)?)?'
+    r'(?=[ \t.:：—–-]*(?:$|[\[(（]|\d+[ \t]+(?:questions?|points?|marks?)\b|共\s*\d'
+    r'|[\w \t-]{2,48}[(\[]\d+[ \t]*(?:points?|marks?|分)))'
+)
+_EN_HEADING = re.compile(EN_SECTION, re.I)
 _LABEL = re.compile(r'^(?:第\s*([0-9一二三四五六七八九十]+)\s*题[:：]?|([0-9]{1,3})[.．、)）](?!\d)|'
                     r'[（(](\d{1,3})[)）]|(?:question|problem|q)\s*[.#]?\s*(\d{1,3})[.:]?)\s*(.+)', re.I)
-_ANSWER = re.compile(r'^(?:参考答案(?:及解析)?|答案(?:及解析)?|标准答案|解答|answer key|solutions?)\s*(?:[：:]\s*|$)', re.I)
+_ANSWER = re.compile(r'^(?:参考答案(?:及解析)?|答案(?:及解析)?|标准答案|解答|answer key|answers?|solutions?)\s*(?:[：:]\s*|$)', re.I)
 _FIGURE = re.compile(r'图示|[如上下]图|[如上下]表|如[图表]所示|语法树|时间点|时间序列|画出|E-?R\s*图|表格|下划线|图中', re.I)
 
 
 def _heading(line):
+    if line.literal:
+        return None
     plain = unicodedata.normalize('NFKC', _plain(line.text))
-    if match := re.match(r'^(part|section)\s+[a-z0-9]+\b', plain, re.I):
+    if match := _EN_HEADING.match(plain):
         title, caption, ordinal = match[0], plain, None
     elif match := _HEADING.match(plain):
         ordinal, caption = match.groups()
@@ -227,7 +252,10 @@ def _heading(line):
 _OPTION = re.compile(r'(?<!\S)[（(]?([A-H])(?:[)）.．、]|(?<=A)(?=[\u3400-\u9fff]))\s*')
 _BARE = re.compile(r'(?<!\S)([A-H])(?=[ \t\u3400-\u9fff])[ \t]*')
 _BRACKET_KEY = re.compile(r'(?<![A-Za-z0-9])[(（\[【]\s*([A-H](?:[\s,、，]*[A-H])*)\s*[]）)】]')
-_INLINE = re.compile(r'(?:^|\s|(?<=[。?？]))(?:参考答案|标准答案|答案|答|解|Answer)[：:]\s*', re.I)
+_INLINE = re.compile(
+    r'(?:^|\s|(?<=[。?？]))(?:参考答案|标准答案|答案|答|解)[：:][ \t]*'
+    r'|(?:^|(?<=[.。?？!！]))[ \t]*(?:answer key|answers?|solutions?)[ \t]*[：:][ \t]*'
+    r'|(?P<choice>[ \t]+answer[ \t]*[：:][ \t]*)(?=[A-H](?:[ \t、,，]*[A-H])*[ \t]*$)', re.I | re.M)
 
 
 def _choices(body):
@@ -253,13 +281,18 @@ def _card(lines, label, title, body, key='', answer_page=None):
     issues = []
     opts = []
     kind = 'subjective'
-    if _SIMPLE.search(title) and (match := _INLINE.search(body)):
-        local_key = _plain(body[match.end():]).strip()
-        answer_page = lines[min(body[:match.end()].count('\n'), len(lines)-1)].page
-        if key and key != local_key:
-            issues.append('题内答案与卷后答案不一致')
-        key, body = local_key, body[:match.start()].strip()
-    if re.search('选择|单选|多选|multiple choice', title, re.I):
+    if _SIMPLE.search(title) or _EN_HEADING.match(title):
+        for match in _INLINE.finditer(body):
+            line = lines[min(body[:match.end()].count('\n'), len(lines)-1)]
+            if line.literal or (match['choice'] and not CHOICE.search(title)):
+                continue
+            local_key = _plain(body[match.end():]).strip()
+            answer_page = line.page
+            if key and key != local_key:
+                issues.append('题内答案与卷后答案不一致')
+            key, body = local_key, body[:match.start()].strip()
+            break
+    if CHOICE.search(title):
         kind = 'choice'
         head, opts = _choices(_plain(body))
         if not opts:
@@ -285,7 +318,7 @@ def _card(lines, label, title, body, key='', answer_page=None):
         if key and re.fullmatch(r'[A-H、,\s，]+', key) and any(
                 ord(c) - 65 >= len(opts) for c in re.findall('[A-H]', key)):
             issues.append('答案超出选项范围')
-    elif re.search('填空', title):
+    elif FILL.search(title):
         kind = 'fill_blank'
         blanks = _BLANK.findall(body)
         if blanks:
@@ -294,7 +327,7 @@ def _card(lines, label, title, body, key='', answer_page=None):
                 key = '；'.join(blanks)
         elif not key and not re.search(r'_{2,}|[（(]\s*[)）]', body):
             issues.append('填空位置不清晰，请核对原卷')
-    elif re.search('判断|true or false', title, re.I):
+    elif TRUTH.search(title):
         kind = 'true_false'
         if match := re.search(r'[（(]\s*([√×✓✗对错])\s*[)）]', body):
             key = key or match[1]
@@ -309,30 +342,53 @@ def _card(lines, label, title, body, key='', answer_page=None):
     return card
 
 
+_SUBPART = re.compile(r'^[（(](\d{1,3})[)）]\s*(\S.*)')
+_REQUEST = re.compile(r'[?？]|^(?:请|试|求|计算|检索|查询|说明|写出|画出|证明|列出|find\b|show\b|explain\b)', re.I)
+_RESULT = re.compile(r'[=≠≈≤≥∏Π∑∫]|^[+-]?\d|[a-zA-Z_]\w*\s*[(（]|[a-zA-Z_]\w*\s*,\s*[a-zA-Z_]')
+
+
+def _unmarked_answer(lines):
+    """A repeated subpart list needs both matching labels and a change to results."""
+    parts = [(i, int(m[1]), m[2]) for i, line in enumerate(lines)
+             if not line.literal and (m := _SUBPART.match(line.text))]
+    half = len(parts) // 2
+    if half >= 2 and [n for _, n, _ in parts] == list(range(1, half + 1)) * 2:
+        requests, results = parts[:half], parts[half:]
+        if (any(_REQUEST.search(t) for _, _, t in requests)
+                and not any(_REQUEST.search(t) for _, _, t in results)
+                and sum(bool(_RESULT.search(t)) for _, _, t in results) * 2 >= half):
+            return results[0][0]
+    # A requested underline followed by filled, underlined fields. The short
+    # heading of that output sometimes repeats the requested form verbatim.
+    for i, line in enumerate(lines):
+        if not i or line.literal or not _BLANK.search(line.text):
+            continue
+        if not re.match(r'^\w+\s*[（(]' + _OPEN + r'\S', line.text):
+            continue
+        prompt = _plain(_text(lines[max(0, i-4):i]))
+        if not re.search(r'下划线|划线标|__.+标|underline\b', prompt, re.I):
+            continue
+        previous = _plain(lines[i-1].text)
+        if i >= 2 and re.fullmatch(r'[\w ]{2,20}', previous) and previous in prompt[:-len(previous)]:
+            return i-1
+        return i
+    return None
+
+
 def _compound(title, ordinal, lines):
     """A common prompt, its table, sub-questions and joint answer form one card."""
     answer_page = None
     key = ''
     body = lines
     for i, line in enumerate(lines):
-        if match := _ANSWER.match(_plain(line.text)):
+        if not line.literal and (match := _ANSWER.match(_plain(line.text))):
             answer_page = line.page
             key = _plain(_text(lines[i:]))[match.end():].strip()
             body = lines[:i]
             break
-    if not key and answer_page is None:
-        # Unlabelled solutions can repeat a previous numbered question list,
-        # or show the requested relation schema with underlined keys.
-        has_second = schema_requested = False
-        for i, line in enumerate(lines):
-            if ((has_second and re.search(r'^[（(]1[)）]\s*(?:[∏Ππ]|select\b)', line.text, re.I))
-                    or (schema_requested and (_plain(line.text) == '关系模式'
-                                              or re.match(r'^\w+[（(]' + _OPEN, line.text)))):
-                answer_page = line.page
-                key, body = _plain(_text(lines[i:])), lines[:i]
-                break
-            has_second = has_second or bool(re.match(r'^[（(]2[)）]', line.text))
-            schema_requested = schema_requested or '转换为关系模式' in _plain(line.text)
+    if answer_page is None and (i := _unmarked_answer(lines)) is not None:
+        answer_page = lines[i].page
+        key, body = _plain(_text(lines[i:])), lines[:i]
     card = _card(lines, ordinal or '1', title, _text(body), key, answer_page)
     if answer_page and not key:
         card['issues'].append('原卷答案区域无可提取文字，请查看原页图示')
@@ -344,12 +400,16 @@ def _label(match):
     return next(v for v in match.groups()[:4] if v)
 
 
-def _answer_rows(lines, groups):
+def _answer_rows(lines, groups, title):
     """Accept a shared answer block only when its labels/count match the group."""
     first = lines[0]
     marker = _ANSWER.match(_plain(first.text))
     rows = [_Line(_plain(first.text)[marker.end():].strip(), first.page, first.column), *lines[1:]]
     compact = re.sub(r'\s+', '', _plain(_text(rows)))
+    if TRUTH.search(title) and len(groups) > 1:
+        values = re.split(r'[\s、,，]+', _plain(_text(rows)))
+        if len(values) == len(groups) and all(re.fullmatch('true|false|t|f', v, re.I) for v in values):
+            return {g[0]: (a, first.page) for g, a in zip(groups, values)}
     if len(groups) > 1 and len(compact) == len(groups) and re.fullmatch('[A-H√×✓✗对错]+', compact):
         return {g[0]: (a, first.page) for g, a in zip(groups, compact)}
     answers = {}
@@ -357,7 +417,7 @@ def _answer_rows(lines, groups):
     for row in rows:
         if not row.text:
             continue
-        if match := _LABEL.match(_plain(row.text)):
+        if not row.literal and (match := _LABEL.match(_plain(row.text))):
             last = _label(match)
             if last in answers:
                 return {}
@@ -379,18 +439,23 @@ def _questions(section, ordinal, lines):
 
     answers = {}
     groups = []
+    answering, step = False, 0
     last_marker = next((i for i in range(len(lines) - 1, -1, -1)
-                        if _ANSWER.match(_plain(lines[i].text))), None)
+                        if not lines[i].literal and _ANSWER.match(_plain(lines[i].text))), None)
     for i, line in enumerate(lines):
-        if i == last_marker and groups:
-            answers = _answer_rows(lines[i:], groups)
+        if line.literal:
+            if groups:
+                groups[-1][1].append(line)
+            continue
+        if i == last_marker and groups and not re.match(r'^answer\s*[:：]', line.text, re.I):
+            answers = _answer_rows(lines[i:], groups, title)
             if answers:
                 break
         text = line.text
         if text.startswith(_OPEN) and _LABEL.match(_plain(text)):
             # Table borders sometimes run beneath the question number.
             text = _plain(text)
-        if groups and groups[-1][0].isdigit() and re.search(r'选择|单选|多选', title):
+        if groups and groups[-1][0].isdigit() and CHOICE.search(title):
             # Some PDFs join the next stem to option D on a single text line.
             n = int(groups[-1][0]) + 1
             merged = re.search(rf'(?<=\s){n}[.．、](?!\d)\s*\S', text)
@@ -399,8 +464,18 @@ def _questions(section, ordinal, lines):
                 line = _Line(text[merged.start():], line.page, line.column)
                 text = line.text
         if match := _LABEL.match(text):
+            # Numbered steps inside an explicit solution belong to that one
+            # answer, not to the sequence of Question/Problem labels.
+            if (answering and (match[2] or match[3]) and int(_label(match)) == step + 1
+                    and not re.search(r'[?？]$', text)):
+                groups[-1][1].append(line)
+                step += 1
+                continue
             groups.append((_label(match), [line], match[5]))
+            answering, step = bool(_INLINE.search(match[5])), 0
         elif groups:
+            if _INLINE.search(text):
+                answering, step = True, 0
             groups[-1][1].append(line)
     if not groups:
         if any(re.search(r'[?？]|请[求说写]', row.text) for row in lines):

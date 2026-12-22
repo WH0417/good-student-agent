@@ -220,13 +220,19 @@ _MAP_NOISE = re.compile(
 
 def make_mindmap(topics: dict, focus: dict) -> str:
     lines = ["mindmap", '  root["课程知识脉络"]']
-    for number, (identifier, item) in enumerate(topics.items(), 1):
+    entries = []
+    for identifier, item in topics.items():
         labels = focus_labels(focus, identifier)
         text = item.get("title") or identifier
         if not labels and (item.get("content_type") == "classroom" or _MAP_NOISE.fullmatch(text.strip())):
             continue
         if labels:
             text += " — " + "、".join(labels)
+        entries.append((text, item, bool(labels)))
+    if len(entries) > 10:
+        from .study_map import outline_map
+        return outline_map(entries)
+    for number, (text, _, _) in enumerate(entries, 1):
         lines.append('    n%d["%s"]' % (number, _mermaid_label(text)))
     if len(lines) == 2:
         lines.append('    empty["尚无知识节点"]')

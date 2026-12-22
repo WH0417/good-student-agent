@@ -9,15 +9,16 @@ import re
 import unicodedata
 
 from .storage import DataError
+from .exam_layout import CHOICE, EN_SECTION, FILL, SHORT, TRUTH
 
 
 _LOCATIONS = ('page', 'slide', 'text_block', 'paragraph', 'timestamp', 'time_start', 'start', 'end', 'time_end')
 _SECTION = re.compile(
     r'^\s*(?:(?P<ordinal>[一二三四五六七八九十]+)\s*[、.．]\s*'
     r'(?P<zh>[\u3400-\u9fff]{1,18}?题|填空|选择|判断|简答|问答|综合|计算|论述)(?=\s|[（(:：，,]|$)'
-    r'|(?P<en>(?:part|section)\s+[a-z0-9]+\b))(?P<tail>[^\n]*)', re.I | re.M,
+    rf'|(?P<en>{EN_SECTION}))(?P<tail>[^\n]*)', re.I | re.M,
 )
-_TOTAL_POINTS = re.compile(r'(?:共|合计|计|总分|满分)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分|\((\d+(?:\.\d+)?)\s*(?:分|marks?|points?)\)', re.I)
+_TOTAL_POINTS = re.compile(r'(?:共|合计|计|总分|满分)\s*[:：]?\s*(\d+(?:\.\d+)?)\s*分|[(\[](\d+(?:\.\d+)?)\s*(?:分|marks?|points?)[)\]]', re.I)
 _QUESTION_COUNT = re.compile(r'(?:共\s*(\d+)\s*(?:道|小)?题)|(\d+)\s+questions?\b', re.I)
 _ITEM_POINTS = re.compile(r'每\s*(?:小)?题\s*(\d+(?:\.\d+)?)\s*分')
 _ANSWER_KEY = re.compile(r'^\s*(?:参考答案(?:及解析)?|答案及解析|answer key|solutions)\s*[:：]?\s*$', re.I)
@@ -343,15 +344,15 @@ def _is_structure_ref(ref, state):
 
 
 def _fits_question_type(title, question):
-    if re.search(r'选择|单选|多选|multiple choice', title, re.I):
+    if CHOICE.search(title):
         options = question.get('options') or []
         if not isinstance(options, list) or len(options) < 2 or any(not isinstance(option, str) for option in options):
             return False
         labels = [re.match(r'^([A-H])[.．、)）]', option) for option in options]
         return not any(labels) or (all(labels) and ''.join(m[1] for m in labels) == 'ABCDEFGH'[:len(labels)])
-    if re.search(r'判断|true or false', title, re.I):
+    if TRUTH.search(title):
         return question.get('type') == 'true_false'
-    if re.search(r'填空|简答|问答|论述|计算|综合|应用|设计|证明|short answer', title, re.I):
+    if FILL.search(title) or SHORT.search(title) or re.search(r'计算|综合|应用|设计|证明', title):
         return not question.get('options') and question.get('type') != 'true_false'
     return True
 

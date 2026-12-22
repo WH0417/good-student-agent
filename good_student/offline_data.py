@@ -144,6 +144,7 @@ class _Projection:
             if not refs or not (code or include_classroom):
                 continue
             item = _fields(record, 'id kind topic text brief claim_type teacher_explicit language chapter_ids '
+                           'reviewed topic_reviewed user_confirmed alignment '
                            'topic_ids comparison_ids question_ids code_ids method_steps conditions pitfall')
             item['source_refs'] = refs
             item['page_refs'] = [_fields(p, 'source_id page') for p in record.get('page_refs', [])
@@ -304,6 +305,9 @@ def build_offline_course(service, packages, course_id, package_id=None, *, inclu
                    classroom=lessons, practice=[project.question(q) for q in questions], focus=focus,
                    focus_methods=[m for ch in chapters for m in ch['focus_methods']],
                    mock_exam=mock, mock_exam_status='ready' if mock else 'missing')
+    # Rebuild only from the shareable fields, never copy private branch metadata.
+    from .study_map import project_maps
+    project_maps(package)
     metadata = [dict(_fields(s, 'id filename kind status location_type language notebook'),
                      page_count=len(s.get('pages', []))) for s in sources.values()]
     exams = set(exam_source_ids(state, list(sources)))

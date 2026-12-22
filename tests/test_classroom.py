@@ -99,6 +99,26 @@ class ClassroomTest(unittest.TestCase):
         self.assertIn('歧义', report['candidates'][0]['reason'])
         self.assertIn('阿尔法', report['candidates'][0]['text'])
 
+    def test_selected_material_controls_aliases_without_subject_shortcuts(self):
+        self.add('文学理论.md', 'Hamlet（读作哈姆雷特）的独白与戏剧冲突。', 'material')
+        self.add('课堂笔记.txt', '哈姆雷特的独白体现了作品中的戏剧冲突。\n卡夫卡的小说被录入馆藏数据库。')
+        self.add('信息系统.md', 'Kafka 消息队列与订阅者。', 'material')
+        report = self.analyze()
+        self.assertEqual(report['stats']['corrected_count'], 1)
+        self.assertIn('Hamlet的独白', report['items'][0]['text'])
+        self.assertIn('哈姆雷特', report['items'][0]['source_refs'][0]['quote'])
+        self.assertIn('卡夫卡的小说', report['candidates'][0]['text'])
+
+    def test_lecture_filter_uses_selected_course_and_invalidates_cache(self):
+        self.add('课堂笔记.txt', '请假的合同条件包括书面申请。\n下周开班会。\n老师：签到是重点。')
+        self.assertFalse(self.analyze()['items'])
+        self.add('劳动法.md', '合同条件与书面申请。', 'material')
+        report = self.analyze()
+        self.assertEqual(report['stats']['cache_hits'], 0)
+        self.assertEqual([i['text'] for i in report['items']], ['请假的合同条件包括书面申请。'])
+        self.assertFalse(report['candidates'])
+        self.assertEqual(self.analyze()['stats']['cache_hits'], 1)
+
     def test_duplicate_lecture_cache_and_correction_by_selected_terms(self):
         book = self.add('教材.md', 'Hadoop Hive HDFS NameNode Kafka', 'material')
         first = self.add('第3次课堂逐字稿.txt', '''老师：哈杜普是分布式框架。

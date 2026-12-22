@@ -1,7 +1,7 @@
 /* Supplementary teaching material. All source and model strings are untrusted. */
 'use strict';
 window.workbenchSupplements = ({
-  el, list, button, badge, field, markdown, readingTable, studyFlow, refs, url, api, state, toast, busy,
+  el, list, button, badge, field, markdown, inline, readingTable, studyFlow, refs, url, api, state, toast, busy,
   context, currentBundle, chapters, chapterMode, focusKey, allQuestions, practiceLink,
   runCourseAction, refreshCourse, maybeOpenConsent, dateLabel, navigate,
 }) => {
@@ -27,11 +27,11 @@ window.workbenchSupplements = ({
 
   const empty = {};
   const classroom = () => currentBundle()?.classroom || empty;
-  const items = () => list(classroom().items);
+  const items = () => list(classroom().items).filter(item => item.alignment !== 'unverified');
   const isCode = item => item.kind === 'code';
   const belongs = (item, ids) => list(item.chapter_ids).some(id => ids.includes(id));
   const panelKey = (...values) => JSON.stringify([state.courseId, currentBundle()?.manifest?.id, ...values]);
-  const studyText = text => el('span', { 'data-study-text': '', text });
+  const studyText = text => inline(el('span', { 'data-study-text': '' }), text, false);
   const short = item => item.brief || (isCode(item) ? item.topic : item.text);
   const quickMode = () => chapterMode() === 'pass';
 
@@ -261,17 +261,155 @@ window.workbenchSupplements = ({
   function noteBody(item, key) {
     return el('div', { class: 'classroom-note' },
       el('div', { class: 'inline-row' }, badge(lectureKind(item), item.kind === 'pitfall' ? 'orange' : 'teal'),
-        item.topic && el('strong', { 'data-study-text': '', text: item.topic })),
+        item.topic && inline(el('strong', { 'data-study-text': '' }), item.topic, false)),
       markdown(quickMode() ? short(item) : item.text, { studyVisuals: true }),
       refs(item.source_refs, panelKey(key, item.id)), relatedCode(item, key), relatedQuestions(item));
   }
 
+  // Old PDF imports can have one reviewed explanation per physical line.
+  // Collapse only within this panel, after matching the chapter, slide or exercise.
+  function distinctNotes(rows) {
+    const visible = [], groups = new Map();
+    for (const item of rows) {
+      if (item.kind !== 'knowledge' || !item.reviewed || item.topic_reviewed || item.user_confirmed ||
+          item.teacher_explicit || item.claim_type || !item.text || item.text.length < 16) {
+        visible.push(item); continue;
+      }
+      const key = JSON.stringify([item.text, item.brief, item.pitfall, list(item.chapter_ids)]);
+      let note = groups.get(key);
+      if (!note) {
+        note = { ...item, source_refs: list(item.source_refs).slice() };
+        groups.set(key, note); visible.push(note);
+        continue;
+      }
+      // Prefer a specific name to a repetition of the short explanation.
+      if ((!note.topic || note.brief?.startsWith(note.topic)) && item.topic && !item.brief?.startsWith(item.topic)) {
+        note.topic = item.topic;
+      }
+      for (const ref of list(item.source_refs)) {
+        if (!note.source_refs.some(r => r.source_id === ref.source_id && r.quote === ref.quote &&
+            JSON.stringify(r.locator) === JSON.stringify(ref.locator))) note.source_refs.push(ref);
+      }
+      for (const field of ['question_ids', 'code_ids']) {
+        note[field] = [...new Set([...list(note[field]), ...list(item[field])])];
+      }
+    }
+    return visible;
+  }
+
   function notes(rows, key, asCard = false, title = t('课堂补充')) {
     if (!rows.length) return null;
+    rows = distinctNotes(rows);
     const count = el('span', { class: 'supplement-count', text: rows.length });
     const label = el(asCard ? 'h2' : 'span', {}, title, count);
     return fold(panelKey('class-notes', key), label, 'classroom-notes' + (asCard ? ' card' : ''), () =>
       el('div', { class: 'supplement-list' }, rows.map(item => noteBody(item, key))));
+  }
+
+  // Topic and page ownership come from the package. The reader only chooses
+  // where in that approved passage the new paragraph reads most naturally.
+  const foldedText = value => String(value || '').replace(/[\s，。！？；、]/gu, '');
+  function canFollow(node) {
+    const next = node.nextElementSibling;
+    if (!next) return true;
+    if (/[:：]$/.test(node.textContent.trim()) || /^(PRE|TABLE|OL|UL|MATH)$/.test(next.tagName)) return false;
+    // Do not interrupt a derivation, an example, or a reference to the preceding result.
+    return !/^(?:这(?:个|一|种|些|里|时|样|说明|意味着|就是|相当于)|该(?:式|结论|结果|定理|例|步骤)|上(?:面|述|式|例)|因此|所以|由此|其中|例如|比如|接着|然后|第[一二三四五六七八九十\d]+步|(?:this|these|therefore|hence|for example|in this case)\b)/i.test(next.textContent.trim());
+  }
+  function terms(value) {
+    const words = new Set();
+    for (const word of String(value).toLowerCase().match(/[a-z][a-z0-9_]+|[\u3400-\u9fff]+/g) || []) {
+      if (/^[a-z]/.test(word)) words.add(word);
+      else for (let i = 1; i < word.length; i++) words.add(word.slice(i - 1, i + 1));
+    }
+    return words;
+  }
+
+  function uniqueRefs(rows) {
+    const seen = new Set(), result = [];
+    for (const item of rows) {
+      // A wrapped PDF passage can start with its middle line in a legacy
+      // record. Only combine consecutive lines of that same cited passage.
+      const refs = [...list(item.source_refs)];
+      if (refs.every(r => r.source_id === refs[0].source_id && r.locator?.page && r.locator?.paragraph)) {
+        refs.sort((a, b) => a.locator.page - b.locator.page || a.locator.paragraph - b.locator.paragraph);
+      }
+      let previous;
+      for (const ref of refs) {
+        const loc = ref.locator || {};
+        const key = JSON.stringify([ref.source_id || ref.filename, loc, ref.quote]);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (previous && ref.quote && previous.quote && ref.source_id && ref.source_id === previous.source_id &&
+            loc.page && loc.page === previous.locator.page && loc.start == null && previous.locator.start == null &&
+            Number.isInteger(loc.paragraph) && loc.paragraph === (previous.locator.paragraph_end || previous.locator.paragraph) + 1) {
+          previous.locator.paragraph_end = loc.paragraph;
+          previous.quote += '\n' + ref.quote;
+        } else {
+          previous = { ...ref, locator: { ...loc } };
+          result.push(previous);
+        }
+      }
+    }
+    return result;
+  }
+
+  function integrate(body, rows, key, kind) {
+    if (!body) return rows;
+    const groups = new Map(), remaining = [];
+    for (const item of rows) {
+      if (!item.reviewed || !['page', 'chapter'].includes(item.alignment) || !item.text) {
+        remaining.push(item); continue;
+      }
+      const text = quickMode() ? short(item) : item.text;
+      const signature = text.trim().replace(/[ \t]+/g, ' ');
+      if (!groups.has(signature)) groups.set(signature, []);
+      groups.get(signature).push(item);
+    }
+    if (!groups.size) return remaining;
+    const paragraphs = [...body.children].filter(p => p.tagName === 'P' && canFollow(p))
+      .map(node => ({ node, words: terms(node.textContent) }));
+    let original = foldedText(body.textContent);
+    const tails = new Map(), used = [];
+    for (const [text, group] of groups) {
+      used.push(...group);
+      const prose = markdown(text, { studyVisuals: true });
+      const signature = foldedText(prose.textContent);
+      if (!signature || original.includes(signature)) continue;
+      original += '\n' + signature;
+      // Keep the structure of tables, code, numbered steps and worked examples intact.
+      const query = terms(prose.textContent);
+      let anchor, best = 0;
+      for (const {node, words} of paragraphs) {
+        let overlap = 0;
+        for (const word of query) if (words.has(word)) overlap++;
+        const score = overlap / Math.sqrt(words.size * query.size || 1);
+        if (overlap >= 2 && score > best) { best = score; anchor = node; }
+      }
+      const end = prose.lastElementChild;
+      if (!end) continue;
+      for (const node of prose.children) node.classList.add('lesson-integration');
+      if (anchor) {
+        (tails.get(anchor) || anchor).after(...prose.childNodes);
+        tails.set(anchor, end);
+      } else body.append(...prose.childNodes);
+    }
+    // One collapsed provenance control for the whole passage, including lines
+    // already woven into the original explanation by the agent.
+    const evidence = uniqueRefs(used);
+    if (evidence.length) {
+      const sources = refs(evidence, panelKey('evidence', key));
+      sources.classList.add('lesson-evidence');
+      sources.querySelector('summary').textContent = ui('课堂出处', 'Class sources') + ' (' + evidence.length + ')';
+      if (kind !== 'question_ids') {
+        const related = relatedQuestions({ id: used[0].id, question_ids: used.flatMap(i => list(i.question_ids)) });
+        if (related) sources.append(related);
+      }
+      const code = relatedCode({ id: used[0].id, code_ids: [...new Set(used.flatMap(i => list(i.code_ids)))] }, key);
+      if (code) sources.append(code);
+      body.append(sources);
+    }
+    return remaining;
   }
 
   function decision(item, key, directory) {
@@ -313,7 +451,7 @@ window.workbenchSupplements = ({
       choose('dismiss', ui('忽略', 'Dismiss'), 'text small'));
     const linked = directory.filter(chapter => list(item.chapter_ids).includes(chapter.id));
     return el('article', { class: 'classroom-note', 'data-candidate-id': item.id },
-      item.topic && el('strong', { 'data-study-text': '', text: item.topic }),
+      item.topic && inline(el('strong', { 'data-study-text': '' }), item.topic, false),
       linked.length > 0 && el('div', { class: 'inline-row pending-chapters' },
         el('span', { class: 'small-text muted', text: ui('关联章节', 'Related chapters') }),
         linked.map(chapter => button(studyText(chapter.title), () => {
@@ -406,7 +544,7 @@ window.workbenchSupplements = ({
       full?.mark(line);
     }
     const display = el('div', { class: 'code-reading' },
-      item.brief && item.brief !== item.text && el('p', { class: 'code-purpose', 'data-study-text': '', text: item.brief }),
+      item.brief && item.brief !== item.text && inline(el('p', { class: 'code-purpose', 'data-study-text': '' }), item.brief, false),
       sample && sample.block, markdown(item.text, { studyVisuals: true, lessonTitle: item.topic }));
     const steps = list(item.steps);
     if (item.conditions || steps.length) {
@@ -417,11 +555,11 @@ window.workbenchSupplements = ({
         step.line ? lineLabel({ line: step.line }) : '—',
         typeof step.state === 'object' ? JSON.stringify(step.state) : String(step.state ?? '')]);
       if (steps.length > 1) {
-        controls.append(studyFlow(headers, rows, readingTable(headers, rows, true), index => {
+        controls.append(studyFlow(headers, rows, readingTable(headers, rows, true, null, 2), index => {
           highlight(steps[index].line);
-        }));
+        }, 2));
       } else if (steps.length === 1) {
-        controls.append(readingTable(headers, rows, true));
+        controls.append(readingTable(headers, rows, true, null, 2));
         highlight(steps[0].line);
       }
       display.append(controls);
@@ -459,25 +597,28 @@ window.workbenchSupplements = ({
 
   function compact(rows) {
     if (!rows.length) return null;
+    rows = distinctNotes(rows);
     return el('section', { class: 'quick-supplement' },
       el('h3', { text: ui('得分提示', 'Study highlights') }),
       ...rows.map(item => el('div', { class: 'quick-entry' },
         el('div', { class: 'inline-row' }, badge(isCode(item) ? ui('代码要点', 'Code') : lectureKind(item), 'teal'),
-          item.topic && item.topic !== short(item) && el('strong', { 'data-study-text': '', text: item.topic })),
+          item.topic && item.topic !== short(item) && inline(el('strong', { 'data-study-text': '' }), item.topic, false)),
         markdown(short(item)), isCode(item) && item.pitfall && markdown(item.pitfall),
         refs(item.source_refs, panelKey('brief', item.id)), relatedQuestions(item))));
   }
-  function quick(ids) {
+  function quick(ids, body) {
     const rank = item => ({ exclude: 1, priority: 2, exam_info: 3, tip: 4, pitfall: 5, code: 6 }[item.kind] || 7);
-    return compact(items().filter(item => belongs(item, ids) && !['example', 'extension', 'history'].includes(item.kind))
-      .sort((a, b) => rank(a) - rank(b)));
+    const rows = items().filter(item => belongs(item, ids) && !['example', 'extension', 'history'].includes(item.kind))
+      .sort((a, b) => rank(a) - rank(b));
+    return compact(integrate(body, rows, ['quick', ids], 'summary'));
   }
 
   function overview() {
     const data = items();
     const exams = data.filter(item => ['exam_info', 'priority', 'exclude'].includes(item.kind));
     const other = data.filter(item => !exams.includes(item) && !list(item.chapter_ids).length);
-    if (!(exams.length || other.length)) return null;
+    const uncertain = quickMode() ? [] : list(classroom().items).filter(i => i.alignment === 'unverified');
+    if (!(exams.length || other.length || uncertain.length)) return null;
     if (quickMode()) {
       const rows = [...exams, ...other.filter(item => !['example', 'extension', 'history'].includes(item.kind))];
       return rows.length ? el('div', { class: 'card overview-supplements' }, compact(rows)) : null;
@@ -485,26 +626,30 @@ window.workbenchSupplements = ({
     return el('div', { class: 'overview-supplements' },
       notes(exams, 'exam-info', true, ui('课堂考试信息', 'Exam details from class')),
       notes(other.filter(item => !isCode(item)), 'unmatched', true),
+      uncertain.length > 0 && fold(panelKey('raw-lectures'), ui('暂未对齐的课堂原文', 'Unmatched class excerpts'),
+        'classroom-notes card', () => refs(uniqueRefs(uncertain), panelKey('raw-sources'))),
       codePanel(other.filter(isCode), 'unmatched'));
   }
 
-  function chapter(ids) {
-    const linked = items().filter(item => belongs(item, ids));
+  function chapter(ids, body) {
+    const linked = integrate(body, items().filter(item => belongs(item, ids)), ids, 'chapter');
     return {
       notes: notes(linked.filter(item => !isCode(item)), ids, true),
       code: codePanel(linked.filter(isCode), ids),
     };
   }
 
-  function forLink(field, id) {
+  function forLink(field, id, body) {
     if (!id) return null;
     const rows = index()[field].get(id) || [];
-    return attached(rows, panelKey(field, id));
+    const key = panelKey(field, id);
+    return attached(integrate(body, rows.filter(i => !quickMode() || !['example', 'extension', 'history'].includes(i.kind)), key, field), key);
   }
-  function forSlides(sourceId, start, end) {
+  function forSlides(sourceId, start, end, body) {
     const rows = items().filter(item => list(item.page_refs).some(ref =>
       ref.source_id === sourceId && ref.page >= start && ref.page <= end));
-    return attached(rows, panelKey('slide', sourceId, start, end));
+    const key = panelKey('slide', sourceId, start, end);
+    return attached(integrate(body, rows, key, 'slide'), key);
   }
   function attached(rows, key) {
     if (!rows.length) return null;

@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from collections import Counter, defaultdict
 from copy import deepcopy
+from dataclasses import dataclass
 import json
 from pathlib import Path
 import re
@@ -15,9 +16,11 @@ import unicodedata
 from . import focus
 from .ingest import AUDIO, IMAGES, stable_id
 from .storage import atomic_json
+from .vendor.coach.text import tokenize
 
 RECORD_KINDS = frozenset({'audio', 'transcript', 'summary', 'classroom'})
-_VERSION = 'classroom-v2'
+_VERSION = 'classroom-v3'
+PDF_RECORD_VERSION = 'classroom-pdf-v4'
 _NOTE = re.compile(r'笔记|手记|(?:lecture|class)[ _-]?notes?', re.I)
 _SUMMARY = re.compile(r'纪要|摘要|小结|总结|summary|minutes', re.I)
 _TRANSCRIPT = re.compile(r'逐字|实录|转写|原话|transcript', re.I)
@@ -41,11 +44,13 @@ _TIP = re.compile(r'技巧|得分|解题|做题|答题|写题|先(?:找|画|算|
 _PITFALL = re.compile(r'易错|易混|常错|误区|注意|别把|不要|切忌|不存储|不保存|不能混|千万|陷阱|容易错|容易混')
 _EXAMPLE = re.compile(r'比如|例如|好比|举例|比喻|为例|举个|就像|可以把|想象|比作|假设|用.{1,10}解释')
 _EXTENSION = re.compile(r'拓展|课外|企业中|实际工作|真实项目|工业界|实际项目|工作中')
+# Compatibility spellings are pronunciation hints, never evidence of a subject.
+# Only selected material and the words in the current recording justify a correction.
 _TERM_ALIASES = {'哈杜普': 'Hadoop', '哈度普': 'Hadoop', '海夫': 'Hive', '卡夫卡': 'Kafka',
                  '麦普瑞丢斯': 'MapReduce', '麦普瑞杜斯': 'MapReduce', '内姆诺德': 'NameNode',
                  '戴塔诺德': 'DataNode', '斯帕克': 'Spark', '弗林克': 'Flink'}
-_DOMAIN = re.compile(r'配置|分区|分桶|建表|数据|文件|存储|节点|平台|消息|队列|日志|元信息|编程|集群|'
-                     r'组件|副本|架构|映射|归约|框架|命令|读写|查询|分布式|SQL|HDFS|Map|Reduce|Shuffle|Mapper|NameNode', re.I)
+_DEFINITION = re.compile(r'\s*(?:是|指|属于|用于|负责|支持|可以|能|需要|不|表示|代表|提供|包含|由)')
+_LESSON_CUE = re.compile(r'概念|定义|原理|步骤|方法|条件|要件|依据|如何|为什么|区别|比较|统计|计算|分析|判断|是指|属于|导致|影响|用于')
 _LITERAL = re.compile(r'\x60[^\x60]*\x60|https?://\S+')
 _IDENTIFIER = re.compile(r'[A-Za-z][A-Za-z0-9_]{2,48}')
 _PRONUNCIATION = re.compile(r'([A-Za-z][A-Za-z0-9_]{2,48})\s*[（(](?:发音|读作|音译|读音)[为：: ]*([\u4e00-\u9fff]{2,12})[）)]')
@@ -98,14 +103,18 @@ def record_title(source):
     return (Path(source.get('filename') or '').stem or '课堂') + ' · 课堂补充'
 
 
-def _is_noise(text):
+def _is_noise(text, vocabulary=frozenset()):
     if not text or _FILLER.fullmatch(text) or not re.search(r'[\w\u4e00-\u9fff]', text):
         return True
-    if focus.administrative(text):
-        return True
-    if _CHAT.search(text) and not (_EXAMPLE.search(text) or re.search(r'统计|数据集|数据表|算法|日志|SQL', text)):
-        return True
-    return False
+    administrative = focus.administrative(text)
+    if not administrative and not _CHAT.search(text):
+        return False
+    if not administrative and _EXAMPLE.search(text):
+        return False
+    # Administrative statements cannot become scope evidence. An explanation
+    # can still be about that activity when the actual course teaches it.
+    return bool(_PROMISE.search(text) or _EXCLUDE.search(text) or _REVIEW.search(text)
+                or not _LESSON_CUE.search(text) or vocabulary.isdisjoint(_terms(_CHAT.sub(' ', text))))
 
 
 def _clean(text):
@@ -113,11 +122,144 @@ def _clean(text):
     return _SOFT.sub('', text).strip()
 
 
-def _fragments(source):
+_NEW_POINT = re.compile(r'^(?:[▪▫◆•◦●○★※▶#*]|[-–—]\s|[（(]?[一二三四五六七八九十0-9]+(?:[)）、]|\.(?!\d))|'
+                        r'本章(?:节)?[讲介围主]|第[一二三四五六七八九十0-9]+[章节课])')
+_TIME_HEADING = re.compile(r'^\[?\d{1,2}[:：]\d{2}')
+_TEACHING = frozenset(('knowledge', 'example', 'tip', 'pitfall', 'extension'))
+
+
+def _continues(left, right, *, wrapped=False):
+    """Only join adjacent physical PDF lines. Keep voices, lists and scope claims separate."""
+    a, b = left.get('locator', {}), right.get('locator', {})
+    if (not a.get('page') or a['page'] != b.get('page') or not isinstance(a.get('paragraph'), int)
+            or b.get('paragraph') != a['paragraph'] + 1
+            or left.get('speaker') != right.get('speaker')
+            or any(k in loc for loc in (a, b) for k in ('timestamp', 'time_start', 'start'))):
+        return False
+    first, second = left['text'].strip(), right['text'].strip()
+    if (not first or not second or not re.search(r'[\u3400-\u9fff]', first + second)
+            or re.search(r'[。！？；!?;：:]\s*$|[.]\s*$', first)
+            or _NEW_POINT.match(second) or _TIME_HEADING.match(first) or _TIME_HEADING.match(second)
+            or _PREFIX.search(first) or _PREFIX.search(second)
+            or (re.match(r'^[^，。；：！？\n]{1,20}：', second) and not first.startswith('本章节'))
+            or re.search(r'考试|必考|不考|会考|签到|点名|考勤', first + second)):
+        return False
+    # A full typeset line, or explicit punctuation showing that a clause continues.
+    return (len(first) >= 28 or first.endswith(('，', '、', ','))
+            or wrapped and len(first) >= 14 and second.endswith(('。', '；'))
+            or len(first) >= 10 and '：' in first and (len(first) >= 17 or second.endswith(('。', '；')))
+            or len(first) >= 16 and second.startswith(('的', '且', '并', '而', '被', '于')))
+
+
+def is_pdf_record(source):
+    return (str(source.get('filename', '')).lower().endswith('.pdf')
+            and source.get('kind') in RECORD_KINDS
+            and record_type(source) in ('summary', 'notes', 'handwritten'))
+
+
+def _record_blocks(source):
+    lines = source.get('segments', [])
+    pdf = is_pdf_record(source)
+    block = []
+    for line in lines:
+        if block and (not pdf or len(block) >= 12 or not _continues(block[-1], line, wrapped=len(block) > 1)):
+            yield block
+            block = []
+        block.append(line)
+    if block:
+        yield block
+
+
+def _block_text(block):
+    # PDF layout breaks are not semantic spaces in Chinese.
+    return ''.join(line['text'].strip() for line in block)
+
+
+def _parts(block, quote):
+    """Map the extracted sentence back to exact substrings of the physical lines."""
+    start = _block_text(block).index(quote)
+    end = start + len(quote)
+    offset = 0
+    parts = []
+    for line in block:
+        text = line['text'].strip()
+        last = offset + len(text)
+        if start < last and offset < end:
+            part = text[max(0, start - offset):end - offset]
+            parts.append((line['locator'], part))
+        offset = last
+    return parts
+
+
+def _heading(text):
+    return re.split(r'[，,。；;！!？?\n]', text)[0].strip(' ：:')[:48] or '课堂补充'
+
+
+def _block_heading(text, brief=''):
+    label = re.match(r'^[▪▫◆•◦●○★※▶#*\s]*([^，,。；;：:！？!?]{2,20})[：:]', text)
+    if label and not _TIME_HEADING.match(text) and not text.startswith('本章'):
+        name = label[1].strip()
+        term = re.search(r'(?:典型实现|代表算法|常见实现|典型算法)(?:为|是|有|包括)\s*([A-Za-z][A-Za-z0-9+_-]{1,23})', text)
+        if term and term[1].casefold() not in name.casefold():
+            return f'{name}（{term[1]}）'
+        if not brief or not re.fullmatch(r'(?:问题|训练|预测|算法|模型|基本|核心|方法|计算|具体|整体)?'
+                                          r'(?:背景|逻辑|定位|结构|流程|示例|原理|思路|方法|定义|步骤|概念)', name):
+            return name
+    phrase = re.split(r'[。；;！!？?\n]', brief)[0].strip(' ，,')
+    if 2 <= len(phrase) <= 40 and phrase not in text:
+        return phrase
+    return _heading(text)
+
+
+def restore_wrapped_topics(items, sources):
+    """Repair auto-derived PDF titles on the read copy, never change archived reviews."""
+    by_source = {}
+    for item in items:
+        if (item.get('kind') not in _TEACHING or item.get('topic_reviewed')
+                or item.get('teacher_explicit') or item.get('user_confirmed')):
+            continue
+        for ref in item.get('source_refs', []):
+            sid, loc, quote = ref.get('source_id'), ref.get('locator', {}), ref.get('quote', '')
+            if not loc.get('page') or not quote or item.get('topic') != _heading(_clean(quote)):
+                continue
+            source = sources.get(sid)
+            if not source:
+                continue
+            if sid not in by_source:
+                if not is_pdf_record(source):
+                    by_source[sid] = {}
+                    continue
+                by_source[sid] = {
+                    (line['locator']['page'], line['locator']['paragraph']): (line, block)
+                    for block in _record_blocks(source) if len(block) > 1 for line in block
+                }
+            match = by_source[sid].get((loc['page'], loc.get('paragraph')))
+            if not match:
+                continue
+            line, block = match
+            # A later complete sentence on this same physical line owns its title.
+            if (not line['text'].strip().startswith(quote.strip())
+                    or line is block[0] and line['text'].strip() != quote.strip()):
+                continue
+            full = _block_text(block)
+            item['topic'] = _block_heading(full, item.get('brief', ''))
+            if not item.get('reviewed') and item.get('text') == _clean(quote):
+                item.update(text=full, brief=full[:160])
+            # Keep the original quote at its original locator and include its context.
+            for part in block:
+                if not any(r.get('source_id') == sid and r.get('locator') == part['locator']
+                           for r in item['source_refs']):
+                    item['source_refs'].append(dict(source_id=sid, filename=source['filename'],
+                                                    locator=deepcopy(part['locator']), quote=part['text'].strip()))
+            break
+
+
+def _fragments(source, vocabulary=frozenset()):
     """Keep each evidence location anchored to its actual utterance, including mixed turns."""
     kind = record_type(source)
-    for segment in source.get('segments', []):
-        raw = segment['text']
+    for block in _record_blocks(source):
+        segment = block[0]
+        raw = _block_text(block) if len(block) > 1 else segment['text']
         speaker = segment.get('speaker')
         if speaker not in ('student', 'teacher'):
             speaker = source.get('declared_speaker', 'unknown')
@@ -149,68 +291,98 @@ def _fragments(source):
                     _scope_topic(p) or (_PROMISE.search(p) and focus._guess_topics(p)) for p in pieces)
                 if separate_claims:
                     parts = pieces
-                elif (len(pieces) > 1 and any(_is_noise(_clean(p.strip())) for p in pieces)
+                elif (len(pieces) > 1 and any(_is_noise(_clean(p.strip()), vocabulary) for p in pieces)
                         and not _EXAMPLE.search(sentence) and not _FILLER.fullmatch(sentence)):
                     parts = pieces
                 else:
                     parts = [sentence]
                 for part in parts:
                     word = _clean(part.strip())
-                    if _is_noise(word):
+                    if _is_noise(word, vocabulary):
                         yield None
                         continue
                     quote = turn if len(sentences) == 1 and len(parts) == 1 else part.strip()
                     if len(parts) == 1 and part.strip() == body.strip():
                         quote = turn
-                    yield (word, quote, role, segment['locator'], word if separate_claims else body)
+                    evidence = _parts(block, quote) if len(block) > 1 else [(segment['locator'], quote)]
+                    yield (word, evidence, role, word if separate_claims else body)
+
+
+def _terms(text):
+    return {t for t in tokenize(text) if len(t) >= 2 and not t.isdecimal()
+            and not _LESSON_CUE.fullmatch(t) and t not in ('内容', '相关', '包括', '支持', '可以', '需要')}
+
+
+@dataclass
+class _Glossary:
+    aliases: dict
+    definitions: set
+    neighbors: dict
+    vocabulary: set
+
+    def fingerprint(self):
+        return stable_id('', sorted(self.aliases.items()), sorted(self.definitions), sorted(self.vocabulary),
+                         sorted((name, sorted(words)) for name, words in self.neighbors.items()))
 
 
 def _dictionary(sources):
     """Only terms actually present in the selected course may be corrected."""
-    forms = defaultdict(Counter)
+    forms = defaultdict(set)
     pronunciations = defaultdict(set)
+    hints = {name.casefold() for name in _TERM_ALIASES.values()}
+    neighbors = defaultdict(set)
+    vocabulary = set()
     for source in sources:
         if source['kind'] in RECORD_KINDS or source.get('status') in ('pending', 'failed'):
             continue
-        strings = [source.get('filename', '')] + [p.get('text', '') for p in source.get('pages', [])]
+        strings = [Path(source.get('filename', '')).stem] + [p.get('text') or '' for p in source.get('pages', [])]
         for text in strings:
-            for term in _IDENTIFIER.findall(text):
-                forms[term.casefold()][term] += 1
+            vocabulary.update(_terms(text[:160]))
+            # Index only selected spelling candidates and their local contexts.
+            for match in _IDENTIFIER.finditer(text):
+                term = match[0]
+                if term.casefold() in hints:
+                    forms[term.casefold()].add(term)
+                    context = text[max(0, match.start()-60):match.start()] + ' ' + text[match.end():match.end()+60]
+                    neighbors[term].update(_terms(context))
             if source['kind'] != 'code':
                 for spelling, sound in _PRONUNCIATION.findall(text):
                     pronunciations[sound].add(spelling)
     aliases = {}
+    definitions = set(pronunciations)
     for alias, name in _TERM_ALIASES.items():
-        if name.casefold() in forms:
-            pronunciations[alias].add(name)
+        if alias not in definitions and name.casefold() in forms:
+            pronunciations[alias].update(forms[name.casefold()])
     for sound, names in pronunciations.items():
         aliases[sound] = next(iter(names)) if len(names) == 1 else None
-    # Preserve distinct identifiers that differ by case. An ambiguous spelling
-    # is not permission to alter a program or its quoted expressions.
-    canonical = {key: next(iter(names)) for key, names in forms.items() if len(names) == 1}
-    return aliases, canonical
+    return _Glossary(aliases, definitions, neighbors, vocabulary)
 
 
-def _correct(text, dictionary):
-    aliases, canonical = dictionary
+def _correct(text, dictionary, peer_terms=frozenset()):
     changes = []
     unresolved = []
-    topical = _DOMAIN.search(text) or any(w.casefold() in canonical for w in _IDENTIFIER.findall(text))
     parts = []
     cursor = 0
     for literal in [*_LITERAL.finditer(text), None]:
         end = literal.start() if literal else len(text)
         part = text[cursor:end]
-        for word, replacement in aliases.items():
+        for word, replacement in dictionary.aliases.items():
             if word not in part:
                 continue
             if replacement is None:
                 unresolved.append(word)
                 continue
-            if not topical or re.search(r'作家|小说|文学|作品|变形记|城堡', text):
-                if not re.search(r'作家|小说|文学|作品|变形记|城堡', text):
+            if word not in dictionary.definitions:
+                linked = dictionary.neighbors.get(replacement, set())
+                # A glossary-only handout may list terms without definitions.
+                # Require another term from that list in this lecture and a
+                # definition here before accepting a phonetic hint in that case.
+                supported = (not linked.isdisjoint(_terms(part.replace(word, ' '))) or
+                             bool(linked & (peer_terms - {replacement.casefold()})) and
+                             _DEFINITION.match(part, part.index(word) + len(word)))
+                if not supported:
                     unresolved.append(word)
-                continue
+                    continue
             changes.append({'from': word, 'to': replacement})
             part = part.replace(word, replacement)
         parts.append(part)
@@ -322,13 +494,16 @@ def _code_items(source):
 def _lessons(source, dictionary, stats):
     record = record_type(source)
     pending = None
-    for fragment in _fragments(source):
+    peer_terms = {name.casefold() for word, name in dictionary.aliases.items()
+                  if name and any(word in seg['text'] for seg in source['segments'])}
+    for fragment in _fragments(source, dictionary.vocabulary):
         stats['segment_count'] += 1
         if fragment is None:
             stats['filtered_count'] += 1
             continue
-        original, quote, role, locator, context = fragment
-        text, corrections, ambiguous = _correct(original, dictionary)
+        original, evidence, role, context = fragment
+        locator, quote = evidence[0]
+        text, corrections, ambiguous = _correct(original, dictionary, peer_terms)
         kind, title, reason, claim = _classify(text, context, role, record)
         if kind == 'ignore':
             stats['filtered_count'] += 1
@@ -338,7 +513,8 @@ def _lessons(source, dictionary, stats):
         if role == 'student' and re.search(r'[？?]|怎么|为什么|如何|吗|能否|是否', text):
             pending = (text, quote, locator)
             continue
-        refs = []
+        refs = [{'source_id': source['id'], 'filename': source['filename'],
+                 'locator': deepcopy(loc), 'quote': piece} for loc, piece in evidence[1:]]
         if pending and role == 'teacher' and kind not in ('priority', 'exclude', 'exam_info'):
             question, raw_question, location = pending
             text = '问：' + question + '\n答：' + text
@@ -346,7 +522,7 @@ def _lessons(source, dictionary, stats):
                          'locator': location, 'quote': raw_question})
         pending = None
         stats['corrected_count'] += len(corrections)
-        heading = title or re.split(r'[，,。；;！!？?\n]', text)[0].strip(' ：:')[:48] or '课堂补充'
+        heading = title or (_block_heading(text) if len(evidence) > 1 and kind in _TEACHING else _heading(text))
         signature = re.sub(r'[\s，,。；;！!？?：:]+', '', text.casefold())
         identifier = stable_id('rec_', kind, signature, claim, bool(reason))
         item = _new_item(identifier, kind, heading, text, source, locator, quote, record_title(source))
@@ -359,7 +535,8 @@ def _lessons(source, dictionary, stats):
 
 def _cached_lessons(store, cid, source, dictionary, fingerprint):
     """Reuse only identical OCR/transcription output under an identical glossary."""
-    key = stable_id('', _VERSION, source.get('sha256'), source['segments'], source.get('declared_speaker'),
+    version = PDF_RECORD_VERSION if is_pdf_record(source) else _VERSION
+    key = stable_id('', version, source.get('sha256'), source['segments'], source.get('declared_speaker'),
                     source.get('lecture_id'), record_type(source), fingerprint)
     cache = store.contained(cid, f"processing/{source['id']}/classroom-v1.json")
     try:
@@ -434,8 +611,8 @@ def analyze_classroom(store, cid, state, source_ids, chapters, *, comparisons=No
     """Build a provisional overlay from the selected snapshot without modifying user state."""
     from .classroom_match import link_items
     sources = [state['sources'][sid] for sid in dict.fromkeys(source_ids)]
-    glossary = _dictionary(sources)
-    fingerprint = stable_id('', sorted(glossary[0].items()), sorted(glossary[1]))
+    glossary = _dictionary(sources if any(s['kind'] in RECORD_KINDS for s in sources) else ())
+    fingerprint = glossary.fingerprint()
     stats = Counter({'source_count': 0, 'segment_count': 0, 'filtered_count': 0,
                      'duplicate_count': 0, 'corrected_count': 0, 'cache_hits': 0, 'matched_count': 0})
     unique = {}

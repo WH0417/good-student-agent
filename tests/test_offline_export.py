@@ -40,6 +40,7 @@ class OfflineExportTest(TestCase):
 
     def test_zip_is_portable_and_only_includes_public_text_translations(self):
         save_reviewed_translations(self.course, {'空栈不能出栈。': 'Cannot pop an empty stack.',
+                                               '栈始终在栈顶插入和删除。记栈顶元素为': 'Denote the top element by',
                                                '私人问答': 'PRIVATE'}, 'en')
         # A literal HTML end tag in an exercise or lecture must remain data.
         payload = '</script><script>window.injected=true</script>'
@@ -54,6 +55,7 @@ class OfflineExportTest(TestCase):
         data = json.loads(text.split('id="offline-course">')[1].split('</script>')[0])
         self.assertEqual(data['course']['course']['name'], payload)
         self.assertEqual(data['translations']['en']['空栈不能出栈。'], 'Cannot pop an empty stack.')
+        self.assertEqual(data['translations']['en']['栈始终在栈顶插入和删除。记栈顶元素为'], 'Denote the top element by')
         for name in re.findall(r'(?:src|href)="([^"#]+)"', text.split('id="offline-course">')[0]):
             self.assertTrue(name.startswith('assets/'), name)
             self.assertTrue((entry.parent / name).is_file(), name)
@@ -114,6 +116,7 @@ class OfflineExportTest(TestCase):
             def visit(label):
                 nav.get_by_role('button', name=label, exact=True).click()
             expect(page.locator('.hero')).to_contain_text('栈')
+            expect(page.locator('.hero math msub')).to_be_visible()
             expect(nav).not_to_contain_text('资料与设置')
             visit('知识总结')
             page.get_by_text('重点对比总结', exact=True).first.click()
@@ -126,6 +129,7 @@ class OfflineExportTest(TestCase):
             page.locator('.question-card textarea').first.fill('我先自己作答')
             page.get_by_role('button', name='提交作答').first.click()
             expect(page.locator('.answer-panel').first).to_contain_text('最后放入的元素先取出')
+            expect(page.locator('.answer-panel math').first).to_be_visible()
             expect(page.get_by_text('质疑答案', exact=True)).to_have_count(0)
             page.reload()
             visit('学习记录')

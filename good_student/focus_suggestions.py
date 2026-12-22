@@ -5,6 +5,7 @@ import re
 from collections import Counter
 
 from .focus import _hash, _title, topic_id
+from .vendor.coach.text import tokenize
 
 
 _NUMBERED_TITLE = re.compile(r"^(?:第\s*\d+\s*章|\d+(?:\.\d+)+(?:[.、])?)\s*")
@@ -75,7 +76,7 @@ def listed_focus(item):
 
 
 _WORDS = re.compile(r"[a-zA-Z][a-zA-Z0-9_+.-]*|[\u3400-\u9fff]+")
-_COMMON = set("课件 课程 题目 问题 使用 分别 哪个 什么 进行 命令 方法 步骤 文件 如何 依据 示例 可以 执行 需要 检查 以下 服务器 客户端 的函数 用哪个".split())
+_COMMON = set("课件 课程 题目 问题 使用 分别 哪个 什么 进行 方法 步骤 如何 依据 示例 可以 执行 需要 检查 以下 用哪个".split())
 
 
 def _terms(text):
@@ -173,6 +174,7 @@ def _question_title(q):
 _TECH_TERM = re.compile(r"/(?:[\w.-]+/?)+|(?<![\w-])-\w+|[A-Za-z][A-Za-z0-9_.+-]*", re.ASCII)
 _TASK_TITLE = (
     (r"^(?:如何|怎样|怎么)?(?:区分|辨别)(.{2,25})$", "区分{}"),
+    (r"^(.{1,22}(?:和|与|、).{1,22}?)(?:有何|有什么|的)(?:区别|差异|不同)", "区分{}"),
     (r"^(?:用)?(?:哪个|什么|哪条)命令(?:来)?(.{3,23})$", "{}"),
     (r"^(.{2,25}?)分别(?:做什么|表示什么|指定什么|对应什么|指什么)", "区分{}"),
     (r"^(.{2,25}?)的(?:作用|职责)(?:是什么|是|如何)", "说明{}的作用"),
@@ -193,17 +195,26 @@ def _task_title(q, evidence, state):
         if match := re.search(pattern, clause):
             return form.format(match[1].strip(" ，,"))
     headings = []
+    context = _terms(str(q.get("answer") or "") + " " + str(q.get("explanation") or ""))
     for ref in evidence:
-        number = (ref.get("locator") or {}).get("slide")
+        loc = ref.get("locator") or {}
+        number = loc.get("slide") or loc.get("page")
         if not isinstance(number, int):
             continue
-        page = next((p for p in state["sources"][ref["source_id"]].get("pages", []) if p.get("number") == number), {})
+        source = state["sources"].get(ref.get("source_id"), {})
+        page = next((p for p in source.get("pages", []) if p.get("number") == number), {})
         lines = (page.get("text") or "").strip().splitlines()
+        context.update(_terms(page.get("text") or ""))
         title = _subject(lines[0]) if lines else ""
         if 1 < len(title) <= 26 and not _GENERIC_TITLE.fullmatch(title) and not re.search(r"[。？！?]|第\d+章|范例|例题", title):
             headings.append(title)
     tech = list(dict.fromkeys(_TECH_TERM.findall(clause)))
-    tech = [word for word in tech if len(word) > 1 and word.lower() not in {"ai", "agent", "linux", "windows", "the", "and", "of", "to"}]
+    tech = [word for word in tech if len(word) > 1 and tokenize(word)]
+    # Keep the concepts supported by this question and its actual sources.
+    # A course-wide label is still useful when it is the subject of the task.
+    supported = [word for word in tech if word.lower() in context]
+    course_terms = _terms(state.get('course', {}).get('name', ''))
+    tech = [word for word in supported if word.lower() not in course_terms] or supported or tech
     if headings:
         shared = _terms(prompt + " " + str(q.get("answer") or ""))
         title = max(headings, key=lambda value: len(_terms(value) & shared))

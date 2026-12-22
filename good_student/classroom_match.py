@@ -1,7 +1,7 @@
 """Link supplementary evidence to actual chapter, slide and question identities."""
 from __future__ import annotations
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 import re
 
@@ -44,6 +44,7 @@ def _text(row):
 
 def _chapter(ch, sources):
     pages = []
+    headings = {}
     aids = ch.get('material_bindings') or []
     if not aids:
         # Early packages list every cited file as a source, including shared
@@ -84,8 +85,10 @@ def _chapter(ch, sources):
                 actions = set(specific or _ACTIONS.findall(heading))
                 if not _OVERVIEW.search(heading):
                     pages.append((sid, number, terms, actions))
+                    headings[sid, number] = tokens(heading)
     return {'id': ch['id'], 'title': tokens(ch.get('title', '')), 'body': body,
-            'sources': set(ch.get('source_ids', [])), 'bindings': aids, 'pages': pages}
+            'sources': set(ch.get('source_ids', [])), 'bindings': aids, 'pages': pages,
+            'headings': headings}
 
 
 def _locations(index, query, owner, actions):
@@ -151,6 +154,186 @@ def _locations(index, query, owner, actions):
 def _related(query, bank, maximum):
     scores = [(score, identifier) for identifier, terms in bank if (score := _score(query, terms)) >= 3]
     return [identifier for _, identifier in sorted(scores, key=lambda pair: -pair[0])[:maximum]]
+
+
+# A heading on a meeting transcript can apply to a dozen unrelated remarks.
+# Never use the heading to establish a match. Recheck the actual explanation
+# against the quoted speech, then against material in this course.
+_TEACHING = {'knowledge', 'example', 'tip', 'pitfall', 'extension'}
+_FILLER = frozenset(('通过 相关 根据 对应 不同 其中 这样 以及 还是 不能 如果 其他 具体 比如 例如 这些 '
+                    '这种 可能 一般 主要 然后 时候 得到 对于 因为 所以 相同 需要 之后 表示 过程 '
+                    '步骤 结果 情况 选择 操作 模型 训练 样本 算法 结构 参数 输入 输出 学习 分析 '
+                    '预测 分类 计算 处理 生成 方式 关系 区别 定义 常用 条件 重要 关键 代码 章节 讲义 '
+                    '选择题 作业 题目 例题 问答 题型 解答 分值 判断 答案 公式 解释 作用 表达 '
+                    '个数 左上 左上角 上角 当前 数量 直接 数值 多个 层的 平均 均值 测试 类别 '
+                    '每次 为正 为负 最小 最大 多数 '
+                    'the and for that from with this are has not can when what how').split())
+
+
+def _teaching(item):
+    return (item.get('kind') in _TEACHING and not any(item.get(field) for field in
+            ('claim_type', 'teacher_explicit', 'user_confirmed', 'reason')))
+
+
+def _grounded_terms(item):
+    text = item.get('text') or ''
+    body = tokens(text) - _FILLER
+    quote = ' '.join(str(r.get('quote') or '') for r in item.get('source_refs', []))
+    for change in item.get('corrections', []):
+        if change.get('from') and change.get('to'):
+            quote = quote.replace(change['from'], change['to'])
+    evidence = tokens(quote) - _FILLER
+    # A correctly copied brief must not legitimize a different explanation.
+    actions = set(_ACTIONS.findall(text))
+    spoken = set(_ACTIONS.findall(quote))
+    if not (body & evidence) or (actions and spoken and not actions & spoken):
+        return set(), set(), set()
+    brief = tokens(item.get('brief') or '') - _FILLER
+    return body, brief, (body | brief) & evidence
+
+
+def _teaching_pages(ch, body, brief, anchors, actions, preferred):
+    ranked = []
+    for sid, n, terms, operations in ch['pages']:
+        if actions and operations and not actions & operations:
+            continue
+        shared = body & terms
+        if not ((shared & anchors) - ch['common']):
+            continue
+        if brief and not brief & terms:
+            continue
+        score = _score(body, terms) + _score(brief, terms)
+        # A single recurring identifier or a single short CJK fragment is
+        # insufficient to place a remark on an exact slide.
+        if score < 3 or _score(anchors, terms) < 2 or (
+                len(shared | (brief & terms)) == 1 and not actions & operations):
+            continue
+        heading = ch['headings'][sid, n]
+        if score == 3 and not shared & heading:
+            continue
+        score += 2 * _score(anchors, terms) + 2 * _score(shared, heading)
+        if actions and actions == operations:
+            score += 6
+        ranked.append((score, sid, n, operations))
+    if not ranked:
+        return []
+
+    def best(rows):
+        high = max(row[0] for row in rows)
+        close = [r for r in rows if high - r[0] <= 1]
+        manual = [r for r in close if (r[1], r[2]) in preferred]
+        return manual or (close if len(close) == 1 else [])
+
+    selected = []
+    if len(actions) > 1:
+        for action in sorted(actions):
+            precise = [r for r in ranked if r[3] == {action}]
+            if precise:
+                selected.extend(best(precise))
+    return [{'source_id': sid, 'page': n}
+            for _, sid, n, _ in sorted(selected or best(ranked), key=lambda row: (row[1], row[2]))]
+
+
+def _teaching_chapters(index, body, anchors, preferred):
+    ranked = []
+    context = body | anchors
+    for ch in index:
+        terms = ch['body']
+        if not body & anchors & terms:
+            continue
+        score = _score(context, terms)
+        support = _score(anchors, terms)
+        title = _score(anchors, ch['title'])
+        slides = _score(anchors, ch['slide_terms'])
+        if ch['id'] not in preferred and (score < 3 or support + title + slides < 2):
+            continue
+        score += 2 * support + 3 * title + slides
+        ranked.append((score, ch))
+    if not ranked:
+        return []
+    ranked.sort(key=lambda row: -row[0])
+    high, winner = ranked[0]
+    manual = [ch for score, ch in ranked if ch['id'] in preferred and score * 2 >= high]
+    if manual:
+        return manual
+    if len(ranked) > 1:
+        second_score, other = ranked[1]
+        if (_score(anchors, winner['title'] - other['title']) >= 4 and
+                _score(anchors, other['title'] - winner['title']) >= 4):
+            return [winner, other]
+        if high - second_score <= 1:
+            return []
+    return [winner]
+
+
+def _teaching_related(bank, body, anchors, maximum, common=()):
+    ranked = []
+    for key, terms in bank:
+        overlap = body & terms
+        direct = anchors & terms
+        if not (overlap & direct) or direct.issubset(common):
+            continue
+        score = _score(body, terms)
+        if score >= 3:
+            ranked.append((_score(anchors, terms) + score, key))
+    return [key for _, key in sorted(ranked, key=lambda pair: -pair[0])[:maximum]]
+
+
+def _realign(items, index, chapters, comparisons):
+    valid = {ch['id'] for ch in index}
+    for ch in index:
+        counts = Counter(t for _, _, terms, _ in ch['pages'] for t in terms)
+        # Downweight deck-wide vocabulary, especially running titles. A rare
+        # term shared by speech, explanation and slide must remain.
+        ch['slide_terms'] = set(counts)
+        ch['common'] = ch['title'] | {k for k, n in counts.items() if n >= 3 and n * 5 >= len(ch['pages'])}
+    questions, direct = defaultdict(list), defaultdict(list)
+    for ch in chapters:
+        for q in ch.get('questions', []):
+            if not q.get('id'):
+                continue
+            if q.get('item_id'):
+                direct[q['item_id']].append(q['id'])
+            else:
+                questions[ch['id']].append((q['id'], tokens(q.get('question', ''))))
+    pairs = [(row['id'], tokens(f"{row.get('title', '')} {row.get('concepts', '')}"))
+             for row in comparisons if row.get('id')]
+    code = {i['id']: i.get('chapter_ids', []) for i in items if i.get('kind') == 'code'}
+    for item in items:
+        if not _teaching(item):
+            continue
+        manual = item.get('manual_match')
+        chosen = set(item.get('chapter_ids', [])) if manual else set()
+        pages = {(p['source_id'], p['page']) for p in item.get('page_refs', [])} if manual else set()
+        body, brief, anchors = _grounded_terms(item)
+        matches = _teaching_chapters(index, body, anchors, chosen)
+        ids = [ch['id'] for ch in matches]
+        if not ids and anchors:
+            labs = {cid for key in item.get('code_ids', []) for cid in code.get(key, []) if cid in valid}
+            if len(labs) == 1:
+                ids = list(labs)
+        actions = set(_ACTIONS.findall(item.get('text') or ''))
+        refs = [r for ch in matches for r in _teaching_pages(ch, body, brief, anchors, actions, pages)]
+        common = set().union(*(ch['title'] for ch in matches))
+        related = _teaching_related((q for cid in ids for q in questions[cid]), body, anchors, 6, common)
+        item.update(chapter_ids=ids, page_refs=refs,
+                    question_ids=list(dict.fromkeys(direct[item['id']] + related)),
+                    comparison_ids=_teaching_related(pairs, body, anchors, 4) if ids else [],
+                    alignment='page' if refs else 'chapter' if ids else 'course' if anchors else 'unverified')
+    return items
+
+
+def realign_teaching(items, sources, chapters, comparisons=()):
+    """Revalidate the teaching links of a package view in place, leaving evidence,
+    exam decisions and program dependency identities untouched.
+    """
+    if not any(_teaching(item) for item in items):
+        return items
+    if not isinstance(sources, dict):
+        sources = {source['id']: source for source in sources}
+    if isinstance(comparisons, dict):
+        comparisons = comparisons.values()
+    return _realign(items, [_chapter(ch, sources) for ch in chapters], chapters, comparisons)
 
 
 def _dependency_versions(graph):
@@ -242,14 +425,18 @@ def link_items(items, sources, chapters, comparisons):
         else:
             query = tokens(item['topic'] + ' ' + item['text'])
             item['code_ids'] = _related(query, code.items(), 4)
+        if _teaching(item):
+            continue
         actions = set(_ACTIONS.findall(item['text'])) if item['kind'] != 'code' else set()
         item['chapter_ids'], item['page_refs'] = _locations(index, query, owner, actions)
         item['comparison_ids'] = _related(query, pairs, 4)
         item['question_ids'] = _related(query, questions, 6)
+    if any(_teaching(item) for item in items):
+        _realign(items, index, chapters, comparisons)
     by_id = {item['id']: item for item in items}
     # A lesson linked to a code-only experiment can use its precise file binding.
     for item in items:
-        if item['chapter_ids'] or item['kind'] == 'code':
+        if item['chapter_ids'] or item['kind'] == 'code' or _teaching(item):
             continue
         bound = {cid for key in item['code_ids'] for cid in by_id[key]['chapter_ids']}
         if len(bound) == 1:

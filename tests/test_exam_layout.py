@@ -13,6 +13,55 @@ def _source(*pages):
 
 
 class ExamLayoutTest(unittest.TestCase):
+    def test_section_type_and_answer_key_survive_english_and_mixed_headings(self):
+        result = parse_exam(_source(
+            'Section A: Multiple Choice (2 points)\n1. What is 2 + 2?\nA. 3\nB. 4\nAnswer: B\n'
+            'Part II – True/False (2 questions)\nQ1. Water is a liquid at 20°C.\nQ2. A cube has five faces.\n'
+            'Answer Key: True False\n'
+            'Part C - Fill-in-the-blanks [2 marks]\n1. He ____ calm. Answer: is\n'
+            'Section D: 选择题（共2分）\n1. 等价写法是哪项？ A. x+x B. x*x 答案：A'))
+        a, b, c, d = result['sections']
+        self.assertEqual(a['title'], 'Section A: Multiple Choice')
+        card = a['questions'][0]
+        self.assertEqual((card['type'], card['question'], card['answer']), ('choice', 'What is 2 + 2?', 'B'))
+        self.assertEqual(card['options'], ['A. 3', 'B. 4'])
+        self.assertEqual([(q['type'], q['answer']) for q in b['questions']], [('true_false', 'True'), ('true_false', 'False')])
+        self.assertEqual((c['points'], c['questions'][0]['type'], c['questions'][0]['answer']), (2, 'fill_blank', 'is'))
+        self.assertEqual((d['questions'][0]['type'], d['questions'][0]['answer']), ('choice', 'A'))
+
+    def test_section_prose_code_and_numbered_steps_stay_in_their_original_question(self):
+        result = parse_exam(_source(
+            'Part of the document is bilingual.\nSection A illustrates an example.\n'
+            'Part I: Short Answer\nQ1. Explain the following script.\n'
+            '```text\nSection B: True or False\n1. Example\nAnswer: code\n```\n'
+            'Part B is a literal in the example.\n请解释上面代码。\n',
+            'Answer:\n1. Read the input.\n2. Print the output.\n'
+            'Question 2. What is its cost?\nAnswer: linear.\nIt reads each row once.'))
+        section, = result['sections']
+        one, two = section['questions']
+        self.assertIn('Section B: True or False\n1. Example\nAnswer: code', one['question'])
+        self.assertIn('Part B is a literal', one['question'])
+        self.assertEqual(one['answer_page'], 2)
+        self.assertEqual(one['answer'], '1. Read the input.\n2. Print the output.')
+        self.assertEqual(two['answer'], 'linear.\nIt reads each row once.')
+
+    def test_unlabelled_results_require_a_complete_mirrored_list(self):
+        result = parse_exam(_source(
+            '一、综合题（共8分）\n已知两条边。\n（1）求面积。\n（2）求周长。\n（1）S=12\n（2）L=14\n'
+            '二、综合题（共5分）\n（1）解释第一组资料。\n（2）解释第二组资料。\n（1）select the right example.\n'
+            '三、综合题（共8分）\n（1）求面积。\n（2）求周长。\n（1）求 x=2 时的结果。\n（2）求 x=3 时的结果。'))
+        first, second, third = (s['questions'][0] for s in result['sections'])
+        self.assertEqual(first['answer'], '（1）S=12\n（2）L=14')
+        self.assertNotIn('answer', second)
+        self.assertNotIn('answer', third)
+
+    def test_requested_underlined_form_uses_layout_not_subject_vocabulary(self):
+        for title in ('信息结构', '关系模式'):
+            with self.subTest(title=title), patch('good_student.exam_layout._read_pdf', return_value={1: [
+                    f'一、综合题（共8分）\n将材料转换为{title}，用下划线标记必要字段。\n{title}\n选手（\ue002编号\ue003，姓名）']}):
+                card = parse_exam(_source('旧文'), 'test.pdf')['sections'][0]['questions'][0]
+                self.assertEqual(card['answer'], title + '\n选手（编号，姓名）')
+
     def test_columns_follow_gutter_not_storage_order(self):
         try:
             import pypdfium2

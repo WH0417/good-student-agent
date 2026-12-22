@@ -8,6 +8,19 @@ def segment(text, speaker="teacher", paragraph=1):
 
 
 class FocusExtractionTests(unittest.TestCase):
+    def test_task_heading_uses_page_or_slide_and_keeps_actual_topic_names(self):
+        from good_student.focus_suggestions import _task_title
+        for term in ('Linux', 'Windows', 'AI', 'Agent', 'GDP', 'ATP'):
+            title = term + ' 定义'
+            question = {'question': term + ' 指什么？', 'answer': term}
+            state = {'sources': {'m': {'pages': [{'number': 2, 'text': title + '\n例子'}]}}}
+            for loc in ('page', 'slide'):
+                self.assertEqual(_task_title(question, [dict(source_id='m', locator={loc: 2})], state), title)
+            self.assertIn(term, _task_title(question, [], state))
+        state = {'course': {'name': 'ATP'}, 'sources': {}}
+        self.assertEqual(_task_title({'question':'ATP 和 ADP 有何不同？', 'answer':'ATP 与 ADP'}, [], state),
+                         '区分ATP 和 ADP')
+
     def extract(self, text, *, kind="transcript", speaker="teacher", declared="unknown"):
         return extract_focus("source-1", [segment(text, speaker)], kind, declared)
 

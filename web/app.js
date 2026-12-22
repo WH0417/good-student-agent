@@ -77,28 +77,98 @@
   }
 
   // A deliberately small Markdown renderer. No source HTML is interpreted.
+  // Match math before interpreting underscores, asterisks or table separators.
+  // Keep \$ and prices such as "$5 and $10" literal.
+  const mathSyntax = /(?<!\\)(?:\$\$(?:\\[^\n]|[^\\$\n]|\$(?!\$))+\$\$|\\\[(?:\\[^\]\n]|[^\\\n])+\\\]|\\\((?:\\[^)\n]|[^\\\n])+\\\)|\$(?![\s$]|\d+(?:\.\d+)?[、，。！？；：])(?:\\[^\n]|[^\\$\n])+(?<!\s)\$(?![\d$]))/;
+  const markupSyntax = /`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\[[^\]\n]+\]\([^\s)]+\)/;
+  function formula(source, inferred) {
+    const displayMode = !inferred && (source.startsWith('$$') || source.startsWith('\\['));
+    const width = displayMode || source.startsWith('\\(') ? 2 : 1;
+    const tex = inferred || source.slice(width, -width).trim();
+    if (!tex || tex.length > 8192 || !window.katex) return document.createTextNode(source);
+    const box = el('span', { class: displayMode ? 'study-math display-math' : 'study-math', translate: 'no' });
+    try {
+      window.katex.render(tex, box, {
+        output: 'mathml', displayMode, trust: false, throwOnError: true,
+        strict: 'ignore', maxExpand: 500, maxSize: 12,
+      });
+      return box;
+    } catch {
+      return document.createTextNode(source);
+    }
+  }
+
+  function displayBlock(lines, start) {
+    const opener = lines[start].trim();
+    if (opener !== '$$' && opener !== '\\[') return null;
+    const closer = opener === '$$' ? '$$' : '\\]';
+    let size = 0;
+    for (let j = start + 1; j < lines.length && size <= 8192; j++) {
+      if (lines[j].trim() === closer) {
+        return { node: formula(lines.slice(start, j + 1).join('\n').trim()), next: j + 1 };
+      }
+      if (/^\s*```/.test(lines[j])) break;
+      size += lines[j].length + 1;
+    }
+    return null;
+  }
+
+  // Plain-text controls cannot render MathML. Omit the hidden TeX annotation
+  // from their labels, but keep it in the lesson for accessible copy/paste.
+  function readingLabel(node) {
+    if (!node.querySelector('math annotation')) return node.textContent;
+    const copy = node.cloneNode(true);
+    copy.querySelectorAll('math annotation').forEach(item => item.remove());
+    return copy.textContent;
+  }
+
+  function appendProse(target, text) {
+    let cursor = 0;
+    for (const {start, end, tex} of window.workbenchMath?.scan(text) || []) {
+      if (cursor < start) target.append(text.slice(cursor, start));
+      target.append(formula(text.slice(start, end), tex));
+      cursor = end;
+    }
+    if (cursor < text.length) target.append(text.slice(cursor));
+  }
   function inline(target, text, allowLinks = true) {
-    const source = plain(text); const regex = /(`[^`\n]+`|\*\*[^*\n]+\*\*|__[^_\n]+__|\[[^\]\n]+\]\([^\s)]+\))/g;
+    const source = plain(text);
+    const regex = new RegExp('(' + mathSyntax.source + ')|' + markupSyntax.source, 'g');
     let index = 0; let match;
     while ((match = regex.exec(source))) {
-      if (match.index > index) target.append(document.createTextNode(source.slice(index, match.index)));
+      if (match.index > index) appendProse(target, source.slice(index, match.index));
       const token = match[0];
-      if (token.startsWith('`')) target.append(el('code', { text: token.slice(1, -1) }));
-      else if (token.startsWith('**') || token.startsWith('__')) target.append(el('strong', { text: token.slice(2, -2) }));
+      if (match[1]) target.append(formula(token));
+      else if (token.startsWith('`')) target.append(el('code', { text: token.slice(1, -1) }));
+      else if (token.startsWith('**') || token.startsWith('__')) target.append(inline(el('strong'), token.slice(2, -2), allowLinks));
       else {
         const parts = /^\[([^\]]+)\]\(([^)]+)\)$/.exec(token);
         let safe = false; try { const uri = new URL(parts[2], location.origin); safe = /^https?:$/.test(uri.protocol); } catch { /* show the label */ }
-        target.append(safe && allowLinks ? el('a', { href: parts[2], target: '_blank', rel: 'noopener noreferrer', text: parts[1] }) : document.createTextNode(parts[1]));
+        const label = safe && allowLinks ? el('a', { href: parts[2], target: '_blank', rel: 'noopener noreferrer' }) : document.createDocumentFragment();
+        target.append(inline(label, parts[1], false));
       }
       index = regex.lastIndex;
     }
-    if (index < source.length) target.append(document.createTextNode(source.slice(index)));
+    if (index < source.length) appendProse(target, source.slice(index));
     return target;
   }
   function tableCells(row) {
     const text = row.trim(); const cells = []; let cell = '';
+    const math = new RegExp(mathSyntax.source, 'y');
+    // A conditional probability may contain an unescaped | in a legacy table.
+    const probability = /[Pp]\([^()\n|]*\|[^()\n]*\)/y;
     for (let i = text.startsWith('|') ? 1 : 0; i < text.length; i++) {
       const ch = text[i];
+      if (ch === 'P' || ch === 'p') {
+        probability.lastIndex = i;
+        const found = probability.exec(text);
+        if (found) { cell += found[0]; i = probability.lastIndex - 1; continue; }
+      }
+      if (ch === '$' || ch === '\\') {
+        math.lastIndex = i;
+        const matched = math.exec(text);
+        if (matched) { cell += matched[0]; i = math.lastIndex - 1; continue; }
+      }
       if (ch === '\\' && (text[i + 1] === '|' || text[i + 1] === '\\')) cell += text[++i];
       else if (ch === '|') { cells.push(cell.trim()); cell = ''; }
       else cell += ch;
@@ -107,17 +177,18 @@
     return cells;
   }
 
-  function readingTable(headers, rows, withRowHeaders, caption) {
+  function readingTable(headers, rows, withRowHeaders, caption, literalColumn) {
     const head = el('tr', {}, ...headers.map(text => inline(el('th', { scope: 'col' }), text)));
     const body = el('tbody');
     for (const row of rows) body.append(el('tr', {}, ...row.map((text, column) =>
-      inline(withRowHeaders && !column ? el('th', { scope: 'row' }) : el('td'), text))));
+      column === literalColumn ? el('td', { translate: 'no', text })
+        : inline(withRowHeaders && !column ? el('th', { scope: 'row' }) : el('td'), text))));
     return el('div', { class: 'table-scroll', tabindex: 0, role: 'region', 'aria-label': caption || t('数据表格') },
       el('table', {}, caption && el('caption', { class: 'sr-only', text: caption }), el('thead', {}, head), body));
   }
 
   let stopPlayingFlow = null;
-  function studyFlow(headers, rows, table, onStep) {
+  function studyFlow(headers, rows, table, onStep, literalColumn) {
     let index = 0; let timer; let observer;
     const progress = el('progress', { max: rows.length, 'aria-hidden': 'true' });
     const count = el('span', { class: 'study-flow-count', translate: 'no' });
@@ -150,7 +221,7 @@
         const column = offset + 1;
         const changed = index > 0 && rows[index][column] !== rows[index - 1][column];
         return el('div', { class: `study-flow-cell${changed ? ' has-change' : ''}` },
-          inline(el('dt'), label), inline(el('dd'), rows[index][column]),
+          inline(el('dt'), label), column === literalColumn ? el('dd', { translate: 'no', text: rows[index][column] }) : inline(el('dd'), rows[index][column]),
           changed && el('dd', { class: 'study-flow-change', translate: 'no', text: t('本步变化') }));
       });
       stage.replaceChildren(el('dl', {}, ...cells));
@@ -195,6 +266,8 @@
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) { i++; continue; }
+      const block = displayBlock(lines, i);
+      if (block) { out.append(block.node); i = block.next; continue; }
       if (/^\s*```/.test(line)) {
         const language = line.trim().slice(3).trim().toLowerCase(); const code = []; i++;
         while (i < lines.length && !/^\s*```/.test(lines[i])) code.push(lines[i++]);
@@ -213,7 +286,7 @@
         firstHeadingDepth ??= heading[1].length;
         const depth = lessonTitle ? Math.max(4, Math.min(6, 4 + heading[1].length - firstHeadingDepth)) : heading[1].length;
         const title = inline(el(`h${depth}`), heading[2]);
-        sectionTitle = title.textContent;
+        sectionTitle = readingLabel(title);
         out.append(title); i++; continue;
       }
       if (/^\s*(?:---+|___+|\*\*\*+)\s*$/.test(line)) { out.append(el('hr')); i++; continue; }
@@ -252,7 +325,7 @@
         out.append(items); continue;
       }
       const paragraph = [];
-      while (i < lines.length && lines[i].trim() && !/^\s*(?:```|#{1,6}\s|>|[-*+]\s|\d+[.)]\s)/.test(lines[i])) { paragraph.push(lines[i++]); if (i < lines.length && lines[i].includes('|') && i + 1 < lines.length && /[-|]{3}/.test(lines[i + 1])) break; }
+      while (i < lines.length && lines[i].trim() && !/^\s*(?:```|#{1,6}\s|>|[-*+]\s|\d+[.)]\s|(?:\$\$|\\\[)\s*$)/.test(lines[i])) { paragraph.push(lines[i++]); if (i < lines.length && lines[i].includes('|') && i + 1 < lines.length && /[-|]{3}/.test(lines[i + 1])) break; }
       if (!paragraph.length) paragraph.push(lines[i++]);
       const p = el('p'); paragraph.forEach((text, n) => { if (n) p.append(el('br')); inline(p, text); }); out.append(p);
     }
@@ -669,7 +742,8 @@
       const stamp = value => Number.isFinite(value) && value >= 0
         ? Math.floor(value / 60) + ':' + String(Math.floor(value % 60)).padStart(2, '0') : plain(value);
       const timing = time != null && time !== false ? stamp(time) + (locator.end != null ? '–' + stamp(locator.end) : '') : '';
-      const position = [page && (slide ? msg`幻灯片 ${page}` : msg`第 ${page} 页`), locator.paragraph && msg`第 ${locator.paragraph} 段`, locator.text_block && msg`文本块 ${locator.text_block}`, timing && msg`时间 ${timing}`, ref.question_label && msg`题号 ${ref.question_label}`].filter(Boolean);
+      const paragraph = locator.paragraph_end ? locator.paragraph + '–' + locator.paragraph_end : locator.paragraph;
+      const position = [page && (slide ? msg`幻灯片 ${page}` : msg`第 ${page} 页`), paragraph && msg`第 ${paragraph} 段`, locator.text_block && msg`文本块 ${locator.text_block}`, timing && msg`时间 ${timing}`, ref.question_label && msg`题号 ${ref.question_label}`].filter(Boolean);
       if (previewPages) {
         // Older references sometimes identify a file by name alone. Duplicate names cannot identify an original.
         const matches = !ref.source_id && name ? sources().filter(item => item.filename === name) : [];
@@ -1204,7 +1278,7 @@
         const reason = q.answer_status === 'needs_support' ? ui('答案依据不足', 'Answer lacks evidence')
           : ui('答案与解析待补充', 'Solution pending');
         rows.append(el('li', {}, el('span', { text: [q.chapter_title, reason].filter(Boolean).join(' · ') }),
-          practiceLink(q, el('span', { 'data-study-text': '', text: safeQuestionText(q) }), 'text small', 'pending')));
+          practiceLink(q, inline(el('span', { 'data-study-text': '' }), safeQuestionText(q), false), 'text small', 'pending')));
       }
       if (rows.childElementCount) panel.append(rows);
       for (const label of modules) panel.append(el('p', { text: label }));
@@ -1347,12 +1421,12 @@
     const progress = items.length && el('div', { class: 'hero-progress' },
       el('div', { class: 'hero-progress-label' }, el('span', { id: 'reading-progress-label', text: t('章节阅读进度') }), el('strong', { text: `${percent}%`, 'aria-hidden': 'true' })),
       el('progress', { value: readCount, max: items.length, 'aria-labelledby': 'reading-progress-label' }));
-    const hero = el('div', { class: 'hero' }, el('div', { class: 'hero-copy' }, el('h2', { text: active ? active.title : hasSources && !sources().length ? ui('代码资料已登记', 'Code indexed') : hasSources ? t('待整理') : t('暂无资料') }), active?.summary && el('p', { text: active.summary }), button(active?.chapter_kind === 'topic' ? ui('继续旧专题', 'Continue earlier topic') : active ? t('继续学习') : hasSources && !sources().length ? ui('查看代码', 'Browse code') : hasSources ? t('整理资料') : t('导入资料'), () => navigate(active ? 'chapters' : 'materials'), 'primary', 'arrow')), progress || null);
+    const hero = el('div', { class: 'hero' }, el('div', { class: 'hero-copy' }, inline(el('h2'), active ? active.title : hasSources && !sources().length ? ui('代码资料已登记', 'Code indexed') : hasSources ? t('待整理') : t('暂无资料'), false), active?.summary && inline(el('p'), active.summary, false), button(active?.chapter_kind === 'topic' ? ui('继续旧专题', 'Continue earlier topic') : active ? t('继续学习') : hasSources && !sources().length ? ui('查看代码', 'Browse code') : hasSources ? t('整理资料') : t('导入资料'), () => navigate(active ? 'chapters' : 'materials'), 'primary', 'arrow')), progress || null);
     const stats = el('div', { class: 'stat-grid' }, ...[[materialCount, t('课程资料'), ui('份', materialCount === 1 ? 'file' : 'files'), 'files', ''], [items.length, t('复习章节'), ui('章', items.length === 1 ? 'chapter' : 'chapters'), 'chapters', 'blue'], [focus.length, t('重点知识'), ui('项', focus.length === 1 ? 'item' : 'items'), 'focus', 'orange'], [attempts.length, t('累计练习'), ui('次', attempts.length === 1 ? 'attempt' : 'attempts'), 'practice', 'purple']].map(([value, label, unit, ico, color]) => el('div', { class: 'stat-card' }, el('div', {}, el('div', { class: 'stat-label', text: label }), el('div', { class: 'stat-value' }, value, ui('', ' '), el('small', { text: unit }))), el('div', { class: `stat-icon ${color}` }, icon(ico)))));
     const chapterList = el('section', { class: 'card' }, section(t('章节'), msg`${readCount} / ${items.length} 章已读或自评理解`, button(t('全部章节 →'), () => navigate('chapters'), 'text')),
       items.length ? el('div', {}, ...items.slice(0, 6).map(chapterRow)) : el('p', { class: 'small-text muted', text: t('暂无章节') }));
     const priorities = el('section', { class: 'card' }, section(t('重点'), null, button(t('重点清单 →'), () => navigate('focus'), 'text')),
-      focus.length ? el('div', {}, ...focus.slice(0, 4).map(item => el('div', { class: 'chapter-row' }, el('div', { class: 'chapter-row-body' }, el('div', { class: 'chapter-row-title', text: focusTitle(item) }), focusNote(item) && el('div', { class: 'chapter-meta', text: focusNote(item) })), badge(t(focusTypes[focusType(item)].short), focusType(item))))) : el('p', { class: 'small-text muted', text: t('暂无重点') }));
+      focus.length ? el('div', {}, ...focus.slice(0, 4).map(item => el('div', { class: 'chapter-row' }, el('div', { class: 'chapter-row-body' }, inline(el('div', { class: 'chapter-row-title' }), focusTitle(item), false), focusNote(item) && inline(el('div', { class: 'chapter-meta' }), focusNote(item), false)), badge(t(focusTypes[focusType(item)].short), focusType(item))))) : el('p', { class: 'small-text muted', text: t('暂无重点') }));
     const body = el('div', {}, heading(t('复习总览'), null, [badge(modeText(course.mode), course.mode || 'teal')]), previewRibbon(), processingNotes(), hero, stats, supplements.overview(),
       el('div', { class: 'grid-two' }, chapterList, el('div', { class: 'stack' }, priorities)));
     if (currentBundle()?.overview) body.append(el('section', { class: 'card section-spacer' }, section(t('课程知识概览')), markdown(currentBundle().overview)));
@@ -1361,7 +1435,7 @@
   function chapterRow(chapter, index) {
     const progress = directoryProgress(chapter);
     const label = missingChapter(chapter) ? chapterWorkLabel(chapter) : progress.label || sourceStatus(chapter) || t('未读');
-    return el('div', { class: 'chapter-row' }, el('div', { class: 'chapter-number', text: String(index + 1).padStart(2, '0') }), el('div', { class: 'chapter-row-body' }, el('div', { class: 'chapter-row-title', text: chapter.title }), el('div', { class: 'chapter-meta', text: label })), button(t('查看'), () => navigate('chapters', chapter.id), 'secondary small'));
+    return el('div', { class: 'chapter-row' }, el('div', { class: 'chapter-number', text: String(index + 1).padStart(2, '0') }), el('div', { class: 'chapter-row-body' }, inline(el('div', { class: 'chapter-row-title' }), chapter.title, false), el('div', { class: 'chapter-meta', text: label })), button(t('查看'), () => navigate('chapters', chapter.id), 'secondary small'));
   }
 
   function humanSize(bytes) { if (!Number.isFinite(Number(bytes))) return ''; const n = Number(bytes); return n > 1048576 ? `${(n / 1048576).toFixed(1)} MB` : n > 1024 ? `${Math.round(n / 1024)} KB` : `${n} B`; }
@@ -1988,7 +2062,7 @@
         }),
       });
       const card = el('article', { class: `focus-card ${type}`, 'data-focus-key': focusItemKey(item), tabindex: -1 },
-        el('div', { class: 'section-heading' }, el('h3', { text: focusTitle(item) }),
+        el('div', { class: 'section-heading' }, inline(el('h3'), focusTitle(item), false),
           el('div', { class: 'focus-card-actions' }, badge(t(focusTypes[type].title), type), !offline && remove)),
         focusNote(item) && markdown(focusNote(item)),
         ...evidence.filter(ref => ref.quote).slice(0, 4).map((ref, index) => el('div', {}, el('blockquote', { text: item.candidate_context && ref.quote === '用户核对并确认了图片重点' ? t(ref.quote) : ref.quote }), refs([ref], `focus:${item.id}:quote:${index}`))),
@@ -2073,7 +2147,8 @@
     if (question) focusPracticeTarget($(`[data-practice-question="${CSS.escape(question.id)}"]`));
   }
   function practiceLink(question, label, style, source) {
-    const link = button(label, event => openPractice(event.currentTarget, question), style);
+    const content = typeof label === 'string' ? inline(el('span'), label, false) : label;
+    const link = button(content, event => openPractice(event.currentTarget, question), style);
     link.dataset.practiceLink = JSON.stringify([source, question.id]);
     return link;
   }
@@ -2133,7 +2208,7 @@
     if (item.subpoints?.length) {
       return el('div', { class: 'focus-subpoints' },
         el('h4', { text: ui('本章练习考点', 'Practice topics in this chapter') }),
-        ...item.subpoints.map((part, index) => el('section', {}, el('h4', { text: part.topic_title }), focusPractice(part, bank, `${key}:${index}`))));
+        ...item.subpoints.map((part, index) => el('section', {}, inline(el('h4'), part.topic_title, false), focusPractice(part, bank, `${key}:${index}`))));
     }
     const related = (item.question_ids || []).map(id => bank.get(id)).filter(Boolean);
     const steps = item.method_steps || [];
@@ -2180,9 +2255,9 @@
       panels.replaceChildren(...pair.map(name => {
         const column = concepts.indexOf(name);
         return el('section', { class: 'comparison-lane' },
-          el('h4', { 'data-study-text': '', text: name }),
+          inline(el('h4', { 'data-study-text': '' }), name, false),
           ...visible.map(row => el('div', { class: 'comparison-stage' },
-            el('h5', { 'data-study-text': '', text: row.group && !group ? `${row.group} · ${row.dimension}` : row.dimension }), markdown(row.values[column]))));
+            inline(el('h5', { 'data-study-text': '' }), row.group && !group ? `${row.group} · ${row.dimension}` : row.dimension, false), markdown(row.values[column]))));
       }));
       if (announce) {
         views.set(key, { pair: [...pair], group });
@@ -2210,27 +2285,43 @@
       }
     }
     draw();
+    const summary = markdown(item.summary);
+    const linked = supplements.forLink('comparison_ids', item.id, summary);
     return el('article', { class: 'card comparison-card', 'data-comparison-id': item.id },
-      el('h3', { class: 'comparison-title', 'data-study-text': '', text: item.title }),
-      item.summary && markdown(item.summary), choices.size > 0 && filters, selects.length > 0 && selectors, panels, status,
+      inline(el('h3', { class: 'comparison-title', 'data-study-text': '' }), item.title, false),
+      summary.childElementCount > 0 && summary, choices.size > 0 && filters, selects.length > 0 && selectors, panels, status,
       item.example && el('section', { class: 'comparison-note' }, el('h4', { text: ui('例子', 'Example') }), markdown(item.example)),
       item.pitfall && el('section', { class: 'comparison-note comparison-pitfall' }, el('h4', { text: ui('易混点', 'Common confusion') }), markdown(item.pitfall)),
-      refs(item.source_refs, `comparison:${key}`, { previewPages: true }), supplements.forLink('comparison_ids', item.id), footer);
+      refs(item.source_refs, `comparison:${key}`, { previewPages: true }), linked, footer);
   }
 
+  function mapText(text) {
+    // Decode a single layer of quoted Mermaid text, never as HTML.
+    return plain(text).trim().replace(/&(?:#(?:x[\da-f]{1,6}|\d{1,7})|amp|lt|gt|apos|quot);/gi, match => {
+      const name = match.slice(1, -1).toLowerCase();
+      if (!name.startsWith('#')) return {amp: '&', lt: '<', gt: '>', quot: '"', apos: "'"}[name];
+      const n = name[1] === 'x' ? parseInt(name.slice(2), 16) : Number(name.slice(1));
+      return n >= 32 && n <= 0x10ffff && !(n >= 0xd800 && n <= 0xdfff) ? String.fromCodePoint(n) : match;
+    });
+  }
   function cleanNodeLabel(text) {
-    return plain(text).trim().replace(/^[-*#]+\s+/, '').replace(/^([\w\u4e00-\u9fff-]+)?\(\((.+)\)\)$/, '$2')
+    return mapText(plain(text).trim().replace(/^[-*#]+\s+/, '').replace(/^([\w\u4e00-\u9fff-]+)?\(\((.+)\)\)$/, '$2')
       .replace(/^[\w-]+\["?(.*?)"?\]$/, '$1').replace(/^"|"$/g, '').replace(/<br\s*\/?>/gi, ' ')
-      .replace(/<\/?(?:em|b|strong|i|u|span|code)>/gi, '').trim();
+      .replace(/<\/?(?:em|b|strong|i|u|span|code)>/gi, ''));
   }
   function mapTree(source, fallbackTitle) {
     if (source && typeof source === 'object') {
-      const convert = item => ({ label: typeof item === 'string' ? item : item.label || item.title || item.text || item.name || t('知识点'), chapter_id: item.chapter_id, focus_ids: list(item.focus_ids), importance: item.importance, children: list(item.children).filter(Boolean).map(convert) });
-      if (Array.isArray(source)) return { label: fallbackTitle || currentCourse().name, children: source.map(convert) };
+      const convert = item => ({
+        label: mapText(typeof item === 'string' ? item : item.label || item.title || item.text || item.name || t('知识点')),
+        takeaway: mapText(item.takeaway), distilled: item.distilled === true, chapter_id: item.chapter_id,
+        focus_ids: list(item.focus_ids), importance: item.importance, related: list(item.related).map(mapText),
+        children: list(item.children).filter(Boolean).map(convert),
+      });
+      if (Array.isArray(source)) return { label: fallbackTitle || currentCourse().name, children: source.filter(Boolean).map(convert) };
       return convert(source);
     }
     let text = plain(source).replace(/^\s*```(?:mermaid)?\s*\n?/i, '').replace(/\n?\s*```\s*$/, '').replace(/\r\n?/g, '\n');
-    if (/^\s*(?:flowchart|graph)\b/m.test(text)) {
+    if (/^\s*(?:flowchart|graph)(?:\s+(?:TD|TB|BT|LR|RL))?\s*(?:;|$)/m.test(text)) {
       const nodes = new Map(); const edges = new Map(); const children = new Set();
       const pattern = /([\w\u4e00-\u9fff-]+)\s*(?:\[([^\]]+)\]|\(\(([^)]+)\)\)|\(([^)]+)\)|\{([^}]+)\})/g; let match;
       while ((match = pattern.exec(text))) nodes.set(match[1], cleanNodeLabel(match[2] || match[3] || match[4] || match[5]));
@@ -2263,14 +2354,25 @@
         }
         drain();
         for (const id of nodes.keys()) if (!allocated.has(id)) { forest.push(allocate(id)); drain(); }
-        return forest.length === 1 ? forest[0] : { label: fallbackTitle || currentCourse().name || t('课程知识脉络'), children: forest };
+        const graph = forest.length === 1 ? forest[0] : { label: fallbackTitle || currentCourse().name || t('课程知识脉络'), children: forest };
+        graph.flowchart = true;
+        return graph;
       }
     }
-    const rows = text.split('\n').filter(line => line.trim() && !/^\s*(?:mindmap|%%|flowchart|graph|style|classDef|class |linkStyle|direction )\b/.test(line));
+    const rows = text.split('\n').filter(line => line.trim() && !/^\s*(?:mindmap\s*$|%%|classDef\s+\S+\s+|style\s+\S+\s+[^:]+:|linkStyle\s+\d+|direction\s+(?:LR|RL|BT|TD|TB)\s*$)/i.test(line));
     const root = { label: fallbackTitle || currentCourse().name || t('知识脉络'), children: [] }; const stack = [{ indent: -1, node: root }];
     rows.forEach(line => {
       const indent = (line.match(/^\s*/)[0].replace(/\t/g, '    ').length) + (line.match(/^\s*(#+)/)?.[1].length || 0);
-      const label = cleanNodeLabel(line); if (!label || label.startsWith('%%') || label.startsWith('}%%')) return; const node = { label, children: [] };
+      const label = cleanNodeLabel(line);
+      if (!label || label.startsWith('%%') || label.startsWith('}%%')) return;
+      const node = { label, children: [] };
+      // Native Mermaid exports preserve the same title / takeaway distinction
+      // as structured maps. Never split bars in a formula or an arbitrary graph.
+      const split = label.indexOf('｜');
+      if (split > 0 && split + 1 < label.length && /^\s*n\d+\["/.test(line)) {
+        node.label = label.slice(0, split).trim();
+        node.takeaway = label.slice(split + 1).trim();
+      }
       while (stack.length > 1 && indent <= stack[stack.length - 1].indent) stack.pop(); stack[stack.length - 1].node.children.push(node); stack.push({ indent, node });
     });
     if (root.children.length === 1) return root.children[0];
@@ -2292,29 +2394,40 @@
       node.children.forEach(index);
     }
     root.children.forEach(index);
-    // A deck title may include a chapter number and edition while its map just
-    // says “物理层”. Only attach by name when both ends identify a single branch.
+    // Chapter navigation supplements the course outline; it does not expand
+    // every chapter into it. Only fill missing legacy outlines, or link the
+    // first concepts of a very sparse outline. All chapters remain selectable.
+    const empty = !root.children.length && !root.takeaway;
+    const outline = !empty && !root.distilled && !root.flowchart && root.children.every(n =>
+      n.children.length <= 1 && n.children.every(child => !child.children.length));
     const links = chapters.map(chapter => {
-      const tree = mapTree(chapter.mindmap_nodes || chapter.mindmap, chapter.title);
       const key = mapChapterKey(chapter.title);
-      const candidate = byName.get(key) || (tree.children.length && byName.get(mapChapterKey(tree.label)));
+      if (byId.has(chapter.id)) return { chapter };
+      const tree = mapTree(chapter.mindmap_nodes || chapter.mindmap, chapter.title);
+      const candidate = byName.get(key) || byName.get(mapChapterKey(tree.label));
       if (candidate) claimed.set(candidate, (claimed.get(candidate) || 0) + 1);
       return { chapter, key, tree, candidate };
     });
     for (const { chapter, key, tree, candidate } of links) {
-      let anchor = byId.get(chapter.id);
-      if (!anchor && claimed.get(candidate) === 1 && !candidate.chapter_id) anchor = candidate;
+      if (!tree) continue;
+      let anchor = candidate && claimed.get(candidate) === 1 && !candidate.chapter_id ? candidate : null;
       if (!anchor) {
-        anchor = { label: chapter.title, children: [] };
+        // Identically named chapters of an old outline must stay distinct.
+        if (!empty && !(outline && claimed.get(candidate) > 1)) continue;
+        anchor = { label: chapter.title, takeaway: tree.takeaway, children: [] };
         root.children.push(anchor);
       }
       anchor.chapter_id = chapter.id;
+      if (root.distilled) continue;
       const rootKey = mapChapterKey(tree.label);
-      if (rootKey === key || rootKey === mapChapterKey(anchor.label)) {
+      if (rootKey !== key && rootKey !== mapChapterKey(anchor.label)) continue;
+      anchor.focus_ids = [...list(anchor.focus_ids), ...list(tree.focus_ids)];
+      anchor.importance ||= tree.importance;
+      anchor.takeaway ||= tree.takeaway;
+      if (outline && !tree.distilled && !tree.flowchart && !anchor.takeaway &&
+          tree.children.length <= 3 && tree.children.every(n => n.children.length <= 1 && n.children.every(child => !child.children.length))) {
         anchor.children.push(...tree.children);
-        anchor.focus_ids = [...list(anchor.focus_ids), ...list(tree.focus_ids)];
-        anchor.importance ||= tree.importance;
-      } else anchor.children.push(tree);
+      }
     }
   }
   function mapBoilerplate(label) {
@@ -2326,15 +2439,17 @@
       || /^[\s.…·•_|-]+$/.test(label);
   }
   const mapValue = label => /^\d+(?:[.,]\d+)*%?$/.test(label);
-  function tidyMap(parent, focusLabels) {
+  function tidyMap(parent, focusLabels, summarize = !parent.distilled && !parent.flowchart, depth = 0) {
     const byKey = new Map(), details = new Set();
     const parentKey = mapKey(parent.label);
+    const pinned = node => node.chapter_id || node.takeaway || node.importance || list(node.focus_ids).length ||
+      list(node.related).length || focusLabels.has(mapKey(node.label));
     // A lone numeric leaf may be a threshold. Long lists of bare sample
     // values remain readable together, without spawning a node per value.
     const denseValues = parent.children.filter(child => !child.children.length && mapValue(child.label)).length >= 5;
     function add(node) {
       const label = mapKey(node.label);
-      const marked = node.chapter_id || node.importance || list(node.focus_ids).length || focusLabels.has(label);
+      const marked = pinned(node);
       if (!marked && (!label || label === parentKey || mapBoilerplate(label))) {
         // Empty wrappers and page headings can still have valuable descendants.
         node.children.forEach(add);
@@ -2347,7 +2462,7 @@
         details.add(node.label);
         return;
       }
-      const key = JSON.stringify([node.chapter_id, label]);
+      const key = JSON.stringify([node.chapter_id, label, node.takeaway || '']);
       const existing = byKey.get(key);
       if (!existing) { byKey.set(key, node); return; }
       existing.focus_ids = [...new Set([...list(existing.focus_ids), ...list(node.focus_ids)])];
@@ -2359,7 +2474,16 @@
     parent.children = [...byKey.values()];
     parent.details = [...details];
     parent.related = list(parent.related).filter(label => focusLabels.has(mapKey(label)) || !mapBoilerplate(label));
-    for (const child of parent.children) tidyMap(child, focusLabels);
+    for (const child of parent.children) tidyMap(child, focusLabels, summarize, depth + 1);
+    if (!summarize || !depth || parent.takeaway || parent.related.length) return;
+    // Long lists of tiny examples remain available under the parent topic.
+    // Do not infer duplicates by substring (e.g. C and C++ are distinct).
+    const leaves = parent.children.filter(node => !node.children.length && !node.details.length && !pinned(node));
+    if (leaves.length >= 5 && leaves.every(n => mapKey(n.label).length <= 4)) {
+      const fragments = new Set(leaves);
+      parent.details.push(...leaves.map(n => n.label));
+      parent.children = parent.children.filter(n => !fragments.has(n));
+    }
   }
   const mapExpansions = new Map();
   let mapBranchId = 0;
@@ -2381,54 +2505,61 @@
       tidyMap(root, byFocusTitle);
     }
     const branches = [];
-    const collapsed = mapExpansions.get(scope) || new Set();
-    if (scope) mapExpansions.set(scope, collapsed);
+    const expanded = mapExpansions.get(scope) || new Map();
+    if (scope) mapExpansions.set(scope, expanded);
+    const count = node => node.children.reduce((n, child) => n + count(child), 1);
+    const dense = scope && !root.flowchart && count(root) > 24;
     function buildNode(node, depth, branchKey) {
       const children = list(node.children);
       const keys = new Set(byFocusTitle.get(mapKey(node.label)));
       for (const id of list(node.focus_ids)) if (byFocusId.has(id)) keys.add(byFocusId.get(id));
       if (node.importance === 'suggested') keys.add('suggested');
-      const labels = el('span', { class: 'map-labels' }, ...(keys.size ? [...keys].map(key => badge(t(focusTypes[key].short), key)) : [badge(t('普通'), 'outlined')]));
-      const content = [el('span', { text: node.label || t('知识点') }), labels];
+      const labels = el('span', { class: 'map-labels' }, ...[...keys].map(key => badge(t(focusTypes[key].short), key)));
       supplements.markNode(node, labels);
+      const takeaway = node.takeaway && mapKey(node.takeaway) !== mapKey(node.label)
+        ? inline(el('span', { class: 'map-takeaway', 'data-study-text': '' }), node.takeaway, false) : null;
+      // Literal labels include identifiers and thresholds. Only parse markup
+      // when supplied explicitly; takeaway prose still uses the equation reader.
+      const title = el('span', { class: 'map-title' });
+      if (mathSyntax.test(node.label) || markupSyntax.test(node.label)) inline(title, node.label, false);
+      else title.textContent = node.label || t('知识点');
+      const content = [title, labels.childElementCount > 0 && labels, takeaway];
+      const nodeClass = takeaway ? 'map-node map-insight' : 'map-node';
       const row = el('li');
+      let group;
       if (children.length) {
         const siblings = new Map();
-        const group = el('ul', { id: `map-branch-${++mapBranchId}` }, ...children.map(child => {
-          const name = child.chapter_id || focusKey(child.label);
+        group = el('ul', { id: `map-branch-${++mapBranchId}` }, ...children.map(child => {
+          const name = child.chapter_id || mapKey(child.label);
           const occurrence = siblings.get(name) || 0;
           siblings.set(name, occurrence + 1);
           return buildNode(child, depth + 1, branchKey + '/' + JSON.stringify([name, occurrence]));
         }));
         const fold = el('span', { class: 'fold-indicator', 'aria-hidden': 'true' });
-        const toggle = el('button', { class: 'map-node', type: 'button', 'aria-controls': group.id, onclick: () => show(group.hidden) }, content, fold);
-        function show(open) {
+        const toggle = el('button', { class: nodeClass, type: 'button', 'aria-controls': group.id, onclick: () => show(group.hidden) }, content, fold);
+        function show(open, remember = true) {
           group.hidden = !open;
           toggle.setAttribute('aria-expanded', String(open));
           fold.textContent = open ? '−' : `+${children.length}`;
-          if (open) collapsed.delete(branchKey); else collapsed.add(branchKey);
+          if (remember) expanded.set(branchKey, open);
         }
         branches.push({ depth, show });
-        show(!collapsed.has(branchKey));
+        show(expanded.get(branchKey) ?? (!dense || !depth || (!takeaway && depth === 1 && children.length <= 4)), false);
         row.append(toggle);
-        if (node.chapter_id) row.append(button(t('章节讲解'), () => navigate('chapters', node.chapter_id), 'text small map-navigation'));
-        if (list(node.related).length) row.append(el('span', { class: 'map-related', text: t('关联：') + node.related.join('、') }));
-        row.append(group);
-      } else {
-        const leaf = node.chapter_id ? el('button', { class: 'map-node', type: 'button', onclick: () => navigate('chapters', node.chapter_id) }, content) : el('span', { class: 'map-node' }, content);
-        row.append(leaf);
-        if (list(node.related).length) row.append(el('span', { class: 'map-related', text: t('关联：') + node.related.join('、') }));
-      }
-      if (node.details?.length) row.append(el('details', { class: 'small-text' },
+      } else row.append(el('span', { class: nodeClass }, content));
+      if (node.chapter_id) row.append(button(t('章节讲解'), () => navigate('chapters', node.chapter_id), 'text small map-navigation'));
+      if (list(node.related).length) row.append(inline(el('span', { class: 'map-related' }), t('关联：') + node.related.join('、'), false));
+      if (group) row.append(group);
+      if (node.details?.length) row.append(el('details', { class: 'map-details' },
         el('summary', { text: ui('补充细节', 'Supporting details') + ' (' + node.details.length + ')' }),
-        ...node.details.map(text => el('p', { 'data-study-text': '', text }))));
+        ...node.details.map(text => inline(el('p', { 'data-study-text': '' }), text, false))));
       return row;
     }
     const tree = el('ul', { class: 'map-tree' }, buildNode(root, 0, 'root'));
     const controls = branches.length ? el('div', { class: 'map-toolbar' }, el('div', { class: 'inline-row' },
       button(t('展开全部'), () => branches.forEach(branch => branch.show(true)), 'secondary small'),
       button(t('收起分支'), () => branches.forEach(branch => branch.show(branch.depth === 0)), 'secondary small'))) : null;
-    return el('div', {}, controls, el('div', { class: 'mindmap' }, tree));
+    return el('div', {}, controls, el('div', { class: scope ? 'mindmap map-summary' : 'mindmap' }, tree));
   }
   function knowledgeMapPanel(bundle) {
     const all = chapters(); const selectionKey = `map_chapter_${state.courseId}`;
@@ -2443,7 +2574,7 @@
     if (!bundle) page.append(el('div', { class: 'card' }, empty(t('暂无导图'), t('整理资料后显示导图。'), button(t('导入资料'), () => navigate('materials'), 'primary'), 'map')));
     else {
       const source = selected ? selected.mindmap_nodes || selected.mindmap : bundle.mindmap_nodes || bundle.mindmap;
-      const scope = JSON.stringify(['map', state.courseId, selected?.id]);
+      const scope = JSON.stringify(['map', state.courseId, bundle.manifest?.id, selected?.id]);
       const diagram = selected && !source ? notice(t('这一章的导图尚未生成。')) : mindmap(source, selected?.title || currentCourse().name, selected ? [] : all, scope);
       page.append(el('div', { class: 'card course-map-card' }, section(selected?.title || currentCourse().name || t('课程知识脉络'), null, select), diagram));
       if (selected) page.append(button(t('去学习这一章'), () => navigate('chapters', selected.id), 'primary spacious', 'arrow'));
@@ -2578,7 +2709,7 @@
       const progress = directoryProgress(chapter);
       return el('button', { class: 'chapter-tab' + (active?.id === chapter.id ? ' active' : ''), type: 'button',
         'aria-current': active?.id === chapter.id ? 'page' : null, onclick: () => navigate('chapters', chapter.id) },
-        el('span', {}, chapter.chapter_kind === 'topic' ? '' : String(n + 1).padStart(2, '0') + '  ', el('span', { text: chapter.title })), el('br'),
+        el('span', {}, chapter.chapter_kind === 'topic' ? '' : String(n + 1).padStart(2, '0') + '  ', inline(el('span'), chapter.title, false)), el('br'),
         badge(missingChapter(chapter) ? chapterWorkLabel(chapter) : progress.label || status, progress.read ? 'teal' : ''));
     };
     for (const { label, entries } of chapterMenuGroups()) {
@@ -2714,13 +2845,14 @@
     let body;
     if (Array.isArray(data?.sections)) {
       body = data.sections.length ? data.sections.map(part => part.items
-        ? el('ul', {}, ...part.items.map(item => el('li', {}, t(item.label), ' · ', item.topic)))
+        ? el('ul', {}, ...part.items.map(item => inline(el('li', {}, t(item.label), ' · '), item.topic, false)))
         : el('div', { class: 'summary-section' }, part.heading && el('h3', { text: t(part.heading) }), markdown(part.text)))
         : el('p', { class: 'small-text muted', text: t('暂无可用于总结的资料文字。') });
     } else body = summary ? markdown(summary) : el('p', { class: 'small-text muted', role: 'status',
       text: data || error ? t('暂无可展示的重点总结。') : t('正在读取重点总结…') });
+    if (Array.isArray(body) || body.tagName === 'P') body = el('div', { class: 'summary-content' }, body);
     return el('article', { class: 'card chapter-focus-summary' }, section(t('重点总结'), chapter?.title || t('全课程')),
-      body, chapterMode() === 'pass' && supplements.quick([activeChapter()?.id, chapter?.id]),
+      body, chapterMode() === 'pass' && supplements.quick([activeChapter()?.id, chapter?.id], body),
       chapterMode() === 'pass' && codeLibrary.panel([activeChapter()?.id, chapter?.id]),
       reviewNotes(chapter?.summary_review_notes, chapter?.summary_review_details), list(references).length > 0 && refs(references, `chapter:${chapter?.id || 'all'}:summary`), chapterReadingActions(chapter, !!summary));
   }
@@ -2983,10 +3115,12 @@
     const range = lesson.start === lesson.end ? msg`第 ${lesson.start} 页` : msg`第 ${lesson.start}–${lesson.end} 页`;
     const key = `${deck.source_id}:lesson:${lesson.start}:${lesson.end}`;
     const pages = allPages.filter(page => page.number >= lesson.start && page.number <= lesson.end);
+    const body = markdown(lesson.text, { studyVisuals: true, lessonTitle: lesson.title || range });
+    const linked = supplements.forSlides(deck.source_id, lesson.start, lesson.end, body);
     return el('section', { class: 'slide-lesson' },
-      el('h3', {}, el('span', { class: 'lesson-range', text: range }), lesson.title && el('span', { 'data-study-text': '', text: lesson.title })),
-      markdown(lesson.text, { studyVisuals: true, lessonTitle: lesson.title || range }), slidePageViewer(deck, pages, key, msg`对照原页（${range}）`),
-      list(lesson.refs).length > 0 && refs(lesson.refs, key), supplements.forSlides(deck.source_id, lesson.start, lesson.end),
+      el('h3', {}, el('span', { class: 'lesson-range', text: range }), lesson.title && inline(el('span', { 'data-study-text': '' }), lesson.title, false)),
+      body, slidePageViewer(deck, pages, key, msg`对照原页（${range}）`),
+      list(lesson.refs).length > 0 && refs(lesson.refs, key), linked,
       codeLibrary.forSlides(deck.source_id, lesson.start, lesson.end));
   }
 
@@ -3198,12 +3332,13 @@
       card.id = 'ppt-topic-' + deckIndex + '-' + encodeURIComponent(deck.source_id || 'deck') + '-' + lesson.start + '-' + i;
       card.tabIndex = -1;
       const range = card.querySelector('.lesson-range').textContent;
-      const label = [range, lesson.title].filter(Boolean).join(' · ');
+      const title = card.querySelector('h3 > [data-study-text]');
+      const label = [range, title ? readingLabel(title) : lesson.title].filter(Boolean).join(' · ');
       rail.append(el('a', { href: '#' + card.id, title: label, 'aria-label': label,
         text: lesson.start === lesson.end ? String(lesson.start) : lesson.start + '–' + lesson.end }));
       picker.append(el('option', { value: card.id, 'data-study-text': '', text: label }));
       outlineList.append(el('a', { href: '#' + card.id }, el('span', { class: 'outline-range', text: range }),
-        lesson.title && el('span', { 'data-study-text': '', text: lesson.title })));
+        lesson.title && inline(el('span', { 'data-study-text': '' }), lesson.title, false)));
     }
     const outline = el('nav', { class: 'slide-topic-outline', id: outlineId, 'aria-label': outlineTitle },
       el('div', { class: 'slide-outline-heading' }, el('strong', { text: outlineTitle }), el('button', { type: 'button',
@@ -3313,7 +3448,7 @@
       target?.scrollIntoView({ block: 'center' });
     }, 'secondary small');
     return el('div', { id: 'chapter-work-status', class: 'inline-row', tabindex: -1 },
-      el('strong', { 'data-study-text': '', text: chapter.title }),
+      inline(el('strong', { 'data-study-text': '' }), chapter.title, false),
       el('span', { text: chapterWorkLabel(chapter) }), job && !active && badge(jobLabel(job)), action);
   }
   function chaptersPage() {
@@ -3340,7 +3475,7 @@
     };
     const sectionLabel = material.chapter_kind === 'topic' ? ui('旧专题与练习', 'Earlier topics and exercises') :
       material.chapter_kind === 'material' ? ui('资料章节', 'Material chapter') : msg`第 ${chapterNumber} 章`;
-    const card = el('article', { class: 'card' }, el('div', { class: 'inline-row space-between' }, el('p', { class: 'eyebrow', text: sectionLabel }), badge(t(progressLabels[progressFor(chapter.id).status]) || sourceStatus(chapter) || t('尚未记录阅读'), hasRead(chapter.id) ? 'teal' : '')), el('h2', { text: material.title }), choice);
+    const card = el('article', { class: 'card' }, el('div', { class: 'inline-row space-between' }, el('p', { class: 'eyebrow', text: sectionLabel }), badge(t(progressLabels[progressFor(chapter.id).status]) || sourceStatus(chapter) || t('尚未记录阅读'), hasRead(chapter.id) ? 'teal' : '')), inline(el('h2'), material.title, false), choice);
     if (chapter.summary) card.append(mark('summary', t('重点总结'), el('div', { class: 'chapter-summary' }, el('h3', {text: t('重点总结')}), markdown(chapter.summary))));
     else if (chapter.status === 'source') card.append(mark('summary', t('重点总结'), el('div', { 'data-source-summary': '' }, sourceSummary(chapter))));
     if (chapter.explanation || chapter.content) {
@@ -3355,7 +3490,7 @@
       } }, el('summary', { text: ui('讲解小节', 'Sections in these notes') }),
         el('div', { class: 'chapter-topic-links' }, ...topics.map((topic, index) => {
           topic.id = 'chapter-topic-' + index;
-          const jump = chapterJump(topic.textContent, topic);
+          const jump = chapterJump(readingLabel(topic), topic);
           jump.addEventListener('click', () => { menu.querySelector('details').open = false; topic.scrollIntoView({ block: 'start' }); });
           return jump;
         }))));
@@ -3394,15 +3529,15 @@
       if (currentTarget.open) state.slideDetails.add(slidesKey);
       else state.slideDetails.delete(slidesKey);
     } }, el('summary', {}, el('h2', { text: t('PPT 讲解') })), deckChoice, chapterInsightsContent(material));
-    const additions = supplements.chapter([material.id, chapter.id]);
+    const additions = supplements.chapter([material.id, chapter.id], card.querySelector('#chapter-section-lecture > .markdown'));
     content.append(menu, card);
     if (additions.notes) content.append(mark('notes', t('课堂补充'), additions.notes));
     if (additions.code) content.append(mark('code', t('代码讲解'), additions.code));
     const matchedCode = codeLibrary.panel([material.id, chapter.id]);
     if (matchedCode) content.append(mark('matched-code', ui('相关代码', 'Related code'), matchedCode));
     content.append(mark('slides', t('PPT 讲解'), slides));
-    if (list(chapter.examples).length) content.append(el('section', { class: 'card' }, section(t('例题')), ...list(chapter.examples).map((example, n) => el('div', { class: 'example-card' }, el('h4', { text: example.title || msg`例题 ${n + 1}` }), markdown(example.question || example.description || example.problem), el('details', { class: 'section-spacer' }, el('summary', { text: t('展开解题过程') }), el('div', { class: 'solution' }, markdown(example.solution || example.explanation || example.answer || t('暂无解析。'), { studyVisuals: true })))))));
-    if (list(chapter.pitfalls).length) content.append(el('section', { class: 'card' }, section(t('易错点')), el('ul', { class: 'pitfall-list' }, ...list(chapter.pitfalls).map(p => el('li', { text: typeof p === 'string' ? p : p.warning || p.description || p.title || plain(p) })))));
+    if (list(chapter.examples).length) content.append(el('section', { class: 'card' }, section(t('例题')), ...list(chapter.examples).map((example, n) => el('div', { class: 'example-card' }, inline(el('h4'), example.title || msg`例题 ${n + 1}`, false), markdown(example.question || example.description || example.problem), el('details', { class: 'section-spacer' }, el('summary', { text: t('展开解题过程') }), el('div', { class: 'solution' }, markdown(example.solution || example.explanation || example.answer || t('暂无解析。'), { studyVisuals: true })))))));
+    if (list(chapter.pitfalls).length) content.append(el('section', { class: 'card' }, section(t('易错点')), el('ul', { class: 'pitfall-list' }, ...list(chapter.pitfalls).map(p => inline(el('li'), typeof p === 'string' ? p : p.warning || p.description || p.title || plain(p), false)))));
     if (chapter.mindmap_nodes || chapter.mindmap) content.append(el('section', { class: 'card' }, section(t('章节导图')), mindmap(chapter.mindmap_nodes || chapter.mindmap, chapter.title, [], chapterViewKey(chapter) + ':map')));
     for (const item of content.querySelectorAll(':scope > section.card')) {
       const title = item.querySelector('h2');
@@ -4268,7 +4403,7 @@
   }
   function originalAnswerPanel(answer) {
     return el('details', { class: 'source-answer-original' }, el('summary', { text: ui('核对资料原文', 'Check the original answer') }),
-      el('div', { translate: 'no' }, markdown(answer)));
+      el('div', { class: 'markdown', translate: 'no', text: plain(answer) }));
   }
   function answerExplanationPanel(question, leaked) {
       const latest = latestAttempt(question);
@@ -4305,10 +4440,14 @@
       }
       if (full.answer_reference_precision === 'chapter') panel.append(notice(t('当前为章节级资料出处，具体知识位置仍需核对。'), 'info'));
       if (['needs_support', 'pending_generation'].includes(full.answer_status) || full.answer_basis === 'insufficient_material') panel.append(notice(t('参考答案依据不足，尚未确认。'), 'warning'));
-      if (full.explanation || feedback.explanation) panel.append(el('div', { class: 'inline-row section-spacer' }, el('h4', { text: t('解题思路') }), badge(full.explanation_origin === 'source' ? t('资料提供') : t('Agent 整理'), full.explanation_origin === 'source' ? 'teal' : 'outlined')), markdown(full.explanation || feedback.explanation, { studyVisuals: true }));
+      const explanation = markdown(full.explanation || feedback.explanation, { studyVisuals: true });
+      // Original answers and supplied explanations must remain verbatim.
+      const teaching = full.explanation_origin === 'source' ? markdown('') : explanation;
+      const extra = supplements.forLink('question_ids', question.id, teaching);
+      if (explanation.childElementCount) panel.append(el('div', { class: 'inline-row section-spacer' }, el('h4', { text: t('解题思路') }), badge(full.explanation_origin === 'source' ? t('资料提供') : t('Agent 整理'), full.explanation_origin === 'source' ? 'teal' : 'outlined')), explanation);
       if (list(full.explanation_source_refs).length) panel.append(el('h4', { class: 'section-spacer', text: ui('解析依据', 'Sources for the explanation') }),
         refs(full.explanation_source_refs, `answer:${questionKey(question)}:explanation`, { previewPages: true }));
-      const extra = supplements.forLink('question_ids', question.id);
+      if (teaching !== explanation && teaching.childElementCount) panel.append(el('h4', { class: 'section-spacer', text: ui('课堂解法', 'Class reasoning') }), teaching);
       if (extra) panel.append(extra);
       const answerChecks = reviewNotes([], list(full.review_details).filter(item => item.scope === 'answer'));
       if (answerChecks) panel.append(answerChecks);
@@ -4514,7 +4653,7 @@
       for (const chapter of read) {
         const progress = progressFor(chapter.id);
         history.append(el('div', { class: 'record-row' }, el('span', { class: 'record-dot' }), el('div', { class: 'record-body' },
-          el('h4', { text: chapter.title }), el('p', { text: t(progressLabels[progress.status]) || t('已读') }),
+          inline(el('h4'), chapter.title, false), el('p', { text: t(progressLabels[progress.status]) || t('已读') }),
           button(ui('回看章节', 'Open chapter'), () => navigate('chapters', chapter.id), 'text small')), el('time', { text: dateLabel(progress.at) })));
       }
       for (const attempt of attempts.slice(0, 30)) {
@@ -4523,7 +4662,7 @@
         const result = attempt.result || attempt.status;
         const title = ({ right: t('答案核对通过'), correct: t('答案核对通过'), passed: t('答案核对通过'), wrong: t('需要回看与练习'), incorrect: t('需要回看与练习'), unsure: t('开放题 · 等待评阅'), review_required: t('开放题 · 等待评阅'), pending_review: t('开放题 · 等待评阅') }[result] || t('作答已保存'));
         history.append(el('div', { class: 'record-row' }, el('span', { class: 'record-dot' }), el('div', { class: 'record-body' },
-          el('h4', { text: offline && result === 'unsure' ? t('作答已保存 · 参照解析自评') : title }), question && el('p', { text: plain(safeQuestionText(question)).slice(0, 110) }),
+          el('h4', { text: offline && result === 'unsure' ? t('作答已保存 · 参照解析自评') : title }), question && inline(el('p'), plain(safeQuestionText(question)).slice(0, 110), false),
           el('p', { text: msg`你的作答：${plain(attempt.response).slice(0, 160)}` }),
           badge(attempt.independent ? t('独立作答') : t('借助提示 / 看过解析'), attempt.independent ? 'teal' : ''),
           question && practiceLink(question, ui('回看题目', 'Open question'), 'text small', attempt.id || attempt.at)),
@@ -5128,7 +5267,7 @@
     }
   }
   const supplements = window.workbenchSupplements({
-    el, list, button, badge, field, markdown, readingTable, studyFlow, refs, url, api, state, toast, busy,
+    el, list, button, badge, field, markdown, inline, readingTable, studyFlow, refs, url, api, state, toast, busy,
     context: () => courseActionContext, currentBundle, chapters, chapterMode, focusKey, allQuestions, practiceLink,
     runCourseAction, refreshCourse, maybeOpenConsent, dateLabel, navigate,
   });

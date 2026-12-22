@@ -12,6 +12,7 @@ from good_student.offline_slides import write_slides
 from good_student.service import StudentService
 from good_student.slide_analysis import deck_identity, guidance_path
 from good_student.slide_guidance import GUIDANCE_VERSION
+from good_student.slide_preview import PPTX_PREVIEW_VERSION
 from good_student.storage import DataError, atomic_json
 
 
@@ -53,6 +54,9 @@ class OfflineSlidesTest(TestCase):
         self.add_source('paper', '去年的试卷.pdf', b'paper', kind='exam')
         cache = self.store.contained(self.cid, 'processing/slide-previews/' + source['sha256'])
         cache.mkdir(parents=True)
+        (cache / 'p0001.jpg').write_bytes(b'\xff\xd8stale\xff\xd9')
+        cache = cache / PPTX_PREVIEW_VERSION
+        cache.mkdir(parents=True)
         for number in (1, 2):
             (cache / f'p{number:04d}.jpg').write_bytes(b'\xff\xd8cache\xff\xd9')
         atomic_json(guidance_path(self.service, self.cid, 'deck', '不考网络'), {
@@ -73,6 +77,7 @@ class OfflineSlidesTest(TestCase):
         self.assertEqual(deck['original'], '')
         self.assertEqual(set(files), set(deck['images'].values()))
         self.assertEqual(set(deck['images']), {'1', '2'})
+        self.assertEqual(files[deck['images']['1']], b'\xff\xd8cache\xff\xd9')
         decks, files = self.export({'deck'}, include_originals=True)
         self.assertEqual(files[decks['deck']['original']], b'original')
         self.assertEqual(decks['deck']['guided'], [])

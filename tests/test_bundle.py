@@ -28,6 +28,16 @@ class BundleTest(unittest.TestCase):
             self.assertTrue((folder / "scripts/setup_translation.py").is_file())
             self.assertTrue((folder / "scripts/web/vendor/mermaid.min.js").is_file())
             self.assertTrue((folder / "scripts/web/vendor/MERMAID-LICENSE").is_file())
+            self.assertTrue((folder / "scripts/web/vendor/katex.min.js").is_file())
+            self.assertTrue((folder / "scripts/web/study-math.js").is_file())
+            self.assertTrue((folder / "scripts/web/vendor/KATEX-LICENSE").is_file())
+            guide = (folder / 'references/teaching.md').read_text(encoding='utf-8').strip()
+            self.assertIn('references/teaching.md', (folder / 'SKILL.md').read_text(encoding='utf-8'))
+            result = subprocess.run(
+                [sys.executable, '-X', 'utf8', '-B', '-c',
+                 'from good_student.teaching import teaching_prompt; print(teaching_prompt())'],
+                cwd=folder / 'scripts', capture_output=True, text=True, encoding='utf-8', check=True)
+            self.assertEqual(result.stdout.strip(), guide)
             script = folder / "scripts/student.py"
             data = root / "independent-data"
 

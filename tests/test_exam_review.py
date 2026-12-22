@@ -17,6 +17,20 @@ from good_student.workbench import create_app
 
 
 class ExamReviewTest(unittest.TestCase):
+    def test_english_section_types_match_the_imported_question_bank(self):
+        sid = self.add('paper.txt', 'Section A: Multiple-choice Questions (2 marks)\n'
+                       '1. Which is a square?\nA. 2\nB. 4\nAnswer: B\n'
+                       'Part B: True or False [1 point]\n2. Four is even. (√)')
+        state = self.service.store.read(self.cid)
+        layout = exam_blueprint(state, sid)
+        self.assertEqual([(p['title'], p['points']) for p in layout],
+                         [('Section A: Multiple-choice Questions', 2), ('Part B: True or False', 1)])
+        first, second = exam_originals(state, sid, layout).values()
+        self.assertEqual(first[0]['type'], 'choice')
+        self.assertNotIn('Answer:', first[0]['question'])
+        self.assertEqual(first[0]['answer'], 'B')
+        self.assertEqual(second[0]['type'], 'true_false')
+
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)

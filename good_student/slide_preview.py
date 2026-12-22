@@ -9,7 +9,17 @@ import subprocess
 import sys
 import tempfile
 
+from .pptx_layout import for_impress
 from .storage import DataError, file_lock
+
+
+PPTX_PREVIEW_VERSION = 'pptx-v2'
+
+
+def preview_cache(path, digest):
+    """Use the same renderer generation for live previews and offline export."""
+    base = f'processing/slide-previews/{digest}'
+    return f'{base}/{PPTX_PREVIEW_VERSION}' if path.suffix.lower() == '.pptx' else base
 
 
 def original_deck(service, course_id, source_id, *, allow_pdf=False):
@@ -73,6 +83,7 @@ def _convert_to_pdf(path, cache):
                 '<prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop>'
                 '</item></oor:items>', encoding='utf-8')
             options = json.dumps({'ExportHiddenSlides': {'type': 'boolean', 'value': 'true'}})
+            path = for_impress(path, work)
             generated = work / (path.stem + '.pdf')
             _run([_renderer('soffice'), f'-env:UserInstallation={profile.as_uri()}',
                   '--headless', '--nologo', '--norestore', '--convert-to', f'pdf:impress_pdf_Export:{options}',
@@ -95,7 +106,7 @@ def render_slide(service, course_id, source_id, page):
             for chunk in iter(lambda: stream.read(1 << 20), b''):
                 hasher.update(chunk)
         digest = hasher.hexdigest()
-    cache = service.store.contained(course_id, f'processing/slide-previews/{digest}')
+    cache = service.store.contained(course_id, preview_cache(path, digest))
     image = cache / f'p{page:04d}.jpg'
     if image.is_file():
         return image

@@ -8,6 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+from good_student.slide_preview import PPTX_PREVIEW_VERSION
 from good_student.storage import DataError, Store, file_lock
 from good_student.storage_usage import clean, measure, purge_backups
 
@@ -63,6 +64,18 @@ class StorageUsageTest(unittest.TestCase):
         self.assertFalse(any(path.exists() for path in generated))
         self.assertEqual(contents, {path: path.read_bytes() for path in durable})
         self.assertEqual(clean(self.store, self.cid, {'cache'}), 0)
+
+    def test_only_verified_pptx_preview_generation_is_removable(self):
+        source = self.source.with_suffix('.pptx')
+        self.source.rename(source)
+        with self.store.transaction(self.cid) as state:
+            state['sources'][self.sid]['stored_path'] = source.relative_to(self.root).as_posix()
+        folder = self.preview + PPTX_PREVIEW_VERSION + '/'
+        generated = self.put(folder + 'p0001.jpg')
+        protected = [self.put(folder + 'notes.jpg'), self.put(self.preview + 'other/p0001.jpg')]
+        self.assertEqual(generated.stat().st_size, clean(self.store, self.cid, {'cache'}))
+        self.assertFalse(generated.exists())
+        self.assertTrue(all(file.exists() for file in protected))
 
     def test_distinct_record_is_preserved_and_only_verified_archive_bytes_shared(self):
         cache = self.put(self.folder + 'context-v1.json')

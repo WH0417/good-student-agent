@@ -193,6 +193,22 @@ class ChapterSourcesTest(unittest.TestCase):
         self.assertEqual(result['related_chapter_ids'], first['related_chapter_ids'])
         self.assertEqual(before, {p: p.read_bytes() for p in saved_paths})
 
+    def test_repeated_titles_depend_on_the_selected_course(self):
+        from good_student.chapter_sources import _link_saved_topics
+        def related(titles, topic):
+            directory = [dict(id=str(i), title=t, status='source', material_bindings=[dict(source_id=str(i))])
+                         for i, t in enumerate(titles)]
+            sources = {row['id']: dict(pages=[dict(number=1)]) for row in directory}
+            plan = dict(id='notes', title=topic, status='complete', source_ids=['0'])
+            saved = dict(id='notes', explanation='说明', source_refs=[dict(source_id='0', locator=dict(page=1))])
+            _link_saved_topics(directory, [plan], [saved], sources)
+            return directory[0]['related_chapter_ids']
+        for label in ('大数据', '经济学', '生物学', '软件工程', 'Linguistics '):
+            directory = [label + term for term in ('实验', '分类', '原理')]
+            self.assertFalse(related(directory, label + '简介'))
+            self.assertEqual(related(directory, '实验'), ['notes'])
+            self.assertEqual(related([label + '简介', '统计推断', '数据建模'], label), ['notes'])
+
     def test_scoped_package_keeps_only_included_material_chapters_with_original_pages(self):
         self.add('book', '教材.pdf', ['第1章 文件系统', '存储示例', '第2章 网络', '路由示例'])
         state = self.svc.store.read(self.cid)

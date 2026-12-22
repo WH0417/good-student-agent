@@ -3,10 +3,62 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest import TestCase
 from unittest.mock import patch
+from xml.etree import ElementTree
+from zipfile import ZipFile
 
 from fastapi.testclient import TestClient
 
+from good_student.pptx_layout import for_impress
 from good_student.workbench import create_app
+
+
+class LayoutTest(TestCase):
+    slide = (
+        '<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" '
+        'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">'
+        '<p:txBody><a:bodyPr wrap="none"><a:spAutoFit/></a:bodyPr><a:p>'
+        '<a:pPr marL="0" defTabSz="914400"><a:buNone/><a:tabLst>'
+        '<a:tab pos="533400" algn="l"/><a:tab pos="571500" algn="l"/></a:tabLst></a:pPr>'
+        '<a:r><a:t>\t</a:t></a:r><a:r><a:rPr b="1"/><a:t>\t多层网络</a:t></a:r>'
+        '</a:p></p:txBody></p:sld>')
+
+    def test_tab_stops_cross_runs_without_moving_other_pages_or_original(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            deck = folder / 'demo.pptx'
+            plain = self.slide.replace('\t', '').encode()
+            with ZipFile(deck, 'w') as out:
+                out.writestr('ppt/slides/slide4.xml', self.slide)
+                out.writestr('ppt/slides/slide5.xml', plain)
+                out.writestr('ppt/media/diagram.png', b'diagram')
+            archived = deck.read_bytes()
+            view = for_impress(deck, folder)
+            self.assertNotEqual(view, deck)
+            self.assertEqual(deck.read_bytes(), archived)
+            with ZipFile(view) as preview:
+                self.assertEqual(preview.read('ppt/slides/slide5.xml'), plain)
+                self.assertEqual(preview.read('ppt/media/diagram.png'), b'diagram')
+                root = ElementTree.fromstring(preview.read('ppt/slides/slide4.xml'))
+                self.assertEqual(root.find('.//{*}pPr').get('marL'), '571500')
+                self.assertIsNotNone(root.find('.//{*}noAutofit'))
+                self.assertEqual(root.find('.//{*}rPr').get('b'), '1')
+                self.assertEqual(''.join(root.itertext()), '多层网络')
+
+    def test_unrelated_layouts_pass_through(self):
+        with TemporaryDirectory() as temp:
+            folder = Path(temp)
+            deck = folder / 'plain.pptx'
+            with ZipFile(deck, 'w') as out:
+                for number, xml in enumerate((
+                    self.slide.replace('wrap="none"', 'wrap="square"'),
+                    self.slide.replace('algn="l"', 'algn="r"'),
+                    self.slide.replace('marL="0"', 'marL="250"'),
+                    self.slide.replace('<a:buNone/>', '<a:buChar char="*"/>'),
+                    self.slide.replace('多层网络', '多层\t网络'),
+                    self.slide.replace('多层网络', '\t多层网络'),
+                ), 1):
+                    out.writestr(f'ppt/slides/slide{number}.xml', xml)
+            self.assertEqual(for_impress(deck, folder), deck)
 
 
 class SlidePreviewTest(TestCase):
@@ -42,6 +94,12 @@ class SlidePreviewTest(TestCase):
                                              headers=self.headers).status_code, 400)
 
     def test_one_deck_conversion_and_separate_indexed_images(self):
+        store = self.client.app.state.service.store
+        digest = hashlib.sha256(b'archived deck').hexdigest()
+        old = store.contained(self.course, 'processing/slide-previews/' + digest)
+        old.mkdir(parents=True)
+        (old / 'slides.pdf').write_bytes(b'stale')
+        (old / 'p0002.jpg').write_bytes(b'stale')
         stages = []
 
         def render(args, target, stage):

@@ -921,6 +921,8 @@ class PackageManager:
         if manifest.get("classroom_ready"):
             from .classroom_package import attach_classroom
             attach_classroom(self, course_id, state, bundle)
+        from .study_map import project_maps
+        project_maps(bundle)
         return bundle
 
     def search(self, course_id, query, package_id=None):
@@ -947,8 +949,10 @@ class PackageManager:
 
     @staticmethod
     def _chapter_markdown(chapter):
+        from .study_map import as_mermaid
+        diagram = as_mermaid(chapter["mindmap_nodes"]) if chapter.get("mindmap_nodes") else chapter["mindmap"]
         lines = [f"# {chapter['title']}", "", chapter["summary"], "", "## 知识讲解", "", chapter["explanation"],
-                 "", "## 知识导图", "", "```mermaid", chapter["mindmap"], "```", "", "## 典型例题", ""]
+                 "", "## 知识导图", "", "```mermaid", diagram, "```", "", "## 典型例题", ""]
         for example in chapter["examples"]:
             lines += [f"### {example['title']}", "", example["question"], "", example["solution"], ""]
         if chapter.get("focus_methods"):
@@ -1102,7 +1106,9 @@ class PackageManager:
         if manifest["status"] != "complete":
             notice = "# 本次资料部分完成\n\n" + "\n".join(f"- {w}" for w in manifest["warnings"]) + "\n\n"
         _atomic_text(directory / "overview.md", notice + package["overview"])
-        _atomic_text(directory / "mindmap.mmd", package["mindmap"])
+        from .study_map import as_mermaid
+        _atomic_text(directory / "mindmap.mmd", as_mermaid(package["mindmap_nodes"])
+                     if package.get("mindmap_nodes") else package["mindmap"])
         if package.get("classroom", {}).get("items"):
             _atomic_text(directory / "classroom.md", classroom_markdown(package))
         if package["comparisons"]:

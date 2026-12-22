@@ -346,6 +346,28 @@ class AutoRunnerTest(unittest.TestCase):
             self.assertIn('原答案', prompt)
             self.assertIn('▶ 步骤', prompt)
 
+    def test_shared_tutor_prompt_is_only_used_for_teaching(self):
+        from good_student.teaching import teaching_prompt
+
+        guide = teaching_prompt()
+        core = teaching_prompt(example=False)
+        self.assertIn('只改一个条件', core)
+        self.assertIn('## 写法示例', guide)
+        self.assertNotIn('## 写法示例', core)
+        job = self.job(kind='build')
+        self.assertNotIn(core, self.runner._plan_prompt(job, 'lease'))
+        for kind, settings in [('build', {}), ('question', {}), ('question', {'comparison_action': 'ask'}),
+                               ('code_lesson', {'classroom_enabled': True}), ('build', {'classroom_enabled': True})]:
+            prompt = self.runner._prompt(dict(job, kind=kind, settings=settings), 'lease')
+            self.assertEqual(prompt.count(guide), 1)
+        for kind in ('paper', 'review', 'challenge'):
+            prompt = self.runner._prompt(dict(job, kind=kind), 'lease')
+            self.assertIn(core, prompt)
+            self.assertNotIn('## 写法示例', prompt)
+        reread = self.runner._prompt(dict(job, kind='question', settings={'exam_reread': True}), 'lease')
+        self.assertNotIn(core, reread)
+        self.assertIn('逐字转录', reread)
+
     def slide_job(self):
         from good_student.consents import ConsentManager
 
@@ -410,6 +432,7 @@ class AutoRunnerTest(unittest.TestCase):
         self.assertEqual(len(calls), 1)
         prompt, pages = calls[0]
         self.assertIn('English', prompt)
+        self.assertIn('只改一个条件', prompt)
         self.assertIn('▶ 步骤', prompt)
         self.assertEqual([page[0] for page in pages], [3, 4, 5, 6])
         saved = self.runner.jobs.read(self.cid, job['id'])
@@ -439,6 +462,7 @@ if '--version' in sys.argv:
     sys.exit(0)
 prompt = sys.stdin.buffer.read().decode('utf-8')
 assert 'JSON object' in prompt
+assert '只改一个条件' in prompt
 assert json.loads(prompt.splitlines()[-1])[0][0] == 3
 assert '--sandbox' not in sys.argv
 if '--profile' in sys.argv:

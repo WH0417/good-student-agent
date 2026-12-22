@@ -46,7 +46,8 @@ class StudyLanguageWebTest(unittest.TestCase):
           window.calls = [];
         }""")
 
-    def _open_supplement_course(self, page="chapters", mode="high", locale="zh-CN", library=None):
+    def _open_supplement_course(self, page="chapters", mode="high", locale="zh-CN", library=None, lesson_text=None,
+                                chapter_data=None, question_data=None, class_notes=None):
         web = Path(__file__).resolve().parents[1] / "web"
         course = {"id": "demo", "name": "大数据", "mode": mode}
         chapter = {"id": "ch", "title": "词频统计", "summary": "数次数", "explanation": "以单词为键。",
@@ -65,14 +66,18 @@ class StudyLanguageWebTest(unittest.TestCase):
         pending = dict(note, id="pending", reason="来源为转述", topic="考试范围", text="不考初始值")
         exercise = {"id": "q", "origin": "ai_generated", "type": "open", "question": "写出计数过程。",
                     "answer": "给出初值", "explanation": "再加一。", "source_refs": [code_ref], "answer_source_refs": [code_ref]}
+        chapter.update(chapter_data or {})
+        exercise.update(question_data or {})
         package = {"manifest": {"id": "pkg1", "source_ids": ["note", "nb", "slides"], "chapters": [chapter]},
-                   "chapters": [chapter], "classroom": {"items": [code, note], "candidates": [pending]}, "practice": [exercise]}
+                   "chapters": [chapter], "classroom": {"items": class_notes or [code, note], "candidates": [pending]}, "practice": [exercise]}
         detail = {"course": course, "package": package, "sources": [{"id": "nb", "filename": "counts.ipynb", "kind": "code"}]}
         if library:
             detail["code_library"] = library
         deck = {"source_id": "slides", "filename": "WordCount.pdf", "format": "pdf", "guidance_ready": True,
                 "guided": [{"start": 3, "end": 4, "title": "计数", "text": "首先明确键和值。"}],
                 "pages": [{"number": n, "source_text": "内容"} for n in (3, 4)]}
+        if lesson_text is not None:
+            deck["guided"][0]["text"] = lesson_text
         requests = []
         self.browser_errors = []
         self.page.on("pageerror", lambda error: self.browser_errors.append(str(error)))
@@ -113,6 +118,215 @@ class StudyLanguageWebTest(unittest.TestCase):
             p.add_init_script("localStorage.setItem('goodstudent_language', 'en')")
         p.goto(f"http://127.0.0.1:9179/?page={page}&course=demo#token=test")
         return requests
+
+    def test_lesson_math_and_literal_code(self):
+        self._open_supplement_course(lesson_text=r"""仓库有三维货架和一个备用位，容量为 $n_1\times n_2\times n_3+1$。其中 $n_i$ 表示货架沿各方向的格数。
+
+**\(x^2\)**，保留 `$n_i$`、$5 和 $10、\$x\$、$\unknowncommand{a}$。
+$$
+\frac{1}{2}
+$$
+\[a+b\]
+
+| 事件 | 概率 |
+| --- | --- |
+| 条件 | $P(A|B)$ |
+
+```sh
+echo "$n_i$"
+```
+""")
+        p = self.page
+        p.locator(".chapter-slides > summary").click()
+        body = p.locator(".slide-lesson > .markdown")
+        body.wait_for()
+        first = body.locator("p").first
+        self.assertEqual(first.locator("math msub").count(), 4)
+        self.assertEqual(first.locator("math mo").all_text_contents().count("×"), 2)
+        self.assertNotIn("$", first.inner_text())
+        self.assertEqual(body.locator("strong math msup").count(), 1)
+        self.assertEqual(body.locator(".display-math math").count(), 2)
+        self.assertEqual(body.locator("math mfrac").count(), 1)
+        self.assertEqual(body.locator("tbody tr > *").count(), 2)
+        self.assertEqual(body.locator("tbody math").count(), 1)
+        self.assertEqual(body.locator("p code").inner_text(), "$n_i$")
+        self.assertIn('echo "$n_i$"', body.locator("pre").inner_text())
+        self.assertIn(r"$5 和 $10、\$x\$、$\unknowncommand{a}$", body.inner_text())
+        p.set_viewport_size({"width": 390, "height": 800})
+        self.assertTrue(first.evaluate("el => el.scrollWidth <= el.clientWidth + 1"))
+        self.assertFalse(self.browser_errors)
+
+    def test_math_accents_without_vertical_scrollbars(self):
+        prediction = r"预测值可以写成 $\hat{y}=w_1x_1+w_2x_2+b$。"
+        long_formula = "$y=" + "+".join(f"w_{i}x_{i}" for i in range(1, 10)) + "$"
+        self._open_supplement_course(lesson_text=prediction + "\n\n" + long_formula)
+        p = self.page
+        p.locator(".chapter-slides > summary").click()
+        formulas = p.locator(".slide-lesson > .markdown .study-math")
+        formulas.first.locator("math mover").wait_for()
+        for width in (1280, 390):
+            p.set_viewport_size({"width": width, "height": 800})
+            self.assertTrue(formulas.first.evaluate("""el => {
+              const box = el.getBoundingClientRect(), math = el.querySelector('math').getBoundingClientRect();
+              return el.scrollHeight <= el.clientHeight && el.scrollWidth <= el.clientWidth
+                && math.top >= box.top && math.bottom <= box.bottom;
+            }"""))
+        self.assertTrue(formulas.last.evaluate("""el => {
+          el.scrollLeft = el.scrollWidth;
+          return el.scrollLeft > 0 && getComputedStyle(el).overflowX === 'auto'
+            && getComputedStyle(el).overflowY === 'hidden';
+        }"""))
+        self.assertFalse(self.browser_errors)
+
+    def test_plain_math_in_saved_chapters_slides_and_tables(self):
+        notes = """在模拟器中，对变量 y 取对数。另一个仪表显示比值 p/(1−p)。
+
+得分 z=wᵀx+b，转换后 p=1/(1+exp(−z))，反算可得 ln(p/(1−p))=z。试把旋钮调到 z=0。
+
+分别记录 ln p 和 ln(1−p)。面板底部列出迭代式 θ新=θ旧−η∇L。"""
+        self._open_supplement_course(chapter_data={"explanation": notes}, lesson_text=r"""ŷ=w₁x₁+w₂x₂+b，x^2 + y^2 = z^2，$\frac{1}{2}$。
+
+| 事件 | 概率 |
+| --- | --- |
+| 条件 | P(A=晴|y=是)=1/6 |
+
+`x=1` 和 `p/(1−p)`，C++，I/O，2026-07-02，$5 和 $10，1-3 章，K-means，https://example.org/?a=2，a_1.py
+
+```python
+p=1/(1+exp(-z))
+```""")
+        p = self.page
+        article = p.locator("#chapter-section-lecture .markdown").first
+        article.wait_for()
+        self.assertEqual(article.locator("math").count(), 9)
+        self.assertEqual(article.locator("mfrac").count(), 3)
+        self.assertEqual(article.locator("msup").count(), 1)
+        self.assertEqual(article.locator("msub").count(), 2)
+        self.assertEqual(article.locator("msub mtext").all_text_contents(), ["新", "旧"])
+        self.assertNotIn("p/(", article.inner_text())
+        p.locator(".chapter-slides > summary").click()
+        body = p.locator(".slide-lesson > .markdown")
+        body.wait_for()
+        self.assertEqual(body.locator("math").count(), 4)
+        self.assertEqual(body.locator("math mover").count(), 1)
+        self.assertEqual(body.locator("math msub").count(), 4)
+        self.assertEqual(body.locator("tbody tr > *").count(), 2)
+        self.assertEqual(body.locator("tbody math mfrac").count(), 1)
+        self.assertEqual(body.locator("code math").count(), 0)
+        self.assertIn("p=1/(1+exp(-z))", body.locator("pre").inner_text())
+        self.assertFalse(self.browser_errors)
+
+    def test_plain_math_in_exercise_and_answer(self):
+        self._open_supplement_course(page="practice", question_data={
+            "question": "设 z=wᵀx+b，哪个是正确的概率？", "type": "choice",
+            "options": ["A. p=1/(1+exp(−z))", "B. p=1/z"],
+            "answer": "p=1/(1+exp(−z))", "explanation": "对应 ln(p/(1−p))=z。"})
+        card = self.page.locator(".question-card").first
+        card.locator(".question-stem msup").wait_for()
+        self.assertEqual(card.locator(".question-option mfrac").count(), 2)
+        card.locator(".question-stem").click()
+        card.locator(".answer-panel math").first.wait_for()
+        self.assertEqual(card.locator(".answer-panel mfrac").count(), 2)
+        self.assertFalse(self.browser_errors)
+
+    @staticmethod
+    def _integrated_notes():
+        row = dict(id="a", kind="tip", reviewed=True, alignment="page", topic="词频",
+                   text="单词计数从零开始，再逐个累加。", brief="词频从零开始。",
+                   chapter_ids=["ch"], question_ids=["q"], page_refs=[dict(source_id="slides", page=4)],
+                   source_refs=[dict(source_id="note", filename="课堂.m4a",
+                                     locator=dict(start=65, end=78), quote="单词初始次数是零。")])
+        return [row, dict(row, id="b"), dict(row, id="c", text="其它页的计数例子。",
+                                              page_refs=[dict(source_id="slides", page=6)]),
+                dict(row, id="d", alignment="unverified", text="不应显示的错误讲解。")]
+
+    def test_aligned_paragraph_before_original_and_no_duplicate(self):
+        rows = self._integrated_notes()
+        self._open_supplement_course(class_notes=rows, chapter_data={"explanation": rows[0]["text"]},
+                                     lesson_text="先明确单词计数的输入。\n\n最后写出排序结果。")
+        p = self.page
+        p.locator(".chapter-slides > summary").click()
+        body = p.locator(".slide-lesson > .markdown")
+        body.locator(".lesson-evidence > summary").click()
+        self.assertEqual(body.locator(":scope > p").all_inner_texts(),
+                         ["先明确单词计数的输入。", rows[0]["text"], "最后写出排序结果。"])
+        self.assertEqual(body.locator(".source-quote").count(), 1)
+        self.assertIn("1:05", body.inner_text())
+        body.locator(".source-quote > summary").click()
+        self.assertIn("单词初始次数是零", body.inner_text())
+        self.assertEqual(p.locator("#chapter-section-lecture").inner_text().count(rows[0]["text"]), 1)
+        self.assertNotIn("不应显示的错误讲解", p.locator("main").inner_text())
+        self.assertEqual(p.locator(".slide-lesson .classroom-notes").count(), 0)
+        self.assertFalse(self.browser_errors)
+
+    def test_aligned_lecture_quick_summary_only(self):
+        rows = self._integrated_notes()
+        self._open_supplement_course(class_notes=rows, mode="pass")
+        summary = self.page.locator(".chapter-focus-summary")
+        summary.locator(".lesson-evidence").wait_for()
+        self.assertEqual(summary.inner_text().count(rows[0]["brief"]), 1)
+        self.assertNotIn(rows[0]["text"], summary.inner_text())
+        self.assertFalse(self.browser_errors)
+
+    def test_lecture_keeps_example_and_followup_together(self):
+        row = self._integrated_notes()[0]
+        original = ["先从单词计数开始。", "例如，统计重复的词。", "单词计数可以逐个累加。", "这个结论适用于词频统计。"]
+        self._open_supplement_course(class_notes=[row], lesson_text="\n\n".join(original))
+        self.page.locator(".chapter-slides > summary").click()
+        passage = self.page.locator(".slide-lesson > .markdown")
+        passage.locator(".lesson-evidence").wait_for()
+        paragraphs = passage.locator(":scope > p").all_inner_texts()
+        self.assertEqual(paragraphs[:2], original[:2])
+        self.assertEqual(paragraphs.index(original[3]), paragraphs.index(original[2]) + 1)
+        self.assertEqual(paragraphs.count(row['text']), 1)
+        self.assertFalse(self.browser_errors)
+
+    def test_adjacent_evidence_is_in_source_order_inside_its_own_page(self):
+        row = self._integrated_notes()[0]
+        row['source_refs'] = [dict(source_id="note", filename="课堂.pdf",
+                                   locator=dict(page=p, paragraph=n), quote=s)
+                              for p, n, s in [(4, 9, '后半句'), (4, 8, '前半句'), (5, 10, '新页')]]
+        self._open_supplement_course(class_notes=[row])
+        self.page.locator(".chapter-slides > summary").click()
+        body = self.page.locator(".slide-lesson .lesson-evidence")
+        body.locator(":scope > summary").click()
+        self.assertEqual(body.locator(".source-quote").count(), 2)
+        self.assertIn("8–9", body.inner_text())
+        self.assertEqual(body.locator("blockquote").first.text_content(), "前半句\n后半句")
+        self.assertFalse(self.browser_errors)
+
+    def test_integrated_explanation_preserves_source_answer(self):
+        rows = self._integrated_notes()
+        self._open_supplement_course(page="practice", class_notes=rows, question_data={"explanation_origin": "source"})
+        card = self.page.locator(".question-card").first
+        card.locator(".question-stem").click()
+        panel = card.locator(".answer-panel")
+        panel.locator(".lesson-evidence").wait_for()
+        self.assertIn("给出初值", panel.inner_text())
+        self.assertIn("再加一。", panel.inner_text())
+        self.assertEqual(panel.inner_text().count(rows[0]["text"]), 1)
+        self.assertFalse(self.browser_errors)
+
+    def test_duplicate_pdf_notes_keep_quotes_and_question_links(self):
+        body = "在少数类样本及其近邻之间插值，生成新样本。"
+        brief = "过采样增加少数类样本。"
+        rows = [dict(id=f"row-{i}", kind="knowledge", topic=title, text=body, brief=brief, reviewed=True,
+                     chapter_ids=["ch"], page_refs=[dict(source_id="slides", page=4)],
+                     source_refs=[dict(source_id="note", filename="课堂纪要.pdf",
+                                       locator=dict(page=2, paragraph=i), quote=f"原文{i}")],
+                     question_ids=["q"] if i == 61 else [])
+                for i, title in enumerate(["过采样增加少数类样本", "过采样方法（SMOTE）"], 61)]
+        self._open_supplement_course(class_notes=rows)
+        p = self.page
+        p.locator(".chapter-slides > summary").click()
+        p.locator(".slide-lesson .classroom-notes > summary").click()
+        panel = p.locator(".slide-lesson .classroom-note")
+        panel.first.wait_for()
+        self.assertEqual(panel.count(), 1)
+        self.assertIn("过采样方法（SMOTE）", panel.inner_text())
+        self.assertEqual(panel.locator(".source-quote").count(), 2)
+        self.assertEqual(panel.locator(".supplement-practice button").count(), 1)
+        self.assertFalse(self.browser_errors)
 
     def test_library_modes_and_local_preview(self):
         lib = {"mode":"reference", "files":[{"key":"k1","name":"WordCount.py","chapter_ids":["ch"]}]}
@@ -379,7 +593,7 @@ class StudyLanguageWebTest(unittest.TestCase):
         p.evaluate("""() => {
           language='zh-CN';
           const words = {'NETWORK CONFIGURATION': '网络配置','LEARNING OBJECTIVES': '学习目标','PERMISSIONS': '权限设置'};
-          document.querySelector('main').innerHTML = Object.keys(words).concat(['TCP/IP','CPU / GPU','MAX_SIZE'])
+          document.querySelector('main').innerHTML = Object.keys(words).concat(['TCP/IP','CPU / GPU','MAX_SIZE','GDP / CPI','pH','NaCl'])
             .map(s => '<h2 data-study-text>'+s+'</h2>').join('');
           workbenchStudyLanguage.start(async (path, body) => {
             calls.push(...body.texts);
@@ -387,7 +601,7 @@ class StudyLanguageWebTest(unittest.TestCase):
           }, () => 'course-test');
         }""")
         p.get_by_role("button", name="显示译文").click()
-        for title in ("网络配置", "学习目标", "权限设置", "TCP/IP", "CPU / GPU", "MAX_SIZE"):
+        for title in ("网络配置", "学习目标", "权限设置", "TCP/IP", "CPU / GPU", "MAX_SIZE", "GDP / CPI", "pH", "NaCl"):
             p.get_by_text(title, exact=True).wait_for()
         self.assertCountEqual(p.evaluate("calls"), ["NETWORK CONFIGURATION", "LEARNING OBJECTIVES", "PERMISSIONS"])
 

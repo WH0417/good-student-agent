@@ -24,10 +24,12 @@ class MindmapWebTest(unittest.TestCase):
                 raise unittest.SkipTest('Requires Chromium')
         cls.addClassCleanup(cls.browser.close)
 
-    def read(self, overview, chapters=None, focus=None):
+    def read(self, overview, chapters=None, focus=None, nodes=None):
         web = Path(__file__).resolve().parents[1] / 'web'
         course = {'id': 'net', 'name': '计算机网络', 'mode': 'high'}
         package = {'manifest': {'id': 'm1'}, 'chapters': chapters or [], 'mindmap': overview}
+        if nodes is not None:
+            package['mindmap_nodes'] = nodes
         detail = {'course': course, 'package': package, 'focus': focus or []}
         page = self.browser.new_page()
         self.addCleanup(page.close)
@@ -104,3 +106,70 @@ class MindmapWebTest(unittest.TestCase):
         self.assertEqual(page.locator('.map-tree .badge').filter(has_text='用户指定').count(), 2)
         page.locator('.map-tree details summary').click()
         self.assertEqual(page.locator('.map-tree details p').all_text_contents(), ['81', '82', '83', '84'])
+
+    def test_distilled_course_and_chapter_display_only_their_own_takeaways(self):
+        chapter_nodes = dict(label='热量传递', distilled=True, children=[
+            dict(label='方向判断', takeaway='热量自发地由高温处向低温处传递。')])
+        chapters = [dict(id='heat', title='第一章 热量传递', mindmap_nodes=chapter_nodes),
+                    dict(id='unmatched', title='附录', mindmap="mindmap\n  附录\n    辅助数值")]
+        course_nodes = dict(label='能量传递', distilled=True, children=[
+            dict(label='温差驱动传热', chapter_id='heat', takeaway='温差越大，传热的驱动力越大。')])
+        page = self.read('旧图', chapters, nodes=course_nodes)
+        self.assertEqual(page.locator('.map-title').all_text_contents(), ['能量传递', '温差驱动传热'])
+        self.assertEqual(page.locator('.map-takeaway').inner_text(), '温差越大，传热的驱动力越大。')
+        self.assertEqual(page.locator('.map-navigation').count(), 1)
+        self.assertEqual(page.locator('.map-tree .badge').count(), 0)
+        self.assertEqual(page.locator('#map-scope option').count(), 3)
+        page.locator('#map-scope').select_option('heat')
+        self.assertEqual(page.locator('.map-title').all_text_contents(), ['热量传递', '方向判断'])
+        self.assertIn('高温处', page.locator('.map-takeaway').inner_text())
+
+    def test_legacy_course_does_not_graft_chapter_trees_onto_topic_outline(self):
+        overview = 'mindmap\n  root((世界史))\n    迁徙\n      环境变化\n      资源分布\n    贸易\n      航线'
+        chapters = [dict(id=str(i), title=f'第{i}章 资料{i}', mindmap='mindmap\n  资料\n    年份\n    城市')
+                    for i in range(1, 20)]
+        chapters.append(dict(id='t', title='贸易', mindmap='mindmap\n  贸易\n    港口清单\n    货物种类'))
+        page = self.read(overview, chapters)
+        self.assertEqual(page.locator('.map-title').all_text_contents(),
+                         ['世界史', '迁徙', '环境变化', '资源分布', '贸易', '航线'])
+        self.assertEqual(page.locator('.map-navigation').count(), 1)
+        self.assertEqual(page.locator('#map-scope option').count(), 21)
+
+    def test_legacy_short_examples_stay_reachable_and_focus_remains_visible(self):
+        overview = 'mindmap\n  root((分类))\n    例词表\n' + ''.join(f'      词{i}\n' for i in range(9))
+        page = self.read(overview, focus=[dict(topic_title='词2', source_type='user_designated', status='active')])
+        self.assertEqual(page.locator('.map-title').all_text_contents(), ['分类', '例词表', '词2'])
+        self.assertIn('用户指定', page.locator('.map-node').filter(has_text='词2').inner_text())
+        page.locator('.map-details summary').click()
+        self.assertEqual(page.locator('.map-details p').count(), 8)
+
+    def test_missing_overview_still_links_available_chapters(self):
+        chapters = [dict(id=str(i), title=f'资料{i}', mindmap='') for i in range(3)]
+        page = self.read('', chapters)
+        self.assertEqual(page.locator('.map-navigation').count(), 3)
+        self.assertEqual(page.locator('#map-scope option').count(), 4)
+
+    def test_encoded_labels_are_literal_not_html(self):
+        source = ('mindmap\n  root((A &#38; B))\n    a["&#x3c;img src=x&#62;"]\n    graph theory\n    class 继承\n'
+                  '    n4["映射｜函数 f&#40;x&#41; 的每个输入只能对应一个输出。"]')
+        page = self.read(source)
+        self.assertEqual(page.locator('.map-title').all_text_contents(),
+                         ['A & B', '<img src=x>', 'graph theory', 'class 继承', '映射'])
+        self.assertIn('每个输入只能对应一个输出', page.locator('.map-takeaway').inner_text())
+        self.assertEqual(page.locator('.map-tree img').count(), 0)
+
+    def test_dense_takeaways_visible_before_expansion_and_fit_small_viewports(self):
+        entries = [dict(label=f'过程{i}', takeaway='应该先区分起点与终点，' + 'veryLongIdentifier' * 6,
+                        children=[dict(label='过程判断方法')]) for i in range(15)]
+        page = self.read('', nodes=dict(label='过程分析', distilled=True, children=entries))
+        page.set_viewport_size({'width': 375, 'height': 800})
+        branch = page.locator('.map-tree button.map-node').nth(1)
+        self.assertEqual(branch.get_attribute('aria-expanded'), 'false')
+        self.assertTrue(branch.locator('.map-takeaway').is_visible())
+        self.assertTrue(page.locator('.mindmap').evaluate('e => e.scrollWidth <= e.clientWidth + 1'))
+        branch.click()
+        self.assertEqual(branch.get_attribute('aria-expanded'), 'true')
+        page.get_by_role('button', name='收起分支').click()
+        self.assertEqual(branch.get_attribute('aria-expanded'), 'false')
+        page.get_by_role('button', name='展开全部').click()
+        self.assertEqual(branch.get_attribute('aria-expanded'), 'true')

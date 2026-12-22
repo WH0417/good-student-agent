@@ -37,12 +37,12 @@ class OfflineCourseTest(unittest.TestCase):
         ref = {'source_id': scope[0], 'locator': locator or {'text_block': 1},
                'path': 'PRIVATE', 'extra': {'key': 'PRIVATE'}}
         self.manager.write_chapter(self.cid, pid, 'stack', {
-            'summary': '栈始终在栈顶插入和删除。',
+            'summary': '栈始终在栈顶插入和删除。记栈顶元素为 $a_n$。',
             'explanation': '把一本书放在书堆最上面，下一次从上面取书时就会先取到这本书。',
             'pitfalls': ['空栈不能出栈。'], 'mindmap': 'flowchart TD\n A[栈] --> B[栈顶]',
             'examples': [{'title': '入栈', 'question': '先 A 再 B，先取出谁？', 'solution': 'B 在上面，先取 B。'}],
             'source_refs': [ref],
-            'questions': [{'question': '栈的特点？', 'answer': '后进先出', 'explanation': '最后放入的元素先取出。'}],
+            'questions': [{'question': '栈的特点？', 'answer': '后进先出', 'explanation': '最后放入的元素先取出。设 n=2。'}],
         })
         self.manager.write_overview(self.cid, pid, '本课程先复习栈的入栈与出栈操作，再做一道练习题。',
                                     'flowchart TD\n A[栈] --> B[操作]', comparisons=[{

@@ -1105,6 +1105,106 @@ main {
 .map-related { color: var(--muted); font-size: .8rem; overflow-wrap: anywhere; }
 .map-navigation { max-inline-size: 100%; }
 
+/* Reading view: the claim stays visible when its supporting branch is folded. */
+.mindmap.map-summary {
+  --branch-indent: clamp(1rem, 2vw, 1.6rem);
+  --branch-line: #b9d4ca;
+  padding: 0;
+  border: 0;
+  background: transparent;
+}
+.map-summary .map-tree ul {
+  margin: 0;
+  padding: 0;
+  padding-inline-start: var(--branch-indent);
+  border: 0;
+}
+.map-summary .map-tree li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  min-inline-size: 0;
+  padding-block: .18rem;
+}
+.map-summary .map-tree li > :is(ul, details, .map-related) { grid-column: 1 / -1; }
+.map-summary .map-tree ul > li::before,
+.map-summary .map-tree ul > li:not(:last-child)::after {
+  content: "";
+  position: absolute;
+  inset: 0 auto auto calc(var(--branch-indent) * -.58);
+  border: 0;
+  border-inline-start: 1px solid var(--branch-line);
+  pointer-events: none;
+}
+.map-summary .map-tree ul > li::before {
+  inline-size: calc(var(--branch-indent) * .5);
+  block-size: 1.48rem;
+  border-block-end: 1px solid var(--branch-line);
+  border-end-start-radius: .4rem;
+}
+.map-summary .map-tree ul > li:not(:last-child)::after { block-size: 100%; }
+.map-summary .map-tree .map-node {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: .2rem .65rem;
+  align-items: center;
+  padding: .5rem .75rem;
+  border: 0;
+  background: transparent;
+  box-shadow: none;
+  font-size: 1rem;
+  line-height: 1.55;
+  text-align: start;
+  min-inline-size: 0;
+}
+.map-summary .map-tree > li > .map-node {
+  background: var(--teal-soft);
+  padding-block: .65rem;
+  font-size: 1.08rem;
+  color: var(--teal-dark);
+}
+.map-summary .map-tree > li > ul { margin-block-start: .35rem; }
+.map-summary .map-title, .map-summary .map-takeaway, .map-summary .map-labels { grid-column: 1; min-inline-size: 0; }
+.map-summary .map-tree > li > ul > li > .map-node .map-title,
+.map-summary :is(button, .map-insight) .map-title { font-weight: 650; }
+.map-summary .map-takeaway, .map-details {
+  font-size: .96rem;
+  line-height: 1.7;
+  font-weight: 400;
+  color: var(--muted);
+  overflow-wrap: anywhere;
+}
+.map-summary .map-tree .fold-indicator {
+  grid-column: -2;
+  grid-row: 1;
+  margin: 0;
+  padding-inline: .3rem;
+  min-inline-size: 1.55rem;
+  border: 1px solid #cde0da;
+  border-radius: .35rem;
+  text-align: center;
+  font-size: .9rem;
+}
+.map-summary .map-tree .map-node:has(.map-labels) {
+  grid-template-columns: fit-content(60%) minmax(0, 1fr) auto;
+}
+.map-summary .map-labels { grid-column: 2; }
+.map-summary .map-takeaway { grid-column: 1 / -1; }
+.map-summary .map-labels .badge { white-space: normal; overflow-wrap: anywhere; }
+.map-summary .map-tree button.map-node:hover, .map-summary .map-tree button.map-node:focus-visible { background: #f1f7f5; }
+.map-summary .map-tree .map-navigation { margin: .1rem .3rem 0 .75rem; min-block-size: 2.5rem; font-size: .88rem; }
+.map-details { margin-inline-start: .75rem; }
+.map-details > summary { width: fit-content; cursor: pointer; color: var(--teal-dark); font-size: .86rem; }
+.map-details[open] > summary { margin-block-end: .25rem; }
+@media (max-width: 640px) {
+  .map-summary .map-tree li { grid-template-columns: minmax(0, 1fr); }
+  .map-summary .map-tree .map-navigation { justify-self: start; margin-block: -.25rem 0; }
+  .map-summary .map-tree .map-node { padding-inline: .45rem; }
+  .map-summary .map-tree .map-node:has(.map-labels) { grid-template-columns: minmax(0, 1fr) auto; }
+  .map-summary .map-labels { grid-column: 1; }
+  .course-map-card .section-heading { flex-wrap: wrap; }
+}
+
 .chapter-jump-target:focus-visible, .slide-reader-stack:focus-visible { outline: 2px solid var(--focus-ring); outline-offset: 3px; }
 .chapter-topic-menu > summary { min-block-size: 2rem; padding-block: .2rem; }
 .slide-reader-controls { padding: .55rem .65rem; border: 1px solid var(--line); border-radius: .75rem; background: var(--bg); }
@@ -1267,6 +1367,10 @@ main {
 .classroom-pending > .supplement-list { padding: 0 1rem 1rem; display: flow-root; }
 .pending-chapters .button { min-inline-size: 0; max-inline-size: 100%; white-space: normal; text-align: start; }
 .chapter-content > .classroom-notes { margin-block-start: 1.2rem; }
+.lesson-evidence.source-ref-group { margin-block: .6rem .9rem; font-size: .9rem; }
+.lesson-evidence > summary { width: fit-content; color: var(--muted); font-weight: 500; }
+.lesson-evidence[open] .source-refs { max-height: min(20rem, 45vh); overflow-y: auto; }
+.lesson-evidence .source-quote[open] { flex-basis: 100%; min-width: 0; overflow-wrap: anywhere; }
 .classroom-note, .quick-entry { padding-inline-start: 1rem; border-inline-start: 3px solid #9cc8bd; margin-block-start: 1rem; }
 .classroom-pending .classroom-note { border-color: #e7bb75; }
 .chapter-notice, .processing-notes, .edition-switch { margin-block-end: 1rem; }
@@ -1433,3 +1537,30 @@ main {
 @media (max-width: 36rem) {
   .exam-record .exam-actions { display: grid; grid-template-columns: 1fr 1fr; width: 100%; }
 }
+
+/* Keep an expression together without widening the surrounding reading column. */
+.study-math {
+  display: inline-block;
+  max-inline-size: 100%;
+  vertical-align: middle;
+  overflow-x: auto;
+  overflow-y: hidden;
+  scrollbar-width: thin;
+  /* Allow for MathML accents and subscripts without adding space between lines. */
+  padding: .6em .08em;
+  margin-block: -.48em;
+  white-space: nowrap;
+  line-height: normal;
+  letter-spacing: normal;
+}
+.study-math math { font-family: "Cambria Math", math; font-size: 1.1em; }
+/* Keep the first level of an inline fraction close to the body text size. */
+.study-math:not(.display-math) math mfrac:not(mfrac mfrac) { math-style: normal; }
+.study-math:not(.display-math) math mfrac:not(mfrac mfrac) > * { font-size: .88em; }
+.study-math.display-math {
+  display: block;
+  margin-block: .55em;
+  text-align: center;
+}
+.study-math.display-math > .katex { display: inline-block; min-inline-size: max-content; }
+.source-answer-original .markdown { white-space: pre-wrap; }

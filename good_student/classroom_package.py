@@ -400,6 +400,7 @@ def save_classroom(packages, cid, package_id, classroom):
 def attach_classroom(packages, cid, state, bundle):
     from .challenges import AnswerReviewManager
     from .classroom_flow import apply_decisions
+    from .lesson_alignment import project_teaching
 
     manifest = bundle["manifest"]
     pid = manifest["id"]
@@ -439,6 +440,7 @@ def attach_classroom(packages, cid, state, bundle):
             if qid in bank and card["id"] not in bank[qid]["focus_ids"]:
                 bank[qid]["focus_ids"].append(card["id"])
     bundle["focus"] = [v for v in cards.values() if v.get("status", "active") == "active"]
+    project_teaching(bundle, state)
 
 
 def _remap_refs(refs, revisions, state):
@@ -643,6 +645,8 @@ def classroom_markdown(package):
     lines = ["# 课堂补充与代码讲解", ""]
     titles = {ch["id"]: ch["title"] for ch in package["manifest"]["chapters"]}
     for item in package["classroom"]["items"]:
+        if item.get("alignment") == "unverified":
+            continue
         lines.extend(["## " + item["topic"], ""])
         related = [titles[c] for c in item.get("chapter_ids", []) if c in titles]
         if related:

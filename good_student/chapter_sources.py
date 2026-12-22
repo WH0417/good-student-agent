@@ -1,4 +1,5 @@
 """Build the chapter directory from the course's frozen teaching materials."""
+from collections import Counter
 from functools import lru_cache
 from pathlib import Path
 import re
@@ -238,18 +239,25 @@ def bind_plan(plans, materials):
     plans.sort(key=lambda p: order[p['id']])
 
 
-def _title_terms(title):
+def _title_terms(title, common=()):
     title = _TITLE_MARK.sub(' ', title.casefold())
-    # Common headings such as “第1章 大数据简介” cannot identify a topic.
-    title = re.sub(r'大数据|复习|概论|概述|课程|简介|基础|入门', ' ', title)
+    title = re.sub(r'复习|概论|概述|课程|简介|基础|入门', ' ', title)
     english = ' '.join(re.findall(r'[a-z][a-z0-9+#]*', title))
     terms = set(tokenize(english)) - {'chapter', 'introduction', 'overview', 'basics', 'course', 'review'}
-    for part in re.findall(r'[\u3400-\u9fff]{2,}', title):
-        if len(part) == 2:
-            terms.add(part)
-        else:
-            terms.update(part[i:i+3] for i in range(len(part)-2))
-    return terms
+    for phrase in re.findall(r'[\u3400-\u9fff]{2,}', title):
+        # Mask overlapping trigrams together so the short subject after
+        # a recurring long prefix is still searchable as a whole.
+        chars = list(phrase)
+        if common:
+            for i in range(len(phrase)-2):
+                if phrase[i:i+3] in common:
+                    chars[i:i+3] = '   '
+        for part in ''.join(chars).split():
+            if len(part) == 2:
+                terms.add(part)
+            else:
+                terms.update(part[i:i+3] for i in range(len(part)-2))
+    return terms.difference(common)
 
 
 def _link_saved_topics(directory, topics, saved_chapters, sources):
@@ -266,7 +274,13 @@ def _link_saved_topics(directory, topics, saved_chapters, sources):
                 if 'start_page' not in binding or binding['start_page'] <= number <= binding['end_page']:
                     by_page[(sid, number)] = row['id']
     ranked = {key: [] for key in pending}
-    titles = {key: _title_terms(row['title']) for key, row in pending.items()}
+    # A recurring course name or series prefix is weak evidence. Learn it
+    # from the full selected directory, not from a list of subject names.
+    titles = {row['id']: _title_terms(row['title']) for row in directory}
+    counts = Counter(term for terms in titles.values() for term in terms)
+    common = {term for term, n in counts.items() if n >= 2 and 4 * n >= 3 * len(titles)}
+    if common:
+        titles = {key: _title_terms(row['title'], common) for key, row in pending.items()}
     plans = {plan['id']: plan for plan in topics if plan['status'] == 'complete'}
     for chapter in saved_chapters:
         plan = plans.get(chapter.get('id'))
@@ -285,7 +299,7 @@ def _link_saved_topics(directory, topics, saved_chapters, sources):
             if mid is not None:
                 cited.setdefault(mid, set()).add((sid, number))
         total = sum(map(len, cited.values()))
-        terms = _title_terms(plan['title'])
+        terms = _title_terms(plan['title'], common)
         for mid, evidence in cited.items():
             if mid not in pending:
                 continue

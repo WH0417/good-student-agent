@@ -23,6 +23,9 @@
   const chinese = /[\u3400-\u9fff\uf900-\ufaff]/u;
   const abbreviations = new Set('API BIOS CLI CPU CSS DBMS DHCP DNS FTP GPU GUI HDD HTML HTTP HTTPS ICMP ID IP IPv4 IPv6 JSON LAN LIFO FIFO MAC NAT NFS NIC OS PID POSIX RAM ROM SDK SQL SSD SSH TCP TLS UDP UID URL USB VM VPN WAN XML'.toUpperCase().split(' '));
   function identifiersOnly(text) {
+    // Short standalone symbols and slash-delimited abbreviations occur in
+    // every discipline. Do not mistake a multiword heading for initials.
+    if (/^(?:[A-Z]{2,4}|[a-z][A-Z]|[A-Z][a-z]?[A-Z][a-z]?)(?:\s*[/+]\s*[A-Z]{1,5})*$/.test(text)) return true;
     if (!/^[\d\sA-Z._/+%:-]+$/.test(text)) return false;
     const tokens = text.match(/[A-Z][A-Z\d_]*/g) || [];
     return tokens.every(token => token.length === 1 || abbreviations.has(token) || /[_\d]/.test(token));

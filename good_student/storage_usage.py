@@ -12,6 +12,7 @@ import re
 import stat
 import uuid
 
+from .slide_preview import PPTX_PREVIEW_VERSION
 from .storage import DataError, resolved_path
 
 
@@ -91,8 +92,9 @@ class _Tree:
             parts = name.parts
             if name in self.indexes:
                 yield self.root / name, info
-            elif (len(parts) == 4 and parts[:2] == ('processing', 'slide-previews')
-                  and parts[2] in previews and re.fullmatch(r'slides\.pdf|p[0-9]{4,10}\.jpg', parts[3])):
+            elif (parts[:2] == ('processing', 'slide-previews') and len(parts) in (4, 5)
+                  and parts[2] in previews and re.fullmatch(r'slides\.pdf|p[0-9]{4,10}\.jpg', parts[-1])
+                  and (len(parts) == 4 or (parts[3] == PPTX_PREVIEW_VERSION and previews[parts[2]].suffix == '.pptx'))):
                 # A missing or damaged original can leave the preview as the
                 # only readable copy. Verify each deck at most once per scan.
                 digest = parts[2]
